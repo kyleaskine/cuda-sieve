@@ -1853,8 +1853,8 @@ void k_apply(const uint32_t *__restrict buckets,
  *
  * k_apply_sparse gives one 512-thread block NROWS whole rows in <= 32.2 KB
  * static shared memory (3 blocks/SM on 100 KB SMEM, 40 regs):
- *   NROWS=1, MAX_NS=5632 -> 32,160 B smem (SNFS deg-6: ~0.3% row fallback)
- *   NROWS=2, MAX_NS=3072 -> 31,456 B smem (GNFS & logI<=15: ~0.0% fallback)
+ *   NROWS=1, MAX_NS=9728 -> 32,160 B smem (SNFS deg-6: ~0.1% row fallback)
+ *   NROWS=2, MAX_NS=3328 -> 31,968 B smem (GNFS & logI<=15: ~0.0% fallback)
  * Any block whose survivor count exceeds MAX_NS appends its row base to
  * d_ovf_rows and returns; k_apply_ovf_dense runs apply_region_dense on only
  * those regions (zero host sync; exits immediately when *d_novf == 0). */
@@ -1945,15 +1945,19 @@ __device__ __forceinline__ void sparse_add(const uint32_t *s_gate,
     const uint32_t bit = 1u << (c & 31u);
     const uint32_t gw = s_gate[w];
     if (!(gw & bit)) return;
-    uint32_t idx = s_rank[w >> 2];
-    const uint32_t w0 = w & ~3u;
-    const uint32_t rem = w & 3u;
-    if (rem >= 1u) idx += __popc(s_gate[w0]);
-    if (rem >= 2u) idx += __popc(s_gate[w0 + 1u]);
-    if (rem == 3u) idx += __popc(s_gate[w0 + 2u]);
-    idx += __popc(gw & (bit - 1u));
+    const uint32_t idx = (uint32_t)s_rank[w] + __popc(gw & (bit - 1u));
     atomicAdd(&s_sum[idx >> 1], lp << ((idx & 1u) * 16u));
 }
+
+/* Row 61: sparse warp-tier cutoff shift (wcut = I >> SPARSE_WRP_SHIFT, e.g.
+ * 1024 at I16 -> >=64 hits/row = >=2 iters/lane in warp tier, balancing the
+ * serpentine warp tier against the stripe-0-reversed thread tier with zero
+ * atomics). Clamped to [nwrp, nsplit]. */
+#ifndef SPARSE_WRP_SHIFT
+#define SPARSE_WRP_SHIFT 6
+#endif
+static_assert(SPARSE_WRP_SHIFT >= 1 && SPARSE_WRP_SHIFT <= 16,
+              "SPARSE_WRP_SHIFT must be in [1, 16]");
 
 /* TEST-ONLY (0 everywhere else): cap k_apply_sparse's survivor limit to a
  * smaller value so k_apply_ovf_dense runs on ordinary jobs without raising
@@ -1983,9 +1987,11 @@ void k_apply_sparse(const uint32_t *__restrict buckets,
                     uint32_t *__restrict d_ovf_rows)
 {
     __shared__ uint32_t s_gate[NROWS * 2048];
-    __shared__ uint16_t s_rank[NROWS * 512];
-    __shared__ uint16_t s_pos[MAX_NS];
-    __shared__ uint32_t s_sum[(MAX_NS + 1) / 2];
+    __shared__ uint16_t s_rank[NROWS * 2048];
+    __shared__ union {
+        uint16_t pos[MAX_NS];
+        uint32_t sum[(MAX_NS + 1) / 2];
+    } s_buf;
     __shared__ uint32_t s_warp[20];
     __shared__ uint32_t s_tiny_c0mm[NROWS * 32];
     __shared__ uint32_t s_tiny_inv[NROWS * 32];
@@ -2068,42 +2074,63 @@ void k_apply_sparse(const uint32_t *__restrict buckets,
         return;
     }
 
-    /* Write s_rank and compact survivor column offsets into s_pos (lock-free). */
+    /* Write per-word s_rank and compact survivor column offsets into s_buf.pos. */
     const uint32_t rbase = s_warp[warp] + (wscan - tsum);
     if (g0 < ngrp4) {
-        s_rank[g0] = (uint16_t)rbase;
+        uint32_t pos = rbase;
+        const uint32_t w0 = g0 << 2;
         if (gc0) {
-            uint32_t pos = rbase;
-            const uint32_t w0 = g0 << 2;
             #pragma unroll
             for (uint32_t u = 0; u < 4u; u++) {
+                s_rank[w0 + u] = (uint16_t)pos;
                 uint32_t gw = s_gate[w0 + u];
                 const uint32_t col_hi = ((w0 + u) & (wpr - 1u)) << 5;
                 while (gw) {
                     const uint32_t bit = (uint32_t)__ffs((int)gw) - 1u;
                     gw &= gw - 1u;
-                    s_pos[pos++] = (uint16_t)(col_hi | bit);
+                    s_buf.pos[pos++] = (uint16_t)(col_hi | bit);
                 }
             }
+        } else {
+            #pragma unroll
+            for (uint32_t u = 0; u < 4u; u++) s_rank[w0 + u] = (uint16_t)pos;
         }
     }
     if (K == 2u && (g0 + 1u) < ngrp4) {
-        const uint32_t rbase1 = rbase + gc0;
-        s_rank[g0 + 1u] = (uint16_t)rbase1;
+        uint32_t pos = rbase + gc0;
+        const uint32_t w1 = (g0 + 1u) << 2;
         if (gc1) {
-            uint32_t pos = rbase1;
-            const uint32_t w1 = (g0 + 1u) << 2;
             #pragma unroll
             for (uint32_t u = 0; u < 4u; u++) {
+                s_rank[w1 + u] = (uint16_t)pos;
                 uint32_t gw = s_gate[w1 + u];
                 const uint32_t col_hi = ((w1 + u) & (wpr - 1u)) << 5;
                 while (gw) {
                     const uint32_t bit = (uint32_t)__ffs((int)gw) - 1u;
                     gw &= gw - 1u;
-                    s_pos[pos++] = (uint16_t)(col_hi | bit);
+                    s_buf.pos[pos++] = (uint16_t)(col_hi | bit);
                 }
             }
+        } else {
+            #pragma unroll
+            for (uint32_t u = 0; u < 4u; u++) s_rank[w1 + u] = (uint16_t)pos;
         }
+    }
+
+    /* Piggyback sparse warp-tier cutoff search on the same barrier. */
+    if (tid == 0u) {
+        uint32_t lo = nwrp;
+        uint32_t wcut = I >> SPARSE_WRP_SHIFT;
+        if (wcut > SS_WARP_CUT_MAX) wcut = SS_WARP_CUT_MAX;
+        if (wcut > 256u && nsplit > nwrp) {
+            uint32_t hi = nsplit;
+            while (lo < hi) {
+                const uint32_t mid = (lo + hi) >> 1;
+                if (sp[mid] < wcut) lo = mid + 1u;
+                else hi = mid;
+            }
+        }
+        s_warp[19] = lo;
     }
 
     /* Piggyback tiny-prime setup ([0, ntiny_lim)) on the same barrier.
@@ -2135,37 +2162,31 @@ void k_apply_sparse(const uint32_t *__restrict buckets,
     }
     __syncthreads();
 
-    const uint32_t ns0 = (NROWS == 2) ? (uint32_t)s_rank[wpr >> 2] : ns_tot;
+    const uint32_t ns0 = (NROWS == 2) ? (uint32_t)s_rank[wpr] : ns_tot;
 
-    /* ---- Phase 1: compacted norm init + tiny-prime register accumulation ---- */
-    const uint32_t npairs = (ns_tot + 1u) >> 1;
+    /* ---- Phase 1: compacted norm init + tiny-prime register accumulation ----
+     * One survivor per thread halves tail imbalance at the Phase-1 barrier
+     * (especially on 2-row blocks with ns_tot ~ 600-1400). Writes uint16_t sum
+     * directly over s_buf.pos[idx] (little-endian alias of s_buf.sum[idx>>1]). */
     auto init_sparse = [&](auto degc) {
         constexpr int DEG = decltype(degc)::value;
-        for (uint32_t w = tid; w < npairs; w += nth) {
-            uint32_t word = 0u;
-            #pragma unroll
-            for (uint32_t c = 0; c < 2u; c++) {
-                const uint32_t idx = (w << 1) + c;
-                if (idx < ns_tot) {
-                    const uint32_t col = s_pos[idx];
-                    const uint32_t rr  = (NROWS == 2 && idx >= ns0) ? 1u : 0u;
-                    const uint32_t t   = sparse_norm_eval<DEG>(N, (int32_t)col - Ihalf,
-                                                               j0 + rr, CINIT);
-                    uint32_t val = (CINIT - t) + s_base_add[rr];
-                    const uint32_t nt = s_ntiny[rr];
-                    const uint32_t tb = rr * 32u;
-                    for (uint32_t k = 0; k < nt; k++) {
-                        const uint32_t cm  = s_tiny_c0mm[tb + k];
-                        const uint32_t c0  = cm & 0xFFFFu;
-                        const uint32_t mm  = cm >> 16;
-                        const uint32_t inv = s_tiny_inv[tb + k];
-                        if (col - __umulhi(col, inv) * mm == c0)
-                            val += s_tiny_lp[tb + k];
-                    }
-                    word |= (val & 0xFFFFu) << (c * 16u);
-                }
+        for (uint32_t idx = tid; idx < ns_tot; idx += nth) {
+            const uint32_t col = s_buf.pos[idx];
+            const uint32_t rr  = (NROWS == 2 && idx >= ns0) ? 1u : 0u;
+            const uint32_t t   = sparse_norm_eval<DEG>(N, (int32_t)col - Ihalf,
+                                                       j0 + rr, CINIT);
+            uint32_t val = (CINIT - t) + s_base_add[rr];
+            const uint32_t nt = s_ntiny[rr];
+            const uint32_t tb = rr * 32u;
+            for (uint32_t k = 0; k < nt; k++) {
+                const uint32_t cm  = s_tiny_c0mm[tb + k];
+                const uint32_t c0  = cm & 0xFFFFu;
+                const uint32_t mm  = cm >> 16;
+                const uint32_t inv = s_tiny_inv[tb + k];
+                if (col - __umulhi(col, inv) * mm == c0)
+                    val += s_tiny_lp[tb + k];
             }
-            s_sum[w] = word;
+            s_buf.pos[idx] = (uint16_t)val;
         }
     };
     /* Side 0 is degree 1 on every standard GNFS/SNFS job; specialise deg 1
@@ -2175,27 +2196,33 @@ void k_apply_sparse(const uint32_t *__restrict buckets,
     else            init_sparse(deg_c<0>{});
     __syncthreads();
 
-    /* ---- Phase 2: warp tier ([ntiny_lim, nwrp)) & thread tier ([nwrp, nsmall)) ---- */
+    /* ---- Phase 2: batched serpentine warp tier ([ntiny_lim, nwrp_sp)) &
+     * dynamic warp-stolen thread tier ([nwrp_sp, nsmall)) -- keeps 32-wide
+     * parallel ss_setup while eliminating the 33-40% barrier tail. */
     if (nsmall) {
+        const uint32_t nwrp_sp = s_warp[19];
         const uint32_t nwarps = 16u;
-        if (ntiny_lim < nwrp) {
+        if (ntiny_lim < nwrp_sp) {
+            const uint32_t w_even = warp;
+            const uint32_t w_odd  = (nwarps - 1u) - warp;
+            const uint32_t my_w   = (lane & 1u) ? w_odd : w_even;
             #pragma unroll
             for (uint32_t rr = 0; rr < (uint32_t)NROWS; rr++) {
                 const uint32_t jr = j0 + rr;
                 const int evenrow_r = sieve_skip && !(jr & 1u);
                 const uint32_t w_off = rr * wpr;
                 for (uint32_t base = 0; ; base += 32u) {
-                    const uint32_t e0 = ntiny_lim + warp + base * nwarps;
-                    if (e0 >= nwrp) break;
-                    const uint32_t e = e0 + lane * nwarps;
+                    const uint32_t b0 = ntiny_lim + base * nwarps;
+                    if (b0 >= nwrp_sp) break;
+                    const uint32_t e = b0 + lane * nwarps + my_w;
                     uint32_t pk = 0u, lp = 0u;
-                    if (e < nwrp) {
+                    if (e < nwrp_sp) {
                         uint32_t mm;
                         const uint32_t c0 = ss_setup(e, sp, srt, sg, smag, jr, -Ihalf,
                                                      kshift, evenrow_r, &mm);
                         if (mm) { pk = c0 | (mm << 16); lp = slp[e]; }
                     }
-                    const uint32_t left = (nwrp - e0 + nwarps - 1u) / nwarps;
+                    const uint32_t left = (nwrp_sp - b0 + nwarps - 1u) / nwarps;
                     const uint32_t ne = left < 32u ? left : 32u;
                     for (uint32_t k = 0; k < ne; k++) {
                         const uint32_t q  = __shfl_sync(0xFFFFFFFFu, pk, k);
@@ -2203,7 +2230,7 @@ void k_apply_sparse(const uint32_t *__restrict buckets,
                         const uint32_t mm = q >> 16;
                         if (!mm) continue;
                         for (uint32_t c = (q & 0xFFFFu) + lane * mm; c < I; c += 32u * mm)
-                            sparse_add(s_gate, s_rank, s_sum, w_off, c, kl);
+                            sparse_add(s_gate, s_rank, s_buf.sum, w_off, c, kl);
                     }
                 }
             }
@@ -2212,8 +2239,14 @@ void k_apply_sparse(const uint32_t *__restrict buckets,
         if constexpr (!SSTAIL) {
             if (nsplit < nsmall) __trap();
         }
-        /* Thread tier: single loop (finding 111), setup amortized over NROWS rows. */
-        for (uint32_t e = nwrp + tid; e < nsmall; e += nth) {
+        /* Thread tier: static 512-prime stripes, coalesced per warp. Stripe 0
+         * reverses warp order so warp 15 takes the smallest thread-tier m
+         * while warp 0 carried the heaviest warp-tier m; remaining stripes run
+         * forward. Cuts 16-warp skew from ~60% to ~11% with zero atomics. */
+        const uint32_t tid_rev = ((15u - warp) << 5) | lane;
+        for (uint32_t base = nwrp_sp; base < nsmall; base += nth) {
+            const uint32_t e = base + ((base == nwrp_sp) ? tid_rev : tid);
+            if (e >= nsmall) continue;
             const uint32_t lp = slp[e];
             const uint32_t m = sp[e], g = sg[e], rt = srt[e];
             const uint32_t mg = smag ? smag[e] : 0u;
@@ -2262,12 +2295,12 @@ void k_apply_sparse(const uint32_t *__restrict buckets,
             }
             if (mm_0) {
                 for (uint32_t c = c0_0; c < I; c += mm_0)
-                    sparse_add(s_gate, s_rank, s_sum, 0u, c, lp);
+                    sparse_add(s_gate, s_rank, s_buf.sum, 0u, c, lp);
             }
             if constexpr (NROWS == 2) {
                 if (mm_1) {
                     for (uint32_t c = c0_1; c < I; c += mm_1)
-                        sparse_add(s_gate, s_rank, s_sum, wpr, c, lp);
+                        sparse_add(s_gate, s_rank, s_buf.sum, wpr, c, lp);
                 }
             }
         }
@@ -2292,37 +2325,32 @@ void k_apply_sparse(const uint32_t *__restrict buckets,
                     const uint32_t r  = rec[i];
                     const uint32_t c  = col_base + (r & (ncell - 1u));
                     const uint32_t lp = r >> 16;
-                    sparse_add(s_gate, s_rank, s_sum, w_off, c, lp);
+                    sparse_add(s_gate, s_rank, s_buf.sum, w_off, c, lp);
                 }
             }
         }
     }
     __syncthreads();
 
-    /* ---- Phase 4: compacted threshold scan -> reuse s_gate for output bitmap ---- */
-    for (uint32_t w = tid; w < nw; w += nth) s_gate[w] = 0u;
-    __syncthreads();
-
+    /* ---- Phase 4: direct threshold scan over s_gate (no s_pos, no atomicOr,
+     * two fewer barriers; s_rank[w] gives exact starting compacted index). ---- */
     uint32_t nlocal = 0u;
-    for (uint32_t w = tid; w < npairs; w += nth) {
-        const uint32_t sw = s_sum[w];
-        #pragma unroll
-        for (uint32_t c = 0; c < 2u; c++) {
-            const uint32_t idx = (w << 1) + c;
-            if (idx < ns_tot) {
-                const uint32_t v = (sw >> (c * 16u)) & 0xFFFFu;
-                if (v >= THRESH) {
-                    const uint32_t col = s_pos[idx];
-                    const uint32_t rr  = (NROWS == 2 && idx >= ns0) ? 1u : 0u;
-                    atomicOr(&s_gate[rr * wpr + (col >> 5)], 1u << (col & 31u));
-                    nlocal++;
-                }
-            }
+    for (uint32_t w = tid; w < nw; w += nth) {
+        uint32_t gw = s_gate[w];
+        uint32_t out = 0u;
+        if (gw) {
+            uint32_t idx = s_rank[w];
+            do {
+                const uint32_t bit = (uint32_t)__ffs((int)gw) - 1u;
+                gw &= gw - 1u;
+                const uint32_t sw = s_buf.sum[idx >> 1];
+                const uint32_t v = (sw >> ((idx & 1u) * 16u)) & 0xFFFFu;
+                if (v >= THRESH) { out |= (1u << bit); nlocal++; }
+                idx++;
+            } while (gw);
         }
+        survbits[wbase + w] = out;
     }
-    __syncthreads();
-
-    for (uint32_t w = tid; w < nw; w += nth) survbits[wbase + w] = s_gate[w];
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1)
         nlocal += __shfl_down_sync(0xFFFFFFFFu, nlocal, off);
@@ -3022,11 +3050,13 @@ static int td_build_poly(tdpoly_t *T, const poly_t *P, int side)
  * instead of malloc/free-ing 85 KB on every q of a band. Returns the entry
  * count, or 0 with a message if the m*g invariant fails. */
 static uint32_t td_fill_small(const fb_t *fbs, const qlat_t *L, int logI,
-                              tdsmall_t *t)
+                              tdsmall_t *t, uint4 *t_fast = NULL,
+                              uint32_t *nfast_out = NULL)
 {
     const uint32_t Ihalf = 1u << (logI - 1);
-    uint32_t n = 0;
-    for (uint32_t i = 0; i < fbs->n; i++) {
+    uint32_t nf = 0, ns = 0;
+    const uint32_t cap = fbs->n;
+    for (uint32_t i = 0; i < cap; i++) {
         uint32_t rt, g, m;
         if (FB_ISPOW(fbs, i)) continue;
         m = pl_transform_fast(fbs->primes[i], fbs->roots[i],
@@ -3036,15 +3066,39 @@ static uint32_t td_fill_small(const fb_t *fbs, const qlat_t *L, int logI,
                             " (p=%u m=%u g=%u)\n", i, fbs->primes[i], m, g);
             return 0;
         }
-        t[n].m = m; t[n].rt = rt; t[n].g = g;
-        t[n].cst = Ihalf % m;
-        t[n].recip = bn_recip_u32(fbs->primes[i]);
-        td_magic_build(m, &t[n].magic, &t[n].sh);
-        n++;
+        tdsmall_t e;
+        e.m = m; e.rt = rt; e.g = g;
+        e.cst = Ihalf % m;
+        e.recip = bn_recip_u32(fbs->primes[i]);
+        td_magic_build(m, &e.magic, &e.sh);
+        if (t_fast && g == 1u && (m & 1u) != 0u && m >= 3u && m <= (1u << 30)) {
+            t[nf] = e;
+            const uint32_t nc = (e.cst == 0u) ? 0u : (m - e.cst);
+            t_fast[nf] = make_uint4(rt, nc, td_inv_odd32(m), 0xFFFFFFFFu / m);
+            nf++;
+        } else if (t_fast) {
+            t[cap - 1u - ns] = e;
+            ns++;
+        } else {
+            t[nf++] = e;
+        }
     }
+    if (t_fast && ns) {
+        const uint32_t tail = cap - ns;
+        for (uint32_t k = 0; k < ns / 2u; k++) {
+            tdsmall_t tmp = t[tail + k];
+            t[tail + k] = t[cap - 1u - k];
+            t[cap - 1u - k] = tmp;
+        }
+        if (tail != nf)
+            memmove(t + nf, t + tail, (size_t)ns * sizeof(tdsmall_t));
+    }
+    if (nfast_out) *nfast_out = t_fast ? nf : 0u;
+    const uint32_t n = nf + ns;
     if (getenv("TD_DUMP_SMALL")) {
         uint32_t c2 = 0;
-        fprintf(stderr, "td_fill_small: %u entries from %u fb rows; first 6:", n, fbs->n);
+        fprintf(stderr, "td_fill_small: %u entries (%u fast, %u slow) from %u fb rows; first 6:",
+                n, t_fast ? nf : 0u, ns, fbs->n);
         for (uint32_t i = 0; i < n && i < 6; i++)
             fprintf(stderr, " p=%u(m=%u,g=%u,rt=%u,magic=%u)",
                     t[i].m * t[i].g, t[i].m, t[i].g, t[i].rt, t[i].magic);

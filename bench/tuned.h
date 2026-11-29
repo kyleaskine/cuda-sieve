@@ -88,8 +88,10 @@ extern "C" {
  *   sm_86 (Ampere), sm_89 (Ada) and sm_120 (Blackwell): --sparse-apply on
  *     (finding 164: RTX 5070 -3.8% to -12.8% across all 8 benchmark jobs;
  *     RTX 4080 SUPER -9.79% on de222b73 and -11.57% on c194; RTX 3060 -4.98%
- *     on de222b73 and -7.14% on c194, all 4 of 4 rounds); off elsewhere until
- *     timed on Turing/Hopper/A100.
+ *     on de222b73 and -7.14% on c194, all 4 of 4 rounds) and --norm interp on
+ *     (finding 167: RTX 5070 -3.4% to -6.3%; RTX 4080 SUPER -0.54% de222b73
+ *     and -3.03% c194; RTX 3060 -3.26% de222b73 and -4.30% c194, all 4/4);
+ *     off elsewhere until timed on Turing/Hopper/A100.
  * 0 means bench.h's constant, as everywhere else. */
 #define TUNED_CARD_SS_WARP_CUT_SM89  1024
 #define TUNED_CARD_FILL_BLOCKS       589824
@@ -99,6 +101,7 @@ typedef struct {
     int fill_blocks;       /* 0 = FILL_BLOCKS_DEFAULT (k_fill_atomic's grid) */
     int slab_fill_ahead;   /* 1 = on by default; bench_main adds the run's conditions */
     int sparse_apply;      /* 1 = on by default on sm_86/sm_89/sm_120; bench_main adds conditions */
+    int norm_interp;       /* 1 = --norm interp default on sm_86/sm_89/sm_120; bench_main adds shape */
 } tuned_card_defaults_t;
 void tuned_card_defaults(int cc_major, int cc_minor, int logI,
                          tuned_card_defaults_t *d);

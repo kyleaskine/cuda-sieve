@@ -941,26 +941,48 @@ else
 fi
 
 # ---- --norm interp (row 57, finding 167) ---------------------------------
-# Guarded 128-cell quadratic log-norm interpolation on side 1: opt-in,
-# approximate, must emit valid relations (passing --check-relations) on both
-# unslabbed and slabbed paths, report itself in the startup banner, and refuse
-# --norm const under --pipeline and unsupported region shapes.
-out=$(run --cofactor --norm interp --relations $TMP/interp.txt || true)
-ni_rel=$(grep -vc '^#' $TMP/interp.txt 2>/dev/null || true)
-if [ -s $TMP/interp.txt ] && [ "$ni_rel" = "37" ] &&
-   printf '%s\n' "$out" | grep -q -- '--norm interp:' &&
-   ./bench --poly $POLY --check-relations $TMP/interp.txt >/dev/null 2>&1; then
-    printf 'PASS   %-34s %s relations verified, banner present\n' "--norm interp (unslabbed)" "$ni_rel"
+# Guarded 128-cell quadratic log-norm interpolation on side 1: default under
+# --norm interp (row 57, finding 167): default on timed architectures
+# (sm_86, sm_89, sm_120) under --pipeline when the launch shape fits (falling
+# back to exact Horner on unsupported shapes or untimed cards, while explicit
+# --norm interp on unsupported shapes is refused), with --norm horner restoring
+# exact Horner. Explicit --norm interp arms exercise the kernel on untimed
+# cards too; the bare default arm checks whichever default this card takes.
+out=$(run --cofactor --relations $TMP/interp_def.txt || true)
+ni_rel=$(grep -vc '^#' $TMP/interp_def.txt 2>/dev/null || true)
+if [ -s $TMP/interp_def.txt ] && [ "$ni_rel" = "37" ] &&
+   printf '%s\n' "$out" | grep -qE -- "--norm (interp:.*; this card's default\)|horner:.*this card's default)" &&
+   ./bench --poly $POLY --check-relations $TMP/interp_def.txt >/dev/null 2>&1; then
+    printf 'PASS   %-34s %s relations verified, default banner present\n' "--norm default (unslabbed)" "$ni_rel"
 else
-    printf 'FAIL   %-34s rels=%s\n' "--norm interp (unslabbed)" "${ni_rel:-0}"; fail=1
+    printf 'FAIL   %-34s rels=%s\n' "--norm default (unslabbed)" "${ni_rel:-0}"; fail=1
 fi
 out=$(run --cofactor --norm interp --slab-j 4096 --relations $TMP/interp_sl.txt || true)
 ni_sl=$(grep -vc '^#' $TMP/interp_sl.txt 2>/dev/null || true)
 if [ -s $TMP/interp_sl.txt ] && [ "$ni_sl" = "37" ] &&
+   printf '%s\n' "$out" | grep -q -- '--norm interp:' &&
    ./bench --poly $POLY --check-relations $TMP/interp_sl.txt >/dev/null 2>&1; then
     printf 'PASS   %-34s %s relations verified\n' "--norm interp (slabbed)" "$ni_sl"
 else
     printf 'FAIL   %-34s rels=%s\n' "--norm interp (slabbed)" "${ni_sl:-0}"; fail=1
+fi
+out=$(run --cofactor --norm horner --relations $TMP/horner.txt || true)
+nh_rel=$(grep -vc '^#' $TMP/horner.txt 2>/dev/null || true)
+if [ -s $TMP/horner.txt ] && [ "$nh_rel" = "37" ] &&
+   printf '%s\n' "$out" | grep -q -- '--norm horner: side 1' &&
+   ./bench --poly $POLY --check-relations $TMP/horner.txt >/dev/null 2>&1; then
+    printf 'PASS   %-34s %s relations verified, banner present\n' "--norm horner (explicit opt-out)" "$nh_rel"
+else
+    printf 'FAIL   %-34s rels=%s\n' "--norm horner (explicit opt-out)" "${nh_rel:-0}"; fail=1
+fi
+out=$(run --cofactor --apply-threads 256 --relations $TMP/interp_fb.txt || true)
+nfb_rel=$(grep -vc '^#' $TMP/interp_fb.txt 2>/dev/null || true)
+if [ -s $TMP/interp_fb.txt ] && [ "$nfb_rel" = "37" ] &&
+   printf '%s\n' "$out" | grep -q -- '--norm horner:.*default interp needs' &&
+   ./bench --poly $POLY --check-relations $TMP/interp_fb.txt >/dev/null 2>&1; then
+    printf 'PASS   %-34s fell back to exact Horner (%s rels)\n' "--norm default shape fallback" "$nfb_rel"
+else
+    printf 'FAIL   %-34s rels=%s\n' "--norm default shape fallback" "${nfb_rel:-0}"; fail=1
 fi
 if ./bench --pipeline --cadofb $FB --poly $POLY $Q --norm const \
            --relations $TMP/r.txt >$TMP/o 2>&1; then

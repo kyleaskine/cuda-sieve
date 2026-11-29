@@ -128,8 +128,23 @@ int main(void)
 
     if (check_file_identity(root)) goto out;
 
+    /* Norm mode (horner vs interp) must NOT change the checkpoint fingerprint,
+     * so resuming an in-flight band across the --norm interp default switch
+     * keeps its progress rather than failing with "belongs to a different job". */
+    {
+        char fp_h[17], fp_i[17];
+        cfg.norm_mode = NORM_HORNER;
+        ckpt_fingerprint(&P, &cfg, fp_h);
+        cfg.norm_mode = NORM_INTERP;
+        ckpt_fingerprint(&P, &cfg, fp_i);
+        if (strcmp(fp_h, fp_i) != 0) {
+            rc = fail("norm_mode changed checkpoint fingerprint");
+            goto out;
+        }
+    }
+
     printf("ckpttest: candidate path and identity round-trip passed;"
-           " file identity distinguishes peers\n");
+           " file identity distinguishes peers; norm mode fingerprint-invariant\n");
     rc = 0;
     goto out;
 

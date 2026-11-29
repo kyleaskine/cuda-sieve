@@ -1054,10 +1054,10 @@ template <bool SLABBED>
 static auto pipe_apply_sparse_kern(int nrows, int tail)
 {
     return (nrows == 2)
-        ? (tail ? k_apply_sparse<2, 3072, SLABBED, true>
-                : k_apply_sparse<2, 3072, SLABBED, false>)
-        : (tail ? k_apply_sparse<1, 5632, SLABBED, true>
-                : k_apply_sparse<1, 5632, SLABBED, false>);
+        ? (tail ? k_apply_sparse<2, 3328, SLABBED, true>
+                : k_apply_sparse<2, 3328, SLABBED, false>)
+        : (tail ? k_apply_sparse<1, 9728, SLABBED, true>
+                : k_apply_sparse<1, 9728, SLABBED, false>);
 }
 
 template <bool SLABBED>
@@ -1218,8 +1218,8 @@ apply:
                 sp_mode = ((rows & 1u) == 0u) ? 2 : 1;
             } else {
                 /* Auto per-slab selection from side 1's per-row survivor mean:
-                 *   <= SPARSE_APPLY_AUTO_2ROW (750)  -> 2-row (MAX_NS=3072)
-                 *   <= SPARSE_APPLY_AUTO_1ROW (4200) -> 1-row (MAX_NS=5632)
+                 *   <= SPARSE_APPLY_AUTO_2ROW (750)  -> 2-row (MAX_NS=3328)
+                 *   <= SPARSE_APPLY_AUTO_1ROW (4200) -> 1-row (MAX_NS=9728)
                  *   >  SPARSE_APPLY_AUTO_1ROW (4200) -> dense k_apply
                  * Cold start (s1_mean_row < 0) uses 1-row, safe everywhere. */
                 if (s1_mean_row < 0.0)
@@ -1541,6 +1541,12 @@ typedef struct {
     } *h_rb;
     /* joint acceptance */
     uint32_t *d_aflag, *d_aoff, *d_absum, *d_sel, *d_nacc, *d_spec;
+    /* Row 60: small-prime hit-index buffer (shared across side 1 & side 0);
+     * grown on its own tighter slack (smcap = n + n/8 + 1024) rather than
+     * scap's 1.5x to keep peak VRAM growth modest (~49 B/slot). */
+    uint16_t *d_smhit;
+    uint8_t  *d_smcnt;
+    uint32_t  smcap;
     /* per side */
     uint32_t  *d_plist[2], *d_pcnt[2];
     bn_t      *d_cof[2];
@@ -1548,7 +1554,8 @@ typedef struct {
     tdpoly_t  *d_poly[2];
     uint32_t  *d_stats;          /* {already-relations, candidates, overflows} */
     tdsmall_t *d_sm[2], *h_sm[2];
-    uint32_t   nsm[2], nsmcap[2];
+    uint4     *d_sm_fast[2], *h_sm_fast[2];
+    uint32_t   nsm[2], nfast[2], nsmcap[2];
     /* --q-pipeline: the next q's small-prime tables, built when that q is
      * prepared (pipe_td_prepare_next) instead of at its loop top, where the
      * card waits on the build (~120 us of C143's q boundary, finding 120).
@@ -1556,7 +1563,8 @@ typedef struct {
      * sieve stream; the next build into the same pinned staging waits on
      * it. sm_next_* name the (q, rho) they were built for. */
     tdsmall_t *d_sm_next[2], *h_sm_next[2];
-    uint32_t   nsm_next[2];
+    uint4     *d_sm_fast_next[2], *h_sm_fast_next[2];
+    uint32_t   nsm_next[2], nfast_next[2];
     cudaEvent_t ev_sm;
     int        sm_next_ok;
     uint64_t   sm_next_q, sm_next_rho;
@@ -1589,6 +1597,7 @@ static void pipe_td_free(pipe_td_t *C)
     cudaFree(C->d_coarse);
     cudaFree(C->d_ctr);     /* d_flags, d_nacc, d_ovf point into it */
     cudaFree(C->d_aflag); cudaFree(C->d_aoff); cudaFree(C->d_absum);
+    cudaFree(C->d_smhit); cudaFree(C->d_smcnt);
     cudaFree(C->d_sel);
     cudaFree(C->d_ca); cudaFree(C->d_cb);
     if (C->h_ca) cudaFreeHost(C->h_ca);
@@ -1599,10 +1608,13 @@ static void pipe_td_free(pipe_td_t *C)
         cudaFree(C->d_plist[s]); cudaFree(C->d_pcnt[s]);
         cudaFree(C->d_cof[s]); cudaFree(C->d_cofbits[s]); cudaFree(C->d_status[s]);
         cudaFree(C->d_poly[s]); cudaFree(C->d_sm[s]); cudaFree(C->d_sm_next[s]);
+        cudaFree(C->d_sm_fast[s]); cudaFree(C->d_sm_fast_next[s]);
         cudaFree(C->d_ccof[s]); cudaFree(C->d_cbits[s]);
         cudaFree(C->d_cfac[s]); cudaFree(C->d_cfn[s]);
         if (C->h_sm[s])   cudaFreeHost(C->h_sm[s]);
         if (C->h_sm_next[s]) cudaFreeHost(C->h_sm_next[s]);
+        if (C->h_sm_fast[s]) cudaFreeHost(C->h_sm_fast[s]);
+        if (C->h_sm_fast_next[s]) cudaFreeHost(C->h_sm_fast_next[s]);
         if (C->h_ccof[s]) cudaFreeHost(C->h_ccof[s]);
         if (C->h_cbits[s]) cudaFreeHost(C->h_cbits[s]);
         if (C->h_cfac[s]) cudaFreeHost(C->h_cfac[s]);
@@ -1617,10 +1629,17 @@ static void pipe_td_free(pipe_td_t *C)
  * own count plus half, and in practice nothing after it reallocates. */
 static int pipe_td_grow(pipe_td_t *C, uint32_t n)
 {
-    uint32_t cap, nab;
+    if (n > C->smcap) {
+        const uint32_t smcap = n + n / 8u + 1024u;
+        cudaFree(C->d_smhit); cudaFree(C->d_smcnt);
+        C->d_smhit = NULL; C->d_smcnt = NULL;
+        CK(cudaMalloc(&C->d_smhit, (size_t)smcap * TD_SMHIT_K * sizeof(uint16_t)));
+        CK(cudaMalloc(&C->d_smcnt, (size_t)smcap));
+        C->smcap = smcap;
+    }
     if (n <= C->scap) return 0;
-    cap = n + n / 2 + 1024;
-    nab = (cap + TD_SCAN_BLK - 1) / TD_SCAN_BLK;
+    const uint32_t cap = n + n / 2 + 1024;
+    const uint32_t nab = (cap + TD_SCAN_BLK - 1) / TD_SCAN_BLK;
     cudaFree(C->d_x); cudaFree(C->d_a); cudaFree(C->d_b);
     cudaFree(C->d_aflag); cudaFree(C->d_aoff); cudaFree(C->d_absum);
     C->d_x = NULL; C->d_a = NULL; C->d_b = NULL;
@@ -1746,10 +1765,15 @@ static int pipe_td_init(pipe_td_t *C, const fb_t *fbs1, const fb_t *fbs0,
         if (C->nsmcap[s]) {
             /* two sets: the next q's are built while this q's are in use */
             const size_t bytes = (size_t)C->nsmcap[s] * sizeof(tdsmall_t);
+            const size_t fbytes = (size_t)C->nsmcap[s] * sizeof(uint4);
             CK(cudaHostAlloc((void **)&C->h_sm[s], bytes, cudaHostAllocDefault));
             CK(cudaMalloc(&C->d_sm[s], bytes));
             CK(cudaHostAlloc((void **)&C->h_sm_next[s], bytes, cudaHostAllocDefault));
             CK(cudaMalloc(&C->d_sm_next[s], bytes));
+            CK(cudaHostAlloc((void **)&C->h_sm_fast[s], fbytes, cudaHostAllocDefault));
+            CK(cudaMalloc(&C->d_sm_fast[s], fbytes));
+            CK(cudaHostAlloc((void **)&C->h_sm_fast_next[s], fbytes, cudaHostAllocDefault));
+            CK(cudaMalloc(&C->d_sm_fast_next[s], fbytes));
         }
     }
     return pipe_td_grow_cand(C, 8192);
@@ -1761,8 +1785,9 @@ static int pipe_td_init(pipe_td_t *C, const fb_t *fbs1, const fb_t *fbs0,
 static int pipe_td_small(pipe_td_t *C, int side, const fb_t *fbs,
                          const qlat_t *L, int logI)
 {
-    if (!C->nsmcap[side]) { C->nsm[side] = 0; return 0; }
-    C->nsm[side] = td_fill_small(fbs, L, logI, C->h_sm[side]);
+    if (!C->nsmcap[side]) { C->nsm[side] = 0; C->nfast[side] = 0; return 0; }
+    C->nsm[side] = td_fill_small(fbs, L, logI, C->h_sm[side],
+                                 C->h_sm_fast[side], &C->nfast[side]);
     if (!C->nsm[side]) return -1;
     /* Async for the same reason as the four uploads in pipe_side_prepare_q,
      * and safe on the same grounds: h_sm is pinned and the stream drains
@@ -1770,6 +1795,10 @@ static int pipe_td_small(pipe_td_t *C, int side, const fb_t *fbs,
     CK(cudaMemcpyAsync(C->d_sm[side], C->h_sm[side],
                        (size_t)C->nsm[side] * sizeof(tdsmall_t),
                        cudaMemcpyHostToDevice, 0));
+    if (C->nfast[side])
+        CK(cudaMemcpyAsync(C->d_sm_fast[side], C->h_sm_fast[side],
+                           (size_t)C->nfast[side] * sizeof(uint4),
+                           cudaMemcpyHostToDevice, 0));
     return 0;
 }
 
@@ -1810,12 +1839,18 @@ static int pipe_td_prepare_next(pipe_td_t *C, const fb_t *fbs1,
         CK(cudaStreamWaitEvent(st, C->ev[13], 0));
     for (int s = 1; s >= 0; s--) {
         C->nsm_next[s] = 0;
+        C->nfast_next[s] = 0;
         if (!C->nsmcap[s]) continue;
-        C->nsm_next[s] = td_fill_small(fbs[s], L, cfg->logI, C->h_sm_next[s]);
+        C->nsm_next[s] = td_fill_small(fbs[s], L, cfg->logI, C->h_sm_next[s],
+                                       C->h_sm_fast_next[s], &C->nfast_next[s]);
         if (!C->nsm_next[s]) return -1;
         CK(cudaMemcpyAsync(C->d_sm_next[s], C->h_sm_next[s],
                            (size_t)C->nsm_next[s] * sizeof(tdsmall_t),
                            cudaMemcpyHostToDevice, st));
+        if (C->nfast_next[s])
+            CK(cudaMemcpyAsync(C->d_sm_fast_next[s], C->h_sm_fast_next[s],
+                               (size_t)C->nfast_next[s] * sizeof(uint4),
+                               cudaMemcpyHostToDevice, st));
     }
     CK(cudaEventRecord(C->ev_sm, st));
     C->sm_next_ok = 1;
@@ -1841,6 +1876,9 @@ static int pipe_td_take_next(pipe_td_t *C, const qlat_t *L, int issued)
         std::swap(C->d_sm[s], C->d_sm_next[s]);
         std::swap(C->h_sm[s], C->h_sm_next[s]);
         std::swap(C->nsm[s], C->nsm_next[s]);
+        std::swap(C->d_sm_fast[s], C->d_sm_fast_next[s]);
+        std::swap(C->h_sm_fast[s], C->h_sm_fast_next[s]);
+        std::swap(C->nfast[s], C->nfast_next[s]);
     }
     return 1;
 }
@@ -1851,7 +1889,8 @@ static int pipe_td_advance_small(pipe_td_t *C, uint32_t delta_j,
     if (!delta_j) return 0;
     for (int s = 0; s < 2; s++) {
         if (!C->nsm[s]) continue;
-        k_tdsmall_advance<<<blocks, threads>>>(C->d_sm[s], C->nsm[s], delta_j);
+        k_tdsmall_advance<<<blocks, threads>>>(C->d_sm[s], C->d_sm_fast[s],
+                                               C->nsm[s], C->nfast[s], delta_j);
         CK(cudaGetLastError());
     }
     return 0;
@@ -1874,14 +1913,26 @@ static int pipe_td_verify(pipe_td_t *C, int side, uint32_t n, int logI,
 {
     uint32_t *d_fac = NULL, *d_faccnt = NULL;
     uint32_t *hfac = NULL, *hfn = NULL;
-    uint8_t *hstat = NULL;
-    bn_t *hcof = NULL;
+    uint8_t *hstat = NULL, *hbits_prod = NULL, *hbits_ref = NULL;
+    bn_t *hcof_prod = NULL, *hcof_ref = NULL;
     int64_t *ha = NULL, *hb = NULL;
-    uint32_t checked = 0, bad = 0, overflowed = 0, maxfac = 0;
+    uint32_t checked = 0, bad = 0, prod_mismatch = 0, overflowed = 0, maxfac = 0;
     const tdpoly_t *P = &C->hpoly[side];
     int rc = 0;
 
 #define VERIFY_CK(x) do { if (CUDA_CHECKED(x)) { rc = -1; goto out; } } while (0)
+    /* Snapshot the production TD output (k_td_scan_* + k_td_norm_and_div)
+     * BEFORE k_td<1,1,0> overwrites C->d_cof / C->d_cofbits, so this gate
+     * cross-checks every survivor against the independent scalar reference
+     * and reconstructs norms from the production cofactors. */
+    hcof_prod = (bn_t *)malloc((size_t)n * sizeof(bn_t));
+    hbits_prod = (uint8_t *)malloc((size_t)n);
+    if (!hcof_prod || !hbits_prod) { rc = -1; goto out; }
+    VERIFY_CK(cudaMemcpy(hcof_prod, C->d_cof[side], (size_t)n * sizeof(bn_t),
+                         cudaMemcpyDeviceToHost));
+    VERIFY_CK(cudaMemcpy(hbits_prod, C->d_cofbits[side], (size_t)n,
+                         cudaMemcpyDeviceToHost));
+
     VERIFY_CK(cudaMalloc(&d_fac, (size_t)n * TD_FMAX * 4));
     VERIFY_CK(cudaMalloc(&d_faccnt, (size_t)n * 4));
     k_td<1, 1, 0, SLABBED><<<blocks, threads>>>(C->d_a, C->d_b, C->d_x, NULL, n, logI,
@@ -1900,17 +1951,20 @@ static int pipe_td_verify(pipe_td_t *C, int side, uint32_t n, int logI,
     hfac = (uint32_t *)malloc((size_t)n * TD_FMAX * 4);
     hfn = (uint32_t *)malloc((size_t)n * 4);
     hstat = (uint8_t *)malloc((size_t)n);
-    hcof = (bn_t *)malloc((size_t)n * sizeof(bn_t));
+    hcof_ref = (bn_t *)malloc((size_t)n * sizeof(bn_t));
+    hbits_ref = (uint8_t *)malloc((size_t)n);
     ha = (int64_t *)malloc((size_t)n * 8);
     hb = (int64_t *)malloc((size_t)n * 8);
-    if (!hfac || !hfn || !hstat || !hcof || !ha || !hb) { rc = -1; goto out; }
+    if (!hfac || !hfn || !hstat || !hcof_ref || !hbits_ref || !ha || !hb) { rc = -1; goto out; }
     VERIFY_CK(cudaMemcpy(hfac, d_fac, (size_t)n * TD_FMAX * 4,
                          cudaMemcpyDeviceToHost));
     VERIFY_CK(cudaMemcpy(hfn, d_faccnt, (size_t)n * 4,
                          cudaMemcpyDeviceToHost));
     VERIFY_CK(cudaMemcpy(hstat, C->d_status[side], (size_t)n,
                          cudaMemcpyDeviceToHost));
-    VERIFY_CK(cudaMemcpy(hcof, C->d_cof[side], (size_t)n * sizeof(bn_t),
+    VERIFY_CK(cudaMemcpy(hcof_ref, C->d_cof[side], (size_t)n * sizeof(bn_t),
+                         cudaMemcpyDeviceToHost));
+    VERIFY_CK(cudaMemcpy(hbits_ref, C->d_cofbits[side], (size_t)n,
                          cudaMemcpyDeviceToHost));
     VERIFY_CK(cudaMemcpy(ha, C->d_a, (size_t)n * 8,
                          cudaMemcpyDeviceToHost));
@@ -1920,6 +1974,8 @@ static int pipe_td_verify(pipe_td_t *C, int side, uint32_t n, int logI,
     for (uint32_t k = 0; k < n; k++) {
         bns_t acc; bn_t t;
         int64_t a, b; uint64_t ua, ub; int sa, sb;
+        if (bn_cmp(&hcof_prod[k], &hcof_ref[k]) != 0 ||
+            hbits_prod[k] != hbits_ref[k]) prod_mismatch++;
         if (hstat[k] != COF_ACCEPT && hstat[k] != COF_SPLIT) continue;
         if (hfn[k] > maxfac) maxfac = hfn[k];
         if (hfn[k] > TD_FMAX) { overflowed++; continue; }
@@ -1936,14 +1992,20 @@ static int pipe_td_verify(pipe_td_t *C, int side, uint32_t n, int logI,
             for (int e = 0; e < P->deg - d; e++) { bn_mul_u64(&t, ub); sgn *= sb; }
             bns_addmag(&acc, &t, sgn);
         }
-        t = hcof[k];
+        t = hcof_prod[k];
         for (uint32_t z = 0; z < hfn[k]; z++)
             bn_mul_u64(&t, (uint64_t)hfac[(size_t)k * TD_FMAX + z]);
         if (bn_cmp(&t, &acc.m) != 0) bad++;
     }
     printf("    side %d: factors x cofactor == norm  %u of %u  %s"
            "   (most factors %u of %d)\n",
-           side, checked - bad, checked, bad ? "FAIL" : "PASS", maxfac, TD_FMAX);
+           side, checked - bad, checked, (bad || prod_mismatch) ? "FAIL" : "PASS",
+           maxfac, TD_FMAX);
+    if (prod_mismatch) {
+        fprintf(stderr, "    side %d: production TD vs reference k_td mismatch"
+                " on %u of %u survivors\n", side, prod_mismatch, n);
+        rc = -1;
+    }
     if (bad) rc = -1;
     if (overflowed) {
         fprintf(stderr, "    side %d: %u candidates had more than %d factors;"
@@ -1951,11 +2013,13 @@ static int pipe_td_verify(pipe_td_t *C, int side, uint32_t n, int logI,
         rc = -1;
     }
     if (cfg->cofgate &&
-        td_gate_cofactors_part(cfg->cofgate, n, ha, hb, hcof, side,
+        td_gate_cofactors_part(cfg->cofgate, n, ha, hb, hcof_prod, side,
                                gate_found) != 0) rc = -1;
 
 out:
-    free(hfac); free(hfn); free(hstat); free(hcof); free(ha); free(hb);
+    free(hfac); free(hfn); free(hstat);
+    free(hcof_prod); free(hbits_prod); free(hcof_ref); free(hbits_ref);
+    free(ha); free(hb);
     cudaFree(d_fac); cudaFree(d_faccnt);
 #undef VERIFY_CK
     return rc;
@@ -2166,13 +2230,49 @@ static int pipe_td_perq(pipe_td_t *C, const qlat_t *L, const bench_cfg_t *cfg,
          * k_td, k_classify, the compaction and the record pass read only
          * TD's own buffers */
         if (si && two_free) CK(cudaEventRecord(two_free));
-        k_td<1, 0, 0, SLABBED><<<blocks, threads>>>(
-            C->d_a, C->d_b, C->d_x, NULL, n, cfg->logI, C->d_poly[side],
-            side == cfg->sq_side ? (uint32_t)L->q : 0u,
-            C->d_plist[side], C->d_pcnt[side], PIPE_K,
-            C->d_sm[side], C->nsm[side],
-            C->d_cof[side], C->d_cofbits[side], C->d_flags, NULL, NULL, NULL, 0,
-            j_base);
+        if (C->nsm[side] <= 65535u && C->nfast[side] > 0u) {
+            const uint64_t wave_thr = (uint64_t)blocks * (uint64_t)threads;
+            const uint32_t nfast = C->nfast[side];
+            const uint32_t nslow = C->nsm[side] - nfast;
+            const tdsmall_t *sm_slow = C->d_sm[side] + nfast;
+            if ((uint64_t)n * 20u >= wave_thr * 23u) {
+                /* >= 1.15 waves: 2 survivors/thread amortises LDS.128 & rt*j */
+                const uint32_t b2 = (n + 511u) >> 9;
+                k_td_scan_2x<SLABBED><<<b2, 256>>>(
+                    C->d_x, n, cfg->logI, C->d_sm_fast[side], nfast,
+                    sm_slow, nslow, C->d_smhit, C->d_smcnt, j_base);
+            } else if ((uint64_t)n * 5u >= wave_thr * 2u) {
+                /* 0.40 .. 1.15 waves: 1 survivor/thread avoids 2x wave quant */
+                const uint32_t b1 = (n + 255u) >> 8;
+                k_td_scan_1x<SLABBED><<<b1, 256>>>(
+                    C->d_x, n, cfg->logI, C->d_sm_fast[side], nfast,
+                    sm_slow, nslow, C->d_smhit, C->d_smcnt, j_base);
+            } else {
+                /* < 0.40 waves: 8 lanes per pair of survivors (4 lanes/surv,
+                 * register-buffered, shares LDS.128 & rt*j on same_j) */
+                const uint64_t pairs = ((uint64_t)n + 1u) >> 1;
+                const uint32_t bg = (uint32_t)((pairs * 8u + 255u) >> 8);
+                k_td_scan_subwarp_2x<8, SLABBED><<<bg, 256>>>(
+                    C->d_x, n, cfg->logI, C->d_sm_fast[side], nfast,
+                    sm_slow, nslow, C->d_smhit, C->d_smcnt, j_base);
+            }
+            const uint32_t bdiv = (n + 255u) >> 8;
+            k_td_norm_and_div<SLABBED><<<bdiv, 256>>>(
+                C->d_a, C->d_b, C->d_x, n, cfg->logI, C->d_poly[side],
+                side == cfg->sq_side ? (uint32_t)L->q : 0u,
+                C->d_plist[side], C->d_pcnt[side], PIPE_K,
+                C->d_sm[side], C->d_sm_fast[side], nfast, C->nsm[side],
+                C->d_smhit, C->d_smcnt,
+                C->d_cof[side], C->d_cofbits[side], C->d_flags, j_base);
+        } else {
+            k_td<1, 0, 0, SLABBED><<<blocks, threads>>>(
+                C->d_a, C->d_b, C->d_x, NULL, n, cfg->logI, C->d_poly[side],
+                side == cfg->sq_side ? (uint32_t)L->q : 0u,
+                C->d_plist[side], C->d_pcnt[side], PIPE_K,
+                C->d_sm[side], C->nsm[side],
+                C->d_cof[side], C->d_cofbits[side], C->d_flags, NULL, NULL, NULL, 0,
+                j_base);
+        }
         CK(cudaEventRecord(E[e + 2]));
         k_classify<<<blocks, threads>>>(C->d_cof[side], C->d_cofbits[side],
                                         C->d_b, n, lpb[side], mfb[side],
@@ -2223,6 +2323,7 @@ static int pipe_td_perq(pipe_td_t *C, const qlat_t *L, const bench_cfg_t *cfg,
                     side == cfg->sq_side ? (uint32_t)L->q : 0u,
                     C->d_plist[side], C->d_pcnt[side], PIPE_K,
                     C->d_sm[side], C->nsm[side],
+                    C->d_sm_fast[side], C->nfast[side],
                     C->d_ccof[side], C->d_cbits[side], C->d_flags,
                     C->d_cfac[side], C->d_cfn[side], TD_FMAX, j_base, dn);
         }
@@ -2840,9 +2941,11 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
     memset(&Q, 0, sizeof Q); memset(&QO, 0, sizeof QO);
 #define PIPE_CK(x) do { if (CUDA_CHECKED(x)) { rc = -1; goto done; } } while (0)
 /* Headroom left for the per-q buffers that grow on demand after all
- * one-time setup -- measured at 0.12 GB at 15e (finding 94). ONE constant:
- * both bucket arrays are checked against it, and a margin that applied to
- * only one of them would reinstate the bug the second check exists to fix. */
+ * one-time setup -- measured at 0.12 GB at 15e (finding 94), plus ~6-18 MB
+ * for Row 60's d_smhit/d_smcnt hit buffer (49 B/slot at n + n/8 + 1024).
+ * ONE constant: both bucket arrays are checked against it, and a margin that
+ * applied to only one of them would reinstate the bug the second check exists
+ * to fix. */
 #define PIPE_VRAM_MARGIN (512u * 1024u * 1024u)
     /* --qspan's events are created HERE, not with their accumulators above,
      * because both validation gates return -1 without passing through `done:`
@@ -3057,7 +3160,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                         if (n > sp_hi) sp_hi = n;
                     }
                 printf("  sparse apply: %d block%s of 512 threads per SM"
-                       " (32160 / 31456 B static shared memory)",
+                       " (32160 / 31968 B static shared memory)",
                        sp_nb, sp_nb == 1 ? "" : "s");
                 if (sp_nb < sp_hi)
                     printf(" -- the fewest of its instances; another runs %d", sp_hi);
@@ -3567,7 +3670,23 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
     if (cfg->norm_mode == NORM_INTERP)
         printf("  --norm interp: side 1's apply uses guarded 128-cell quadratic"
                " log-norm interpolation (approximate; exact Horner fallback on"
-               " steep/sign-change spans)\n");
+               " steep/sign-change spans%s)\n",
+               cfg->norm_mode_default ? "; this card's default" : "");
+    else if (cfg->norm_mode_default) {
+        const uint32_t athr = (uint32_t)(cfg->apply_threads ? cfg->apply_threads : 512);
+        if (!norm_interp_shape_ok(cfg->logI, cfg->log_region, athr))
+            printf("  --norm horner: side 1's apply uses exact per-position Horner"
+                   " log norm (default interp needs --region in 7..logI and"
+                   " 64..960 words/warp in multiples of 64)\n");
+        else
+            printf("  --norm horner: side 1's apply uses exact per-position Horner"
+                   " log norm (this card's default; --norm interp is on by"
+                   " default only on sm_86, sm_89 and sm_120, where it was"
+                   " timed)\n");
+    } else {
+        printf("  --norm horner: side 1's apply uses exact per-position Horner"
+               " log norm\n");
+    }
     if (cfg->norm_gate)
         printf("  --norm-gate: side 0's apply computes the log norm only under"
                " side 1's survivors\n");

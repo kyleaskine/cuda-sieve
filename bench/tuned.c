@@ -19,12 +19,14 @@ void tuned_card_defaults(int cc_major, int cc_minor, int logI,
         d->ss_warp_cut = TUNED_CARD_SS_WARP_CUT_SM89;
     if (cc_major == 8 && (cc_minor == 6 || cc_minor == 9)) {
         d->sparse_apply = 1;
+        d->norm_interp = 1;
         if (logI == TUNED_CARD_FILL_LOGI)
             d->fill_blocks = TUNED_CARD_FILL_BLOCKS;
     }
     if (cc_major == 12 && cc_minor == 0) {
         d->slab_fill_ahead = 1;
         d->sparse_apply = 1;
+        d->norm_interp = 1;
     }
 }
 

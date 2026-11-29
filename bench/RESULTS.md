@@ -21014,7 +21014,11 @@ Design iterations that produced V4:
 | `snfs301` (`I16, J=32768`) | 107 q | 120.695 | **116.380** | **−3.58%** (4/4) | −11.66% | 10,650 → 10,650 (0) |
 | `c135` (`I13, J=4096`) | 400 q | 2.420 | **2.385** | **−1.45%** (4/4) | −5.51% | 102,856 → 102,856 (0) |
 
-- **Port & policy:** Enabled in `--pipeline` (side 1 only) and standalone harness via `--norm interp`. `--norm const` stays refused under `--pipeline`; unsupported launch shapes (`!norm_interp_shape_ok`) are refused upfront rather than silently falling back; `ckpt.h` appends `norm=interp` to the resume fingerprint only when active (default `horner` fingerprints unchanged); `runlog_note("fill", ...)` logs `norm=interp|horner`. Remains opt-in while `--norm horner` stays the default.
+- **Ada (`sm_89`) & Ampere (`sm_86`) confirmation (2026-11-27, 4 interleaved rounds, `--no-tuned`, `0a0ce96`, `R58` vs `R57+58` relations 100% byte-identical on all 4 runs):**
+  - **RTX 4080 SUPER (`sm_89`, 80 SMs, 736 GB/s):** `c194` `120.31 → 116.67 ms/q` (**−3.03%**, 4/4; apply `46.24 → 42.57`, −7.94%, 3,344 rels); `de222b73` `70.31 → 69.92 ms/q` (**−0.54%**, 4/4; apply `22.64 → 22.25`, −1.72%, 20,499 rels — smaller gain on survivor-heavy `de222b73` because 80 SMs at 9.2 GB/s/SM already hide most Horner FP32 ALU behind side-1 bucket reads + concurrent `TD + classify`).
+  - **RTX 3060 (`sm_86`, 28 SMs, 360 GB/s):** `de222b73` `318.42 → 308.03 ms/q` (**−3.26%**, 4/4; apply `55.16 → 45.17`, **−18.11%**, 20,499 rels); `c194` `507.16 → 485.36 ms/q` (**−4.30%**, 4/4; apply `100.96 → 80.86`, **−19.91%**, 3,344 rels).
+
+- **Port & policy:** Promoted to default under `--pipeline` (side 1 only) on the timed architectures (`sm_86`, `sm_89`, `sm_120` via `tuned_card_defaults`) whenever `norm_interp_shape_ok` holds (falling back to exact `horner` with a banner note on untimed cards or unsupported launch shapes), while keeping `--norm horner` as both the `--pipeline` opt-out and the standalone harness default (for `--verify`), refusing `--norm const` under `--pipeline`, and refusing *explicit* `--norm interp` on unsupported shapes. `ckpt.h` deliberately excludes norm mode from the resume fingerprint so checkpoints written before or across the default switch resume seamlessly; `runlog_note("fill", ...)` logs `norm=interp|horner`. **Post-default fat gates (`work/port57-default/`, `GPU_ARCH=all CF_LMAX=4`, `bench/bench` `77e73886` installed 2026-11-28 00:04, Kyle's call):** `make check` (`cofcheck.sh` 115/115 incl. default, explicit `--norm horner`, shape fallback, and refusals), `fillcheck.sh` 125/125, `qhcheck.sh` 14/14 (0 memcheck errors), `abcheck.sh` 36/36 under `--norm horner` and 7/7 `cof`/`stop` (497,913 rels) byte-identical under default `--norm interp` vs `c3fc9b5a`.
 
 ---
 
@@ -21063,3 +21067,87 @@ Key mechanisms and design calls:
 | **SNFS-301** (`L=4` alg, `L=3` rat) | 107 q, 10,650 (`B=N=I`) | 124.825 | **120.695 (−3.31%, 4/4)** | 3.6 → 2.9 (−19.4%) | **14.1 → 11.2 (−20.6%)** | **116.380 (−6.77%)** |
 | **NFS@Home I16 (`nfs`)** (`L=3` both) | 106 q, 7,495 (`B=N=I`) | 102.765 | **101.380 (−1.35%, 4/4)** | 1.2 → 1.0 (−16.7%) | **4.8 → 4.0 (−16.7%)** | **96.340 (−6.25%)** |
 | **de222b73** (`L=3` both, `--sq-side 0`) | 194 q, 20,500→20,499 (`N=I`) | 72.520 | **70.695 (−2.52%, 4/4)** | 3.4 → 2.8 (−17.6%) | **5.8 → 4.6 (−20.7%)** | **67.580 (−6.81%)** |
+
+### 4. Ada (`sm_89`) & Ampere (`sm_86`) confirmation (2026-11-27, 4 interleaved rounds, `--no-tuned`, `0a0ce96` vs `dfc21ba --sparse-apply`)
+
+| Card & Job | Band (`q`, rels) | `OLD` (`ms/q`) | **Row 58 ECM** (`ms/q`, Δwall, wins) | Rat queue (`ms/q`) | Alg queue (`ms/q`) | **Combined w/ Row 57 `--norm interp`** |
+|---|---|---:|---:|---:|---:|---:|
+| **RTX 4080 SUPER** (`sm_89`) `de222b73` | 194 q, 20,500→20,499 (`N=I`) | 71.19 | **70.31 (−1.24%, 4/4)** | 1.94 → 1.65 (−14.9%) | **3.65 → 3.06 (−16.2%)** | **69.92 (−1.78%)** |
+| **RTX 4080 SUPER** (`sm_89`) `c194` | 30 q, 3,344 (`B=N=I`) | 121.53 | **120.31 (−1.00%, 4/4)** | 2.71 → 2.29 (−15.5%) | **5.10 → 4.21 (−17.5%)** | **116.67 (−4.00%)** |
+| **RTX 3060** (`sm_86`) `de222b73` | 194 q, 20,500→20,499 (`N=I`) | 320.87 | **318.42 (−0.76%, 4/4)** | 4.56 → 3.84 (−15.8%) | **11.32 → 9.26 (−18.2%)** | **308.03 (−4.00%)** |
+| **RTX 3060** (`sm_86`) `c194` | 30 q, 3,344 (`B=N=I`) | 509.88 | **507.16 (−0.53%, 4/4)** | 5.44 → 4.63 (−14.9%) | **13.62 → 11.20 (−17.8%)** | **485.36 (−4.81%)** |
+
+Zero regressions on any card; Kyle signed off on keeping Row 58 ECM as the universal default.
+
+---
+
+## Finding 169 — Fresh `nsys` + `ncu` profile on the post-Rows-53/56/57/58 baseline (`77e73886`, RTX 5070, 2026-11-28)
+
+Full `nsys` timelines (5 jobs: `c135`, `de222b73`, `nfs`, `snfs301`, `AS276`) and `ncu --set full --import-source yes` roofline/source profiles (`de222b73`, `nfs`, `AS276`) on the idle RTX 5070 (`sm_120`, `--no-tuned`, installed fat `77e73886`; `work/profile-20261128/`), replacing Finding 147's Nov 1 accounting. `tunedgate.sh` also passed 48/48 on `77e73886` on the idle card.
+
+### 1. Steady-state `nsys` breakdown (`work/profile-20261128/nsys_summary.txt`, `timeline_summary.txt`)
+
+Steady-state GPU idle is **0.46–0.60%** on all four I16 jobs (**6.94%** on `c135`), with average concurrency **1.33×–1.54×**. Per-kernel `ms/q` (`%` of summed kernel time / `%` overlapped with other kernels):
+
+| Kernel / Stage | `c135` (`2.44 ms/q`) | `de222` (`69.26 ms/q`) | `nfs` (`96.86 ms/q`) | `snfs301` (`114.92 ms/q`) | `AS276` (`111.18 ms/q`) |
+|---|---:|---:|---:|---:|---:|
+| Side-1 `k_apply` (`interp`) | 0.50 (14% / 8%) | 13.43 (15% / 65%) | 38.40 (26% / 83%) | 31.29 (19% / 84%) | 39.62 (24% / 83%) |
+| Side-1 `k_fill_atomic` (ahead `g614`) | — | 12.98 (14% / 99%) | 38.41 (26% / 100%) | 40.22 (24% / 100%) | 38.16 (23% / 100%) |
+| Side-1 `k_fill_atomic` (slab-0 serial) | 1.36* (39% / 60%) | 7.71 (8% / 22%) | 7.85 (5% / 10%) | 7.36 (4% / 13%) | 7.86 (5% / 10%) |
+| Side-0 `k_fill_atomic` (gated `g4608`) | *(in merged)* | 14.52 (16% / 35%) | 19.01 (13% / 50%) | 28.71 (17% / 59%) | 20.25 (12% / 44%) |
+| Side-0 `k_apply_sparse` | 0.22 (6% / 78%) | 6.08 (7% / 33%) | 7.82 (5% / 67%) | 12.28 (7% / 46%) | 8.39 (5% / 66%) |
+| `k_td` (norms + small-prime TD) | 0.40 (11% / 73%) | 11.63 (13% / 33%) | 8.51 (6% / 21%) | 10.27 (6% / 18%) | 9.03 (6% / 18%) |
+| `k_resieve_scatter` | 0.48 (14% / 95%) | 7.25 (8% / 64%) | 11.89 (8% / 69%) | 11.65 (7% / 72%) | 11.94 (7% / 75%) |
+| `k_cofac` (ECM) | 0.09 (3% / 0%) | 8.40 (9% / 0%) | 4.75 (3% / 0%) | 13.58 (8% / 0%) | 15.86 (10% / 0%) |
+| `k_transform` | 0.16 (5% / 93%) | 3.21 (4% / 87%) | 3.51 (2% / 95%) | 3.11 (2% / 91%) | 3.35 (2% / 97%) |
+
+*\*`c135` uses `k_fill_merged` for both sides combined.*
+
+### 2. `ncu` roofline & source-level findings (`work/profile-20261128/ncu_summary.txt`)
+
+- **`k_td` (NEW Row 60 — top output-identical lead):** Now that apply is much faster, the sieve stream finishes ahead of `TD` and stalls on `k_td`, leaving **67–82% of `k_td` exposed on the critical path** (`11.6 ms/q` on `de222`, `8.5–10.3 ms/q` on `nfs`/`snfs301`/`AS276`). `ncu` on `de222` (`3.60 ms` side 1 + `3.58 ms` side 0 per slab): **`94 regs`, 31.0% achieved occupancy, `SM=43%`, `DRAM=1.7%`, `IPC=1.75`**. Source PC sampling puts **~92% of samples** inside the `tdsmall` scan (`td.cuh:1005-1039`; actual `bn_t` norm + `td_divide_out` is ~3%), with `if (g > 1)` (16.0% samp / 14.2% inst), `if (tile[e].magic)` (10.0% / 8.5%), `td_mod_magic` (`__umulhi`+shift+mul+sub), and `for (z < TD_MAXHIT)` (7.5% / 8.6%) running across all ~6,635 small primes per survivor while `bn_t N` + `hitp[16]` + `hitr[16]` sit live in 94 registers.
+- **`k_apply_sparse` (NEW Row 61 — output-identical):** `de222` 1-row (`3.04 ms`, `SM=72%`, `IPC=2.89`, `active=17.8/32`) spends **34.3% of samples** (`2.0%` inst, `barrier: 96%`) stalled at `__syncthreads()`, and `nfs` 2-row (`3.20 ms`, `SM=61%`, `IPC=2.65`, `active=22.9/32`) spends **43.4% of samples** (`4.8%` inst, `barrier: 92%`) at `__syncthreads()` — caused by Phase 2 thread-tier load imbalance (`tid 0` walks `m = 257` with ~255 `sparse_add` hits while high `tid` walks `m ~ 4000` with ~16 hits).
+- **`--slab-fill-ahead` overrun + q-boundary gap (Row 50 part 2):** Clean side-1 `k_apply` (`NORM_INTERP`) is now `4.74 ms/slab` (`de222`) and `6.50–6.53 ms/slab` (`nfs`/`AS276`), so `g614` ahead-fill (`12.5–13.8 ms/slab`) overruns `k_apply` by `2.0–4.7 ms/slab` and collides with `fill_s0`, while slab-0 side-1 fill (`7.4–8.2 ms/q`) remains 80–90% serialized at the q boundary.
+- **Side-1 `k_apply` (`NORM_INTERP`) post-Row-57 (`de222` `5.20 ms`, `SM=80.5%`, `IPC=3.19`; `nfs` `8.25 ms`, `SM=77.0%`, `IPC=3.11`):** `NORM_INTERP` init is down to **10.0–10.8%** (`Pass 2` fallback 0.1–0.2%); remaining samples are `small: thread tier` **33.4% / 22.3%** (`long_sb: 36%`), `small: block + warp` (Row 59) **15.8% / 24.9%**, `bucket apply` **15.3% / 11.3%** (`long_sb: 85%`), `threshold scan` **12.7% / 11.9%** (`barrier: 46–56%`), and `tiny-fold` **9.1% / 8.2%** (Row 29 per-entry loop leftover).
+- **`k_fill_atomic`, `k_resieve_scatter`, `k_cofac`:** Both side-1 (`L2=77–78%`, `SM=26%`) and side-0 gated (`L2=71–73%`, `SM=29–32%`) fill remain L2-request-rate bound (`14.5–28.7 ms/q` side 0); `k_resieve_scatter` is balanced (`SM=46–51%`, `L2=23–43%`, `DRAM=27–33%`, `2.7–3.0 ms/slab`); `k_cofac<4,1,1>` on `AS276` runs `SM=48%`, `occ=20.5/33.3%`, `active=9.3/32` due to early-exit warp divergence across the 8-curve round.
+
+---
+
+## Finding 170 — Row 60 (`k_td` Granlund–Montgomery decoupled scan) + Row 61 (`k_apply_sparse` zero-atomic load balancing & 1-word rank): −4.3% to −11.2% end-to-end wall across all 5 jobs, 100% byte-identical (2026-11-28)
+
+Both changes were prototyped, profiled (`nsys` + `ncu`), tuned, and verified in isolation (`work/row60-ktd/`, `work/row61-sparse/`, `work/row60+61/`), then ported into `bench/` (`td.cuh`, `bench_kernels.cu`, `pipeline.cuh`) and installed as fat `GPU_ARCH=all CF_LMAX=4` binary `c3e60dbd` (37 MB).
+
+### 1. Row 60 — `k_td` small-prime scan redesign (`td.cuh`, `bench_kernels.cu`, `pipeline.cuh`)
+
+- **Partitioned 16-byte Granlund–Montgomery fast table:** `td_fill_small` partitions odd `g == 1` (`3 <= m <= 2^30`) entries (`~99.95%` of small primes, e.g. `6,539 / 6,542` on `de222`) into `uint4 {rt, neg_cst, inv_m, 0xFFFFFFFFu/m}`, packing the 3–4 slow entries at the tail. Because `slab_td_jmax` proves `rt*j_local + hi <= 2^31 - 1` and `neg_cst < m <= 2^30`, `u = rt*j_local + hi + neg_cst < 3·2^30 < 2^32` never wraps, making `(uint32_t)(u * inv_m) <= lim` exact for divisibility. `k_tdsmall_advance` updates `sm_fast[t].y` in lockstep across slabs; `k_td_record_warp` reuses `sm_fast` in half the SMEM (`8 KB` vs `16 KB`, `1.31–1.55×` faster).
+- **Decoupled 100%-occupancy scan + norm/div:** Splitting the small-prime scan (`k_td_scan_*`, `34–40` regs, `0 B` stack/spills, `8 KB` SMEM = `100%` occupancy) from `bn_t` norm evaluation and divisions (`k_td_norm_and_div`, `80` regs, `0` spills) removes the 94-reg / 31%-occ bottleneck. Up to `TD_SMHIT_K = 24` `uint16_t` hit indices per survivor are buffered; rare overflows set `hit_cnt = 255` and fall back to an exact inline scan (stress-tested with `-DTD_SMHIT_K=2`, forcing >95% overflow on `c135` and `de222`, 100% byte-identical).
+- **Wave-aware 3-tier scan dispatch** (`wave_thr = blocks * threads`):
+  - `< 0.40` waves: `k_td_scan_subwarp_2x<8>` (8 lanes per survivor pair, register-buffered in `uint64_t` with `0 B` stack, shares `LDS.128` + `rt*j` on `same_j`)
+  - `0.40–1.15` waves: `k_td_scan_1x` (4× unrolled, avoids `2x` wave quantization)
+  - `>= 1.15` waves: `k_td_scan_2x` (2 survivors/thread, 4× unrolled, shares `LDS.128` + `rt*j` on `same_j`)
+- **`nsys` kernel speedup:** actual TD GPU time dropped **`3.0–3.15×`** (`de222`: `~11.5 → 3.82 ms/q`, solo `~8.4 → 1.61 ms/q`; `snfs301`: `10.05 → 3.19 ms/q`, solo `8.16 → 2.05 ms/q`), and `k_td_record_warp` dropped **`1.31–1.55×`** (`331 → 213 µs` on `de222`, `145 → 111 µs` on `snfs301`).
+
+### 2. Row 61 — `k_apply_sparse` zero-atomic load balancing & 1-word rank (`bench_kernels.cu`, `pipeline.cuh`)
+
+- **`s_pos`/`s_sum` union + full per-word `s_rank[NROWS * 2048]`:** Phase 1 reads `s_buf.pos[idx]` and overwrites `s_buf.pos[idx]` (`uint16_t` alias of `s_buf.sum[idx >> 1]`, 1 survivor/thread to halve Phase-1 barrier tail), freeing `11.3 KB` (1-row) / `6.1 KB` (2-row). That pays for exact per-word `s_rank[w]` (collapsing `sparse_add` from 4-word rank + 3 conditional SMEM loads/popcs down to `s_rank[w] + __popc(gw & (bit - 1u))`) AND raises `MAX_NS` to **`9728`** (1-row, `32,160 B`, cutting `de222` dense fallback `10,109 → 4,154` blocks and `snfs301` `10,924 → 3,079`) and **`3328`** (2-row, `31,968 B`), holding 3 blocks/SM (`100%` occupancy).
+- **Direct Phase 4:** walks `s_gate[w]` directly with `s_rank[w]` + `idx++`, eliminating `s_gate` zeroing, `atomicOr`, and 2 `__syncthreads()` barriers.
+- **Zero-atomic Phase 2 load balancing:** `SPARSE_WRP_SHIFT = 6` (`wcut = I >> 6 = 1024` at `I16`, clamped to `[nwrp, nsplit]`) feeds a batched serpentine warp tier (`1` parallel `ss_setup` per warp/row) into a static 512-prime thread tier whose stripe 0 reverses warp order (`((15 - warp) << 5) | lane`, 100% coalesced, 0 atomics), cutting 16-warp work skew from `59.9% → ~11%`. (Dynamic `atomicAdd` work-stealing in v1/v2 cut the barrier stall but added `+46M` thread-tier warp instructions and regressed `c135` by `+1.13%`; the zero-atomic static version eliminated all spills across all 8 instances — `40` regs, `0 B` stack, `0` spills — and turned `c135` into a `-1.81%` win.)
+- **`ncu` kernel speedup (same launch, SM-cycles = `inst / (IPC_el * 48)`):**
+  - `de222` 1-row: `7.85M → 6.20M` SM-cycles (**−21.0%** even while absorbing 5,955 formerly overflowing rows), `SM 72.2% → 84.7%`, `IPC 2.87 → 3.34`, `inst 1081.7M → 994.0M` (−8.1%).
+  - `nfs` 2-row: `4.59M → 3.66M` SM-cycles (**−20.3%**), `SM 60.9% → 82.6%`, `IPC 2.40 → 3.23`, `active 22.9 → 24.2/32`.
+
+### 3. End-to-end 4-round 3-way interleaved A/B (RTX 5070, `--no-tuned`, vs installed `77e73886`)
+
+| Job | Shape | Base `77e73886` (`ms/q`) | + Row 60 (`ms/q`, Δ, wins) | + Row 61 (`ms/q`, Δ vs R60, wins) | **Combined Δ (wins)** | `apply` (R60→R60+61) |
+|---|---|---:|---:|---:|---:|---:|
+| `c135` | `I13 J4096` (1 slab) | `2.34` | `2.21` (`−5.76%`, 4/4) | `2.17` (`−1.81%`, 3/4) | **`−7.46%` (−0.17 ms/q, 4/4)** | `0.87 → 0.83` |
+| `de222` | `I16 J16384` (2 slabs) | `68.53` | `62.24` (`−9.17%`, 4/4) | `60.87` (`−2.21%`, 3/4) | **`−11.18%` (−7.66 ms/q, 4/4)** | `21.84 → 20.40` |
+| `nfs` | `I16 J32768` (4 slabs) | `96.66` | `93.21` (`−3.57%`, 4/4) | `92.52` (`−0.73%`, 3/4) | **`−4.28%` (−4.14 ms/q, 4/4)** | `49.48 → 48.69` |
+| `snfs301` | `I16 J32768` (4 slabs) | `117.30` | `111.12` (`−5.27%`, 4/4) | `107.94` (`−2.86%`, 4/4) | **`−7.98%` (−9.36 ms/q, 4/4)** | `47.79 → 44.77` |
+| `AS276` | `I16 J32768` (4 slabs) | `109.07` | `103.92` (`−4.72%`, 4/4) | `103.61` (`−0.30%`, 3/4) | **`−5.01%` (−5.46 ms/q, 4/4)** | `49.40 → 48.66` |
+
+### 4. Fat build & full gate suite (`GPU_ARCH=all CF_LMAX=4`, `bench/bench` `c3e60dbd`, 2026-11-28)
+
+- `make -C bench check`: **all gates passed** (unit tests, `ckpttest` incl. norm-mode fingerprint invariance, `tunedtest` 96/96 incl. `norm_interp` per-card defaults, `tunecheck.sh`, `cofcheck.sh`, `fillcheck.sh`, `qhcheck.sh`).
+- `tunedgate.sh`: **48/48 passed** on pre-CR fat build `334603cc` (skipped on `c3e60dbd` while another process was on the card; no `tuned_lookup`/`tuned_judge` logic changed).
+- `abcheck.sh` vs prior installed `77e73886`: **36/36 cases 100% byte-identical** (`18/18` `sb`, `11/11` `cand`, `7/7` `cof`/`stop`, 0 failed, 0 skipped, 0 overflow warnings), plus 100% byte-identical `--relations` verified across all 5 A/B jobs (`c135`, `de222`, `nfs`, `snfs301`, `AS276`).

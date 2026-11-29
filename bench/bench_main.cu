@@ -317,12 +317,13 @@ static void usage(void)
 "                   records only under side 1's survivors\n"
 "                   [on, off under --fill-concurrent, which refuses it]\n"
 "  --fill-gate-shift N  positions per gate bit = 2^N, 0..5        [3]\n"
-"  --norm horner|interp  side 1's apply log-norm method             [horner]\n"
-"                   horner evaluates log2|F(a,b)| at every position (exact);\n"
+"  --norm interp|horner  side 1's apply log-norm method\n"
+"                   [interp on sm_86/89/120 when shape fits, else horner]\n"
 "                   interp uses guarded 128-cell quadratic interpolation with\n"
 "                   exact Horner fallback on steep/sign-change spans\n"
-"                   (approximate, opt-in; needs --region in 7..logI and\n"
-"                   64..960 words/warp in multiples of 64)\n"
+"                   (approximate; needs --region in 7..logI and 64..960\n"
+"                   words/warp in multiples of 64); horner evaluates\n"
+"                   log2|F(a,b)| at every position (exact)\n"
 "  --norm-gate / --no-norm-gate  --pipeline only; side 0's apply computes\n"
 "                   the log norm only where side 1 has a survivor\n"
 "                   [on with the gate, else off; refused without it]\n"
@@ -398,7 +399,7 @@ static void usage(void)
 "  --mode M         atomic | twolevel          [atomic]  (twolevel lost by 2.7x)\n"
 "  --stage S        fill | both | apply        [both]\n"
 "  --cells N        16 | 8 bits per sieve cell [16]  (8 is unsafe; cost only)\n"
-"  --norm M         horner | interp | const    [horner]  (const is harness-only)\n"
+"  --norm M         horner | interp | const    [horner; interp under --pipeline]\n"
 "  --apply-mode M   atomic | plain             [atomic]  (plain is racy)\n"
 "  --apply-threads N  threads per apply block  [512] (max 512)\n"
 "  --reps N         timing repetitions         [3]\n"
@@ -1332,7 +1333,8 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
     cfg.fill_blocks_card = 0; cfg.ss_warp_cut_card = 0;
 
     cfg.reps = 3; cfg.verify = 0;
-    cfg.stage = STAGE_BOTH; cfg.cell_bits = 16; cfg.norm_mode = NORM_HORNER;
+    cfg.stage = STAGE_BOTH; cfg.cell_bits = 16;
+    cfg.norm_mode = -1; cfg.norm_mode_default = 0;
     cfg.apply_atomic = 1; cfg.apply_threads = 0; cfg.allowance = 3.5 * 32.0;
     cfg.td_record_scalar = 0;
     cfg.small_sieve = 1; cfg.tiny_fold = 1; cfg.tiny_table = 1; cfg.side = 1;
@@ -2287,24 +2289,34 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
                 cfg.logI, cfg.pipeline ? "" : ", or --no-smallsieve");
         return 1;
     }
-    if (cfg.norm_mode == NORM_INTERP) {
+    {
         const uint32_t athr = (uint32_t)(cfg.apply_threads ? cfg.apply_threads : 512);
-        if (!norm_interp_shape_ok(cfg.logI, cfg.log_region, athr)) {
-            fprintf(stderr, "--norm interp needs --region in [7, logI] with"
-                    " 64..960 words/warp in multiples of 64 (got logI=%d,"
-                    " --region %d, --apply-threads %u)\n",
-                    cfg.logI, cfg.log_region, athr);
-            return 1;
+        /* --norm default (finding 167): exact Horner in the standalone harness
+         * (for --verify); under --pipeline it needs the card
+         * (tuned_card_defaults) and resolves at the device query below, beside
+         * --sparse-apply. An explicit --norm interp is validated here so
+         * unsupported shapes fail before touching the GPU. */
+        if (!cfg.pipeline && cfg.norm_mode < 0) {
+            cfg.norm_mode = NORM_HORNER;
         }
-        if (!cfg.pipeline && (cfg.cell_bits != 16 || !cfg.apply_atomic)) {
-            fprintf(stderr, "--norm interp needs 16-bit cells and"
-                    " --apply-mode atomic\n");
-            return 1;
-        }
-        if (!cfg.pipeline && cfg.verify) {
-            fprintf(stderr, "--verify checks exact Horner cells and does not"
-                    " apply to --norm interp\n");
-            return 1;
+        if (cfg.norm_mode == NORM_INTERP) {
+            if (!norm_interp_shape_ok(cfg.logI, cfg.log_region, athr)) {
+                fprintf(stderr, "--norm interp needs --region in [7, logI] with"
+                        " 64..960 words/warp in multiples of 64 (got logI=%d,"
+                        " --region %d, --apply-threads %u)\n",
+                        cfg.logI, cfg.log_region, athr);
+                return 1;
+            }
+            if (!cfg.pipeline && (cfg.cell_bits != 16 || !cfg.apply_atomic)) {
+                fprintf(stderr, "--norm interp needs 16-bit cells and"
+                        " --apply-mode atomic\n");
+                return 1;
+            }
+            if (!cfg.pipeline && cfg.verify) {
+                fprintf(stderr, "--verify checks exact Horner cells and does not"
+                        " apply to --norm interp\n");
+                return 1;
+            }
         }
     }
     /* Scale is free with 16-bit cells (see k_apply), but not unbounded: the
@@ -2715,6 +2727,18 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
             }
         }
 
+        /* --norm default under --pipeline (finding 167): guarded 128-cell
+         * quadratic log-norm interpolation on the timed architectures (sm_86,
+         * sm_89, sm_120 via tuned_card_defaults) whenever the launch shape
+         * fits; exact Horner elsewhere until timed on Turing/Hopper/A100. */
+        if (cfg.norm_mode < 0) {
+            const uint32_t athr = (uint32_t)(cfg.apply_threads ? cfg.apply_threads : 512);
+            cfg.norm_mode_default = 1;
+            cfg.norm_mode = (cfg.pipeline && card_def.norm_interp &&
+                             norm_interp_shape_ok(cfg.logI, cfg.log_region, athr))
+                                ? NORM_INTERP : NORM_HORNER;
+        }
+
         /* Armed HERE, not later: everything above this point is argument
          * checking that cannot stall for two minutes, and everything below it
          * -- factor-base generation, the GPU root finder, resume, and the band
@@ -2890,9 +2914,9 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
         int fb1_generated = 0;
         /* Options that belong to the measurement harness only. The pipeline
          * runs ONE configuration -- the one every gate was closed against:
-         * single-level atomic fill, 4 B records, 16-bit cells, the fp32/fp64
-         * Horner norm (or opt-in --norm interp), both stages, no repetitions,
-         * side 1 then side 0. Taking
+         * single-level atomic fill, 4 B records, 16-bit cells, guarded
+         * quadratic log-norm interpolation (or --norm horner), both stages, no
+         * repetitions, side 1 then side 0. Taking
          * a flag that changes none of that and running anyway is how a run gets
          * quoted as something it was not, so it is an error rather than a
          * silent no-op. */

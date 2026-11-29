@@ -768,7 +768,8 @@ typedef struct {
     /* ---- Path 2 ---- */
     int      stage;         /* STAGE_* below */
     int      cell_bits;     /* 16 = safe (doc default), 8 = unsafe, for cost   */
-    int      norm_mode;     /* NORM_* below */
+    int      norm_mode;     /* NORM_* below (-1 until resolved in bench_main)  */
+    int      norm_mode_default; /* 1 = resolved by default (interp under --pipeline when shape fits, else horner) */
     int      apply_atomic;  /* 1 = smem atomicAdd, 0 = racy plain += (probe)   */
     int      apply_threads; /* 0 = auto (APPLY_THREADS_DEFAULT), max APPLY_THREADS_MAX */
     /* A/B switch for the candidate recording pass: 1 restores the old
