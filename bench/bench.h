@@ -1129,7 +1129,8 @@ static inline int fill_blocks_auto(const bench_cfg_t *cfg)
 #define APPLY_THREADS_MAX     512
 
 /* k_cofac's block-size ceiling. Same rule as APPLY_THREADS_MAX: it is the first
- * argument of k_cofac's __launch_bounds__(256, 2) in cofac.cuh, and a launch
+ * argument of k_cofac's and k_cofac_ecm's __launch_bounds__(256, 2) in
+ * cofac.cuh (and sizes both kernels' shared stage-2 table), and a launch
  * with more threads per block fails outright (measured: --threads 512 died with
  * "invalid argument" at the first cofactor flush). Unlike apply there is no
  * separate flag -- k_cofac launches at --threads -- so cf_run_rounds and

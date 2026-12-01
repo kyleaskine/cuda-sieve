@@ -21018,7 +21018,7 @@ Design iterations that produced V4:
   - **RTX 4080 SUPER (`sm_89`, 80 SMs, 736 GB/s):** `c194` `120.31 → 116.67 ms/q` (**−3.03%**, 4/4; apply `46.24 → 42.57`, −7.94%, 3,344 rels); `de222b73` `70.31 → 69.92 ms/q` (**−0.54%**, 4/4; apply `22.64 → 22.25`, −1.72%, 20,499 rels — smaller gain on survivor-heavy `de222b73` because 80 SMs at 9.2 GB/s/SM already hide most Horner FP32 ALU behind side-1 bucket reads + concurrent `TD + classify`).
   - **RTX 3060 (`sm_86`, 28 SMs, 360 GB/s):** `de222b73` `318.42 → 308.03 ms/q` (**−3.26%**, 4/4; apply `55.16 → 45.17`, **−18.11%**, 20,499 rels); `c194` `507.16 → 485.36 ms/q` (**−4.30%**, 4/4; apply `100.96 → 80.86`, **−19.91%**, 3,344 rels).
 
-- **Port & policy:** Promoted to default under `--pipeline` (side 1 only) on the timed architectures (`sm_86`, `sm_89`, `sm_120` via `tuned_card_defaults`) whenever `norm_interp_shape_ok` holds (falling back to exact `horner` with a banner note on untimed cards or unsupported launch shapes), while keeping `--norm horner` as both the `--pipeline` opt-out and the standalone harness default (for `--verify`), refusing `--norm const` under `--pipeline`, and refusing *explicit* `--norm interp` on unsupported shapes. `ckpt.h` deliberately excludes norm mode from the resume fingerprint so checkpoints written before or across the default switch resume seamlessly; `runlog_note("fill", ...)` logs `norm=interp|horner`. **Post-default fat gates (`work/port57-default/`, `GPU_ARCH=all CF_LMAX=4`, `bench/bench` `77e73886` installed 2026-11-28 00:04, Kyle's call):** `make check` (`cofcheck.sh` 115/115 incl. default, explicit `--norm horner`, shape fallback, and refusals), `fillcheck.sh` 125/125, `qhcheck.sh` 14/14 (0 memcheck errors), `abcheck.sh` 36/36 under `--norm horner` and 7/7 `cof`/`stop` (497,913 rels) byte-identical under default `--norm interp` vs `c3fc9b5a`.
+- **Port & policy:** Promoted to default under `--pipeline` (side 1 only) on the timed architectures (`sm_86`, `sm_89`, `sm_120` via `tuned_card_defaults`) whenever `norm_interp_shape_ok` holds (falling back to exact `horner` with a banner note on untimed cards or unsupported launch shapes), while keeping `--norm horner` as both the `--pipeline` opt-out and the standalone harness default (for `--verify`), refusing `--norm const` under `--pipeline`, and refusing *explicit* `--norm interp` on unsupported shapes. `ckpt.h` deliberately excludes norm mode from the canonical resume fingerprint while also accepting legacy `0a0ce96`/`77e73886` `norm=interp` hashes on resume (upgrading on the next write), so checkpoints from every generation resume seamlessly; `runlog_note("fill", ...)` logs `norm=interp|horner`. **Post-default fat gates (`work/port57-default/`, `GPU_ARCH=all CF_LMAX=4`, `bench/bench` `77e73886` installed 2026-11-28 00:04, Kyle's call):** `make check` (`cofcheck.sh` 115/115 incl. default, explicit `--norm horner`, shape fallback, and refusals), `fillcheck.sh` 125/125, `qhcheck.sh` 14/14 (0 memcheck errors), `abcheck.sh` 36/36 under `--norm horner` and 7/7 `cof`/`stop` (497,913 rels) byte-identical under default `--norm interp` vs `c3fc9b5a`.
 
 ---
 
@@ -21151,3 +21151,284 @@ Both changes were prototyped, profiled (`nsys` + `ncu`), tuned, and verified in 
 - `make -C bench check`: **all gates passed** (unit tests, `ckpttest` incl. norm-mode fingerprint invariance, `tunedtest` 96/96 incl. `norm_interp` per-card defaults, `tunecheck.sh`, `cofcheck.sh`, `fillcheck.sh`, `qhcheck.sh`).
 - `tunedgate.sh`: **48/48 passed** on pre-CR fat build `334603cc` (skipped on `c3e60dbd` while another process was on the card; no `tuned_lookup`/`tuned_judge` logic changed).
 - `abcheck.sh` vs prior installed `77e73886`: **36/36 cases 100% byte-identical** (`18/18` `sb`, `11/11` `cand`, `7/7` `cof`/`stop`, 0 failed, 0 skipped, 0 overflow warnings), plus 100% byte-identical `--relations` verified across all 5 A/B jobs (`c135`, `de222`, `nfs`, `snfs301`, `AS276`).
+
+### 5. Ada (`sm_89`) & Ampere (`sm_86`) confirmation (2026-11-29, 4 interleaved rounds, `--no-tuned`, `0a0ce96 + --norm interp` vs `fd8094f` default)
+
+Every round won (**24/24 rounds** across both architectures and all 3 jobs) and every relation file was **100% byte-identical** (simultaneously confirming the `sm_89`/`sm_86` default `--norm interp` rollout against explicit `--norm interp` on `0a0ce96`):
+
+| Card & Job | Rels (`OLD=NEW`) | `OLD` (`ms/q`) | `NEW` (`ms/q`) | **Δ Wall (wins)** | `app` (`ms/q`) | `tdw` (`ms/q`) | `td` (`ms/q`) | `rec` (`ms/q`) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **RTX 4080 SUPER** (`sm_89`) `de222b73` | 20,499 **IDENTICAL** | 69.76 | **66.53** | **−4.63%** (−3.23, 4/4) | 22.22 → 22.59 | 55.25 → 52.59 | 16.89 → 24.39* | 1.63 → 0.36 (**4.6×**) |
+| **RTX 4080 SUPER** (`sm_89`) `c194` | 3,344 **IDENTICAL** | 116.47 | **112.16** | **−3.70%** (−4.31, 4/4) | 42.52 → 40.75 | 99.73 → 91.96 | 30.77 → 33.60* | 2.86 → 0.53 (**5.4×**) |
+| **RTX 4080 SUPER** (`sm_89`) `c135` | 102,856 **IDENTICAL** | 2.29 | **2.16** | **−5.69%** (−0.13, 4/4) | 0.67 → 0.65 | 1.17 → 0.92 | 0.57 → 0.49 | 0.16 → 0.14 |
+| **RTX 3060** (`sm_86`) `de222b73` | 20,499 **IDENTICAL** | 307.79 | **295.08** | **−4.13%** (−12.72, 4/4) | 44.85 → 37.64 (**−16.1%**) | 286.94 → 273.00 | 114.49 → 57.73 (**1.98×**) | 2.37 → 1.93 |
+| **RTX 3060** (`sm_86`) `c194` | 3,344 **IDENTICAL** | 485.11 | **467.29** | **−3.67%** (−17.81, 4/4) | 80.72 → 74.11 (**−8.2%**) | 457.68 → 440.10 | 91.00 → 58.14 (**1.57×**) | 3.89 → 3.42 |
+| **RTX 3060** (`sm_86`) `c135` | 102,856 **IDENTICAL** | 4.96 | **4.81** | **−3.02%** (−0.15, 4/4) | 2.24 → 2.17 | 4.09 → 3.93 | 1.16 → 1.34* | 0.09 → 0.08 |
+
+*\*Event-timer span on the concurrent TD stream stretches when faster `rec` and 100%-occupancy `k_td_scan` overlap more heavily with concurrent `fill`/`apply`, while host-side `tdw` and end-to-end wall both drop cleanly. On the 28-SM RTX 3060, Row 60 cuts the `td` event timer nearly in half on `de222b73` (`1.98×`) and `1.57×` on `c194`, while Row 61 cuts `app` by `−7.21 ms/q` (`−16.1%`) and `−6.61 ms/q` (`−8.2%`). Both Row 60 and Row 61 are confirmed universal wins across Blackwell, Ada, and Ampere.*
+
+## Finding 171 — two correctness fixes built, gated and installed (`7f799a7e`, 2026-12-01 07:42, Kyle's call), and `--slab-fill-ahead`'s grid re-swept on the RTX 5070 after rows 57/60/61: 614 stays (2026-12-01)
+
+### The fixes build (`work/fixes-20261201/`)
+
+Two uncommitted fixes on top of `fd8094f`, built fat (`GPU_ARCH=all CF_LMAX=4`, `bench` `7f799a7e`, `fd8094f7-dirty`) in a copy of the working tree, so `bench/bench` (`c3e60dbd`, which the NFS@Home client runs) was not touched:
+
+- **`td_cofbits_sat` (`td.cuh`).** `k_td`, `k_td_norm_and_div` and `k_td_record_warp` stored `(uint8_t)bn_bits(&N)` into the `cofbits` channel. With `BN_LIMBS=12` (384-bit norms, the default build) a cofactor of 256 + x bits wrapped to x, which `cof_classify` could accept as `COF_SPLIT`/`COF_ACCEPT`, and `k_cof_enqueue` could then mark it `CF_OK` with the cofactor omitted. The width is now saturated at 255, so every cofactor of 256 bits or more meets `COF_REJECT_MFB` (mfb ≤ 127). Only cofactors of 256 bits or more change.
+- **Legacy `norm=interp` checkpoints (`ckpt.h`, `bench_main.cu`).** `0a0ce96` and `77e73886` hashed ` norm=interp` into the job text. `ckpt_fingerprint_matches` accepts that legacy hash as well as the canonical one and the resume says so; the next write carries the canonical hash. `ckpttest` pins both hashes for a fixed job (`5925f1c8bb6c5272` canonical, `e032cb41a9c23e45` legacy), checks a garbage hash and a changed job are refused, and checks the upgrade.
+
+**Gates (`gate.sh`, `gate.out`):** `make check` in the copy passed (ckpttest's legacy case included; the chunk controller's two `FAIL` lines are its negative control, which must fail); `abcheck.sh` against the installed `c3e60dbd`: **36 of 36 byte-identical** (32 in the first run; its 4 nfs cases skipped because the copy had no `work/` for `../work/applyprof/` to resolve, so `work/` was linked and those 4 rerun, `gate_ab_nfs.log`; `build.sh` now links it). The build prints 40 `ptxas` "minnctapersm will be ignored" warnings for `k_td_scan_*` (`__launch_bounds__(256, 6)`) and `k_apply_sparse` (`(512, 3)`): 1,536 threads per SM exceeds sm_75's 1,024, so Turing drops the hint. They come from `fd8094f`'s kernels (`bench_kernels.cu` is unchanged since), not from this change. `fillcheck`, `qhcheck` and `tunedgate` were not run: nothing they guard changed.
+
+**Installed 2026-12-01 07:42, Kyle's call** (`install.sh`): fat/'s objects copied into `bench/`, the binary swapped by `mv`, the tree's `make all` relinked only the C tools and left `bench/bench` as built, `make -q all` clean. The in-tree `make check` was not rerun (it had passed in the copy, and Kyle was running LA on the box). `c3e60dbd` is kept as `work/fixes-20261201/bench.installed.c3e60dbd`.
+
+### The ahead fill's grid (`work/sfasweep-20261201/`)
+
+Finding 169's trace has side 1's ahead fill (614 x 32, 12.8 blocks per SM) running 12.0 ms beside an 8.5 ms side-1 apply on de222b73 and overrunning into side 0's fill, so STATUS row 59 parked the small-prime skip band behind a re-sweep. `tune.sh -f -n -r 4` on the fixes build, arms against the card default 614, `--no-tuned`, card quiet (the only Windows GPU user logged was WSL's own `vmwp`), relations identical in every arm:
+
+| arm | de222b73 (J 16384, 2 slabs) | SNFS-301 | nfs | AS276 |
+|---|---:|---:|---:|---:|
+| default 614 | 61.93 ms/q (spread 3.52%) | 109.13 (2.02%) | 91.62 (2.65%) | 103.40 (2.79%) |
+| 384 | +2.10% (0/4) | +4.57% (0/4) | +1.91% (0/4) | +1.08% (1/4) |
+| 512 | −1.07% (3/4) | +1.56% (0/4) | +0.65% (1/4) | −0.11% (2/4) |
+| 768 | −1.91% (4/4) | +0.72% (1/4) | +1.80% (1/4) | +1.89% (1/4) |
+| 896 | −1.04% (3/4) | +1.27% (1/4) | +4.64% (0/4) | +3.24% (0/4) |
+| 1024 | −0.19% (3/4) | +2.41% (0/4) | +6.05% (0/4) | +4.35% (0/4) |
+| off | +1.22% (1/4) | +6.29% (0/4) | +9.44% (0/4) | +9.39% (0/4) |
+
+(median wall against the default; rounds faster in parentheses). The default's spread on de222b73 is one slow round (63.35 against 61.17-61.96); 768 ran 60.52-61.16 in all four, so on that job 768 is ~1.2% better, below `tune.sh`'s adoption bar and only at gate shift 3 (this card's saved entry is `--fill-gate-shift 2`). On the three J 32768 jobs 614 is best and the ahead fill is worth 6-9%. **The overrun is not a grid problem: a larger grid costs the apply more than it saves the fill.** 614 stays; nothing was written to `tuned.txt`.
+
+## Finding 172 — Row 62 calibration: the production `k_cofac` runs 10 of 32 lanes on a full-size launch, and one leader-only global atomic at each curve's entry cuts its 4-limb time ~38-40% and the wall 4.9-5.1% on AS276 and SNFS-301, relations byte-identical (2026-12-01)
+
+Row 62's step 1, on the production kernel: `bench --cofac` runs the same `cf_run_rounds` as the inline flush, here over the saved AS276 batch (`work/row58-ecm/as276_cands.raw`, 90,681 records) at the pipeline's 4 rounds and 73,728-record slices (`--cof-rounds 4 --cof-chunk 73728`): rational queue 90.6 ms, algebraic 333.7 ms, 1,791 relations. Evidence in `work/row62-cal/`.
+
+### 1. ncu on full-size launches (`ncu.sh`, `lanes.py`)
+
+`lanes.py` charges each SASS row to the CUDA line above it. The source-line rows alone miss inline-asm lines: on finding 169's report they covered 28% of the executed instructions (a first split taken from them gave 84.8% at 10 lanes and 15% divergent, which understated it); the SASS rows cover 98%.
+
+| launch | records | duration | lanes (ncu) | issue busy | split |
+|---|---:|---:|---:|---:|---|
+| `k_cofac<4>` algebraic round 1 | 72,981 (3 waves) | 193.4 ms | 9.37 | 34.9% | 95.2% of warp instructions at 10.1 lanes (the curve arithmetic); 4.8% at 3.7-6.8 |
+| `k_cofac<3>` rational round 1 | 52,825 | 21.7 ms | 12.60 | 41.1% | 83% at 14.1 lanes; **16% at 2.75** (the binary gcd: `cofac.cuh:139` `mz_gcd`, `mz_cmp`) |
+| `k_cofac<4>` algebraic round 3 | a late round | 40.0 ms | 7.24 | 0.29% | 2.1 warps per SM; the card is idle |
+
+So finding 169's 6-q launch, which was under one wave, was representative: at full size the 4-limb curve arithmetic still runs at 10 of 32 lanes, and intra-curve divergence is small there. On the 3-limb rational side it is not: a branch-free fixed-length `mz_gcd` is a separate exact lead.
+
+### 2. The lane probe, and what it did (`probe_patch.py`, `probe/`)
+
+A pricing build (`-DCOF_LANE_PROBE=1`, sm_120 only): each thread keeps a shared byte (record in flight, ECM pass, curve), and at every curve's entry the lowest lane of the active group tallies its warp's lanes, then `__syncwarp`s its group. `k_cofac<4>` stayed at 128 registers and 432 B of stack. Its counts on algebraic round 1: 18.2 lanes per curve group, 23.3 live; of the live lanes not in the group, 0.01 at the same curve, 1.8 at another curve of the same pass, 3.3 in another pass or not yet at a curve; 8.7 finished. **But the probe build itself ran the algebraic queue in 194.6 ms against 333.7**, 1,791 relations, so these counts describe the probed kernel, not production: the probe is a fix.
+
+### 3. Which part of the probe (`synctime.sh`, `hooktime.sh`; sm_120 builds, 4-5 rounds rotated, algebraic queue ms)
+
+| arm | what is added at each curve's entry | algebraic queue |
+|---|---|---:|
+| fat `7f799a7e` | nothing (production) | 317-361 |
+| ctl | nothing, sm_120 only (the arch control) | 320-365 |
+| sync | `__syncwarp(__activemask())`: **the compiler drops it** (no `WARPSYNC` in the SASS) | 340-359 |
+| hook1 | `__activemask()`, `__syncwarp(am)`, `am` kept live | 320-329 |
+| hook2 | a leader-only branch, then `__syncwarp(am)` | 321-325 |
+| **hook3** | **a leader-only `atomicAdd` to a global counter, then `__syncwarp(am)`** | **194-201** |
+| probe | the lane probe | 193-222 |
+
+The rational queue does not move in any arm on this batch (AS276's rational side is 2LP). In the SASS of `k_cofac<4,1,1>` the control's outer-loop barriers are `BSYNC.RECONVERGENT B4` and `BSYNC.RELIABLE B0` (`0x1b200`/`0x1bc10`, the ones Gemini named); hooks 1-3 and the probe all turn several into plain `BSYNC`, but only the atomic variants gain, so the barrier type is not the mechanism. Working hypothesis, untested: lanes leave a curve early (a failed curve, a stage-1 hit, an early return) and drift a curve apart with no barrier inside the loop to pull them back; the atomic's latency holds the leading group at the curve's entry until the scheduler merges the trailing one at the same PC. If so it depends on scheduling and timing, not on a guarantee, and may not carry to other architectures or toolkits.
+
+### 4. End to end (`abwall.sh`, `abwall.out`; `bench.hook3p`, hook 3 in source with no DEFS, against `bench.ctl120`, both sm_120)
+
+`--pipeline --cofactor`, 4 rounds alternating order, `XDG_CONFIG_HOME=/nonexistent` (every run's `tuned:` line "none"), Windows GPU users logged before each run (none), relation files byte-compared every round: **16 of 16 identical**.
+
+| job | ctl ms/q | hook ms/q | wall | rounds | rational queue | algebraic queue |
+|---|---:|---:|---:|---:|---|---|
+| de222b73 | 60.74 | 58.97 | **−2.95%** | 4/4 (−2.88 to −3.09) | 2.90 → 1.73 | 4.72 → 3.96 |
+| SNFS-301 | 107.38 | 101.91 | **−5.09%** | 4/4 (−5.07 to −5.14) | 2.71 → 1.60 | 11.23 → 6.81 |
+| nfs | 91.47 | 91.10 | −0.47% | 4/4 | 0.95 → 0.96 | 3.72 → 3.29 |
+| AS276 | 102.34 | 97.35 | **−4.87%** | 4/4 (−4.59 to −5.05) | 1.46 → 1.46 | 13.11 → 8.09 |
+
+The gain follows the sides with several ECM passes per record: every 3LP side gains (4-limb −38 to −40%, 3-limb −12 to −16%, de222b73's and SNFS-301's 3LP rational sides −40%), and the 2LP rational sides of nfs and AS276 do not move. A first run with a YouTube video on the card (Firefox at 17-35% 3D) agreed (`abwall.video.out`): de222b73 about −4%, SNFS-301 about −5%.
+
+### What it means
+
+Most of Row 62's estimated gain (−5 to −6% on the 4-limb jobs) came from one line, and it costs nothing in output. It is not yet a port candidate as it stands: the mechanism is a guess, it was measured on sm_120 only, and an atomic whose only purpose is its latency is the kind of thing a toolkit or a card changes silently. The flat one-curve-per-pass loop (row 62 (a)), converged by construction each iteration, should reach the same lanes deterministically and can go further with refill; hook 3 is the bar it has to beat, and the fallback if it hits the 128-register cliff. Either way, Ada and Ampere need an A/B before anything ships.
+
+## Finding 173 — Row 62 lab: a flat, warp-converged `k_cofac` with record refill beats hook 3 everywhere: algebraic ECM queue −53 to −63%, end-to-end wall −7.7% AS276, −7.5% SNFS-301, −4.9% de222b73, −1.8% nfs on the RTX 5070, relations byte-identical in all 112 runs (2026-12-01)
+
+Row 62's step 2 (plan (a) and (b)), as a lab in `work/row62-lab/`: `lab_patch.py` adds `k_cofac_flat<L, STAGE2, REFILL>` to a copy of the installed tree (`7f799a7e`'s sources) beside the production kernel, selected at run time by `COF_FLAT` (unset or 0: production; 1: flat; 2: flat with refill), so one sm_120 binary runs all three and the A/B differs only in the kernel. ECM sides only, and only at a launch width that is a multiple of 32.
+
+**The kernel.** Each lane holds one record's `mz_split` state (the stack, `m`, the found factors, `cv`, `acc`) in a small state machine: 0 no record, 1 bookkeeping, 2 at a curve. The warp loops: every lane in mode 1 runs `mz_split`'s steps up to its next curve (pop, prime by size, SPRP, finish); lanes with no record fetch one (a full-mask `__ballot_sync`) and bookkeep it; then every lane at a curve runs **one** curve (`mz_ecm`, sigma `c0*1000 + cv + 6`), the rest wait. Every loop test is a full-mask `__ballot_sync` / `__any_sync`, so each curve starts with the warp converged by construction. `REFILL 0` keeps the production grid-stride record assignment. `REFILL 1` hands records out from a per-launch atomic counter, a warp at a time (the leader adds `popc(need)`, `__shfl_sync` broadcasts the base), so a lane whose record ends takes the next one at the next pass. Each record's curve sequence, stack order and stopping rule are `mz_split`'s, and results are stored by record index, so relations cannot depend on which lane ran which record. All instances hold 128 registers; stack 304-448 B against production's 352/432 (`k_cofac_flat<4,1,1>` 128/416, `<3,1,1>` 128/304).
+
+**The first run lost relations, and the identity check caught it.** The bookkeeping first sat after the fetch ballot, which broke out when no lane needed a record. A lane whose curve had just split its composite came back in mode 1 and was only bookkept when another lane fetched, so once its warp ran out of records it was never finished: status stayed incomplete and the record dropped out after the last round. Flat lost 31% of AS276's relations (1,233 of 1,791), 27% of SNFS-301's and 74% of L2049's; refill lost 9-26%, a different number every run. Its timings are void (`labtest.bug.out`, `runs.bug/`). Moving the bookkeeping ahead of the ballot fixed it.
+
+### 1. Saved batches (`labtest.sh`, `labtest.out`; `bench --cofac`, `--cof-rounds 4 --cof-chunk 73728`, 4 rounds rotated, queue ms, mean of 4)
+
+| batch | side | ctl | hook 3 | flat | refill |
+|---|---|---:|---:|---:|---:|
+| AS276 (`work/row58-ecm/as276_cands.raw`) | algebraic, 4-limb 3LP | 336.1 | 195.7 (−42%) | 151.7 (−55%) | **126.0 (−63%)** |
+| SNFS-301 (`work/row58-ecm/snfs301_cands.raw`) | algebraic, 4-limb 3LP | 328.3 | 195.5 (−40%) | 153.6 (−53%) | **128.4 (−61%)** |
+| L2049 (`work/cpucofac/data/chunk.00`) | algebraic, 3-limb 3LP | 110.0 | 97.5 (−11%) | 80.1 (−27%) | **71.8 (−35%)** |
+| AS276 | rational, 3-limb 2LP | 107.9 | 90.6 | 109.4 | 98.5 |
+| SNFS-301 | rational | 142.2 | 100.8 | 114.1 | 102.7 |
+| L2049 | rational | 102.2 | 86.4 | 101.3 | 98.3 |
+
+Relations: all 36 flat, refill and hook files byte-identical to ctl's of the same round (1,791 / 2,313 / 984).
+
+**`bench --cofac`'s rational queue includes ~60-70 ms of lazy module loading.** It is the first flush, so it pays CUDA's lazy load of the kernel module, and the cost grows with the binary: the lab binary (11.2 MB, eight extra `k_cofac_flat` instances) ran production's rational queue in 107.5-112.5 ms where `row62-cal/bench.ctl120` (9.7 MB) took 94.6-106.6 and `bench.hook3p` 93.5-94.3 (AS276, 3 rounds each, `runs.bld/`). With `CUDA_MODULE_LOADING=EAGER` both the lab and `bench.ctl120` take **36.8 ms**, and the algebraic queue does not move. So the rational rows above carry a constant offset, the hook's rational lead over the lab's ctl is mostly its smaller binary, and ctl/flat/refill (one binary) compare fairly but diluted. The pipeline pays the load once per process, which is noise in a 15-100 s run. Use `CUDA_MODULE_LOADING=EAGER` when timing a first flush with `bench --cofac`.
+
+### 2. Where refill gains on a 2LP rational side (`ncu_rat.sh`, `ncu/`; AS276, all four 3-limb launches per arm, ncu with locked clocks and serialised launches)
+
+| arm | `k_cofac<3>` total | lanes per warp instruction | warp instructions | local-memory load sectors |
+|---|---:|---:|---:|---:|
+| ctl | 44.1 ms | 12.7 | 4,956 M | 302 M |
+| hook 3 | 41.9 ms | 12.7 | 4,963 M | 302 M |
+| flat | 39.9 ms | 12.7 | 4,956 M | 303 M |
+| refill | **31.0 ms** | **16.6** | **3,794 M** | 222 M |
+
+On a side where most records split on their first curve (B1 200, 2LP), convergence alone changes nothing: hook 3 and flat issue the same instructions at the same 12.7 lanes as production (flat's 9% is in the later rounds' launches: round 1 9.46 → 7.53 ms, round 3 7.35 → 5.81). What helps there is refill: the round-0 launch drops from 21.8 to 14.2 ms at 17.0 lanes, since lanes whose record ended stop idling until the warp's slowest record finishes. Thread instructions are equal in all four arms (62.9-63.1 G), so the work is the same and only its packing changes.
+
+### 3. End to end (`abwall.sh`, `abwall.out`; `--pipeline --cofactor` on finding 169's multi-slab jobs, the jobs of finding 172 §4)
+
+ctl, flat and refill are the lab binary; hook is `bench.hook3p`. 4 rounds, arm order rotated, `XDG_CONFIG_HOME=/nonexistent` (every `tuned:` line "none"), relation files byte-compared to ctl's every round: **48 of 48 identical**. Firefox (Kyle's, idle otherwise) drew 1-13% of the card before about a third of the runs, mostly de222b73's rounds 2-3, SNFS-301 and nfs; refill's per-round spread stays tight anyway.
+
+| job | ctl ms/q | hook 3 | flat | **refill** | refill per round | rational queue ms/q (ctl → refill) | algebraic queue ms/q (ctl → refill) |
+|---|---:|---:|---:|---:|---|---|---|
+| de222b73 | 61.00 | −3.01% | −4.36% | **−4.88%** | −3.25 to −5.60 | 2.94 → 1.42 | 4.74 → 2.90 |
+| SNFS-301 | 108.13 | −4.73% | −5.58% | **−7.53%** | −7.14 to −8.00 | 2.75 → 1.27 | 11.38 → 4.83 |
+| nfs | 92.14 | −0.50% | −1.34% | **−1.83%** | +0.18 to −2.93 | 0.97 → 0.73 | 3.79 → 2.38 |
+| AS276 | 101.78 | −4.54% | −6.06% | **−7.72%** | −7.56 to −7.90 | 1.46 → 1.12 | 13.11 → 5.52 |
+
+Hook 3 repeats finding 172 to within 0.4 points on every job. Flat beats it everywhere, refill beats flat everywhere, and refill also gains on the 2LP rational sides (nfs 0.97 → 0.73 s, AS276 1.46 → 1.12 s), where neither the hook nor flat moved.
+
+### What it means
+
+The flat loop reaches more than hook 3 did, and does it by construction: the convergence comes from full-mask warp votes the compiler has to honour, not from an atomic's latency, so it has a reason to carry to other cards and toolkits, which the hook did not. Refill is the larger half on the 2LP sides and a further 1.5-2 points of wall on the 3LP jobs. Refill does not touch the late rounds' latency (plan (c), the 8-lane kernel), which stays open. Port: refill in place of `k_cofac`'s ECM path, the counter in the flush's work struct rather than a global symbol (both sides' flushes are on the legacy default stream, so the lab's global is safe, but a struct slot does not depend on that), production's kernel kept for widths that are not a multiple of 32, and `budget == 0` (no curve, `nf + sp`) handled as the lab does. Then the gates, and an Ada and Ampere A/B before anything ships.
+
+## Finding 174 — Row 62 ported: `k_cofac_ecm` (flat, warp-converged, record refill) runs every ECM launch; fat build gated against the installed `7f799a7e` and end to end −7.7% AS276, −7.7% SNFS-301, −5.7% de222b73, −1.6% nfs on the RTX 5070, relations byte-identical (2026-12-01; not installed)
+
+Finding 173's refill kernel, ported into the tree (`bench/cofac.cuh`, a comment in `bench.h`; uncommitted, on top of finding 171's fixes). Evidence in `work/row62-port/`.
+
+**The change.** `k_cofac_ecm<L, STAGE2>` is the lab's `k_cofac_flat<L, STAGE2, 1>` with one difference: its warp votes run over the warp's actual lanes (a mask from `blockDim.x`), so it does not depend on `--threads` being a multiple of 32 (which `bench_main.cu` already enforces). `cf_run_rounds` launches it for every ECM slice and clears its record counter on the same stream first; rho still runs `k_cofac`, whose ECM instances are no longer built. The counter is `cf_work_t::d_next`, the second word of `d_nsel`'s allocation (now 8 bytes, at both construction sites: the inline queue and standalone `--cofac`), so nothing new is allocated or freed. `mz_split` is rho only now: its ECM path, which nothing launched any more, was removed after the review below (a `static_assert` refuses an ECM instantiation), and `k_cofac_ecm`'s comment states the per-record sequence it keeps. A `budget == 0` record finishes `CF_INCOMPLETE` with `nf + sp` and runs no curve, as `mz_split` does.
+
+**Registers (`build.sh`, `regs.txt`; fat build, CUDA 13.5).** Every `k_cofac_ecm` instance is at most 128 registers on every target (sm_75, 80, 86, 89, 90, 120); the stage-2 ones are at 128 with stack 432 B (L=4) / 320 B (L=3) on sm_120 and 352-368 / 272 B on sm_75-sm_90, against `k_cofac`'s ECM instances at 432 / 368 and 400 / 288-304. The ptxas warnings are the 40 the installed build had.
+
+### Gates (`gate.sh`, `gate.out`, `resume.sh`, `resume.out`; card idle, no client)
+
+`gate.sh` is `work/emitw/gate.sh` with one change: its c135 reference comes from the installed binary (step 0) instead of finding 138's file. Today's production output is 1,855,592 relations against that file's 1,855,599: row 57's norm interpolation is relation-changing by design and has been the `--pipeline` default since `77e73886` (finding 167), so the old file no longer applies. The port has nothing to do with it.
+
+| gate | result |
+|---|---|
+| `abcheck.sh` 7f799a7e against fat, all four sets | **36 of 36 identical** (18 `sb`, 11 `cand`, 7 `cof`/`stop`), 0 skipped |
+| c135 20,000 q, then `--check-relations` | identical to the installed binary's output; 1,855,592 of 1,855,592 rebuild both norms exactly |
+| kill -9 at 20 s (seed only), then rerun | identical |
+| kill -9 past an in-loop checkpoint, then rerun | the gate's 45 s kill came after the run had ended (c135 now runs 2.09 ms/q, 2.81 when the gate was written), so `resume.sh` repeated it: at 38 s (.part 192 MB, sidecar 162 MB: a real truncation) **identical**; at 34 s a checkpoint had just landed (.part = sidecar), also identical |
+| SIGINT, SIGTERM, stop file at 30 s, then rerun | each drained (sidecar = whole .part) and resumed identical |
+| SNFS-301 10 q, installed against fat | identical, 669 relations |
+| `make check` in fat (cofcheck's exact counts, multest, ckpttest, stoptest, the rest), `make -q all` after | all passed, up to date |
+
+### End to end (`abwall.sh`, `abwall.out`; fat `b83a3c6a` against the installed `7f799a7e`, both shipping builds)
+
+`--pipeline --cofactor`, 4 rounds alternating order, `XDG_CONFIG_HOME=/nonexistent`, relation files byte-compared every round: **16 of 16 identical**. Firefox drew 0-7% of the card before most runs.
+
+| job | installed ms/q | port ms/q | wall | rounds | rational queue ms/q | algebraic queue ms/q |
+|---|---:|---:|---:|---|---|---|
+| de222b73 | 60.99 | 57.50 | **−5.73%** | 4/4 (−5.14 to −6.14) | 2.96 → 1.43 | 4.80 → 2.94 |
+| SNFS-301 | 108.65 | 100.34 | **−7.65%** | 4/4 (−6.48 to −8.14) | 2.77 → 1.33 | 11.46 → 4.91 |
+| nfs | 91.98 | 90.48 | **−1.63%** | 4/4 (−0.24 to −2.49) | 0.95 → 0.78 | 3.75 → 2.45 |
+| AS276 | 102.80 | 94.86 | **−7.72%** | 4/4 (−6.18 to −8.43) | 1.49 → 1.16 | 13.24 → 5.61 |
+
+The lab's sm_120 refill arm (finding 173 §3) was −4.88 / −7.53 / −1.83 / −7.72%; the shipping build matches it, and de222b73 does better (its fat control is the installed binary rather than an sm_120 build). The flush's share of the wall halves: AS276's two ECM queues go from 14.7 of 102.8 ms per q (14.3%) to 6.8 of 94.9 (7.1%), SNFS-301's from 14.2 of 108.7 (13.1%) to 6.2 of 100.3 (6.2%).
+
+### Review follow-up (`/code-review xhigh`; `sass/`, `recheck.sh`, `recheck.log`, `resume.sh`, `resume3.out`)
+
+No blocking bugs. Four nits:
+
+1. A legacy (`0a0ce96`/`77e73886`) checkpoint is accepted when the resuming run uses `--norm horner`. **No change**: since fd8094f the canonical fingerprint leaves the norm mode out on purpose (`ckpt.h`; finding 167: relations from both modes are valid and exact-verified), so a current checkpoint resumes across modes too, and the legacy hash follows the same rule.
+2. The "accepting legacy norm=interp checkpoint ... (will upgrade)" line printed before three checks that can still refuse the resume. **Fixed**, in two steps: moved first to just before `cfg.resume = 1`, which a second review (finding 175's) showed still came before the `--qrange` gap refusal and the `--nq already satisfied` early exit; it now prints just before the "resume: ... at q=" line, after every refusal and early exit. `BOINC_RECOVER_OR_RETURN`'s discard jumps past it.
+3. `mz_split`'s ECM path was no longer compiled by any build, yet its comment called it the kernel's specification, so the two could drift unnoticed. **Fixed**: the path is removed, `mz_split` is rho only with a `static_assert(METHOD == 0 && STAGE2 == 0)`, `k_cofac_ecm`'s comment states the per-record sequence itself, and the comments that said "mz_split" for the split in general now say which code they mean.
+4. `td_cofbits_sat`'s "mfb <= 127" said to be off by one. **No change**: `CF_WIDTH_BITS(4)` is 127, and `bench.h` refuses any CF_LMAX but 3 and 4.
+
+Rebuilt fat **`e7fb2fc3`**: its device SASS is identical to the gated `b83a3c6a` in all 798 arch x function bodies (sm_75 to sm_120; `../emitw/sass.py`), so the gates and the end-to-end results above carry over unchanged. `make check` passed in full, ckpttest's legacy case included, and `make -q all` is clean after it. One earlier attempt died on a transient nvlink error (its temporary file in `/tmp` disappeared while linking `xftest`); `xftest` then rebuilt cleanly. `resume.sh` now kills on the observed state instead of a fixed time: the 45 s and 38 s kills had landed after the run ended or exactly on a checkpoint whenever the machine was loaded. Seed only (killed at 3 s: .part 10 MB, sidecar 0) and past a checkpoint (36 s: .part 172 MB, sidecar 152 MB, so the resume truncates) both resumed byte-identical to the reference.
+
+### What is left
+
+Install is Kyle's call (`install.sh` installs fat/, now `e7fb2fc3`; it refuses with the client up or `bench/bench` not `7f799a7e`). The kernel's convergence comes from warp votes the compiler must honour, so it should carry to other cards, but that is the reason to measure, not a measurement: the A/B on the RTX 4080 SUPER (sm_89) and RTX 3060 (sm_86), finding 170's way, comes before this ships to NFS@Home. Plan (c), the late-round kernel, is still open.
+
+## Finding 175 — Row 62 (c): late-round lane groups in `k_cofac_ecm` (G of 1, 2, 4 or 8 lanes per record, chosen on the device from the live count): the late rounds 2-7x shorter, the wall a further −1.2% AS276, −1.0% SNFS-301, −1.8% de222b73 over the refill port; Row 62 against the installed `7f799a7e`: −8.85% AS276, −7.48% SNFS-301, −7.20% de222b73, −2.15% nfs, −3.5% c194, relations byte-identical (2026-12-01; not installed)
+
+Row 62's plan (c), built into `k_cofac_ecm` rather than as a second kernel. Evidence in `work/row62c-lab/` and `work/row62c-port/`.
+
+### 1. The late rounds after refill (`roundlog_patch.py`: per round, the live count and the round's kernel time, synchronised)
+
+With refill in place the large rounds shrank and the late ones did not, so they are now about a fifth of the ECM time. Saved batches (`bench --cofac`, sm_120 lab build of the port):
+
+| batch, side | round 2 live | round 3 live | rounds 2-3 | of the side's ECM time |
+|---|---:|---:|---:|---:|
+| AS276 algebraic (4-limb) | 78 | 21 | 15.7 + 16.2 ms | 23% |
+| SNFS-301 algebraic | 28 | 5 | 14.0 + 9.7 ms | 18% |
+| L2049 algebraic (3-limb) | 34 | 8 | 7.6 + 6.9 ms | 18% |
+| the three rational sides | 721-1,539 | 108-280 | 7.5-10.2 ms | 28-33% |
+
+Twenty-one records taking 16 ms is latency: each runs its round's 8 curves one after another on one lane while the card idles. Pipeline runs (finding 169's jobs, every flush) give the same picture: rounds 2-3 are 21% of AS276's ECM time (1.40 ms per q), 19% of SNFS-301's (1.23), 20% of de222b73's (~0.9) and 19% of nfs's (0.60). The rational sides' round 1 (5,554-10,879 live, against the 24,576 lanes the 5070 holds resident) is a second, smaller case.
+
+### 2. The change
+
+Each record gets G lanes, G in {1, 2, 4, 8}: the largest with live x G <= `rlanes` and G <= the curve budget, where `live` is the slice's live count (read on the device, so no host sync) and `rlanes` the lanes the card holds resident for the kernel (the host's occupancy query x SMs x block width, capped by the grid). All G lanes of a group hold the record's state and do its bookkeeping in step; lane gj runs curve cv + gj; the group commits the LOWEST curve that split (a group ballot, `__ffs`, the factor broadcast with `__shfl_sync`), which is the curve one lane alone would have stopped at, and sums the per-curve work (`mz_ecm` only ever adds to its counter) only up to that curve, so `iters` matches too. Refill hands out whole groups. G = 1 is finding 174's kernel. Partial-warp blocks keep G = 1.
+
+### 3. Lab (`group_patch.py`; one sm_120 binary, `COF_G=1` forcing G = 1)
+
+**Exactness**: relations and every work-units line (the `iters` totals by outcome) identical to G = 1 on AS276, SNFS-301 and L2049 at the default 8 curves per round, and on AS276 and L2049 at 6 (G = 4, two idle lanes in the second group), 3 (G = 2, one idle) and 1 (G = 1).
+
+| round (saved batch) | G = 1 | auto |
+|---|---:|---:|
+| AS276 4-limb round 2 (78 live) / round 3 (21) | 15.1 / 15.2 ms | **3.7 / 2.1** |
+| SNFS-301 4-limb round 2 (28) / round 3 (5) | 14.9 / 9.7 | **3.6 / 2.3** |
+| AS276 3-limb round 1 (5,554, G = 4) / 2 / 3 | 6.8 / 5.6 / 5.1 | **3.3 / 1.9 / 1.7** |
+
+The large rounds do not move, and the ECM queues fall 14-33% (AS276: rational 32.4 → 21.7 ms, algebraic 131.4 → 106.4).
+
+End to end in the lab (`abwall.sh`, against the port `e7fb2fc3`, 4 rounds, 48/48 relation files identical; the desktop drew on the card before most runs, so walls were noisy and the queues are the better reading): ECM queues per q fell 4.49 → 3.64 (de222b73), 6.31 → 5.47 (SNFS-301), 3.20 → 2.76 (nfs), 6.75 → 5.64 ms (AS276). The group code at G = 1 costs 0.02-0.11 ms per q (1-2% of the ECM time), which the late rounds repay several times over.
+
+### 4. Port (`port_c.py` into `bench/cofac.cuh`; fat `158f9713`)
+
+`k_cofac_ecm` takes `rlanes`; `cf_run_rounds` computes it once per call (and its `kth` moved ahead of the round loop). Registers: every instance at most 128 on every target; the stage-2 stack is 464 B at L=4 on sm_120 (432 before), 416 on sm_90 (352), 368 on sm_86/89 (352), and at L=3 304 / 288 / 272 B.
+
+**Gates** (`gate.sh`, against the installed `7f799a7e`, step 3 now `resume.sh`'s state-triggered kills): abcheck 36/36 identical; c135 20,000 q identical to the installed binary's output and `--check-relations` 1,855,592 of 1,855,592; kill -9 seed-only (3 s) and past a checkpoint (36 s: .part 182 MB, sidecar 162 MB) resumed identical; SIGINT, SIGTERM and stop file drained and resumed identical; SNFS-301 identical; `make check` passed.
+
+**End to end** (`abwall.sh`: installed, the port `e7fb2fc3` and this build, all fat, 4 rounds rotated, 48/48 relation files identical to the installed binary's; desktop load before 47 of 48 runs):
+
+| job | installed ms/q | port | **(a)+(b)+(c)** | (c) alone, against the port | ECM queues ms/q (installed → port → now) |
+|---|---:|---:|---:|---:|---|
+| AS276 | 102.85 | −7.76% | **−8.85%** (4/4: −8.60 to −9.03) | −1.18% (−0.84 to −1.40) | 14.76 → 6.72 → 5.61 |
+| SNFS-301 | 108.88 | −6.59% | **−7.48%** (4/4: −5.75 to −8.30) | −0.95% | 14.22 → 6.28 → 5.45 |
+| de222b73 | 61.67 | −5.49% | **−7.20%** (4/4: −6.17 to −7.91) | −1.80% (−0.83 to −2.81) | 7.78 → 4.42 → 3.60 |
+| nfs | 92.61 | −2.28% | **−2.15%** (−0.10 to −4.68) | +0.12% (noise; ECM −0.40 ms per q) | 4.77 → 3.21 → 2.81 |
+
+### 5. The cross-card script (`bench/ab_r62.sh`, temporary)
+
+For the Ada and Ampere A/B: builds OLD (default `HEAD~1`) and NEW (`HEAD`) natively in throwaway git worktrees (the checkout's `bench/bench` is never touched), generates each job's factor base once with NEW's `fbgen_gpu`, then runs AS276, c194, de222b73 (the client's cached files, if present) and c135, 4 rounds interleaved, `--no-tuned`, relations compared every round, and prints medians. Refuses with the CUDA client up. Delete it once the results are in. Its build path was tested here (two native builds in worktrees, cleaned up), and its run path with `-o` installed / `-n` this build, 2 rounds, as the 5070's reference:
+
+| job | installed → now (ms/q) | wall | rational queue | algebraic queue | relations |
+|---|---|---:|---|---|---|
+| AS276 | 102.58 → 93.58 | −8.77% | 1.47 → 0.87 | 13.23 → 4.79 | identical 2/2 |
+| c194 | 94.12 → 90.79 | −3.54% | 1.83 → 1.04 | 5.61 → 3.03 | identical 2/2 |
+| de222b73 | 60.83 → 56.88 | −6.48% | 2.88 → 1.10 | 4.66 → 2.46 | identical 2/2 |
+| c135 | 2.26 → 2.24 | −0.66% | 0.04 → 0.02 | 0.07 → 0.04 | identical 2/2 |
+
+### Review follow-up (a second `/code-review xhigh`; `work/row62c-port/recheck.sh`, `recheck.out`)
+
+No blocking bugs; the kernel's votes, group masks, refill and `iters` held under its traces. Of its twelve nits, ten were fixed:
+
+- The legacy-checkpoint line still came before the `--qrange` gap refusal and the `--nq already satisfied` exit (finding 174's fix #2 only partly held); it now prints just before the "resume: ... at q=" line.
+- The kernel comment, this finding and row 62 said "2G <= budget"; the loop gives G <= budget (8 curves, G = 8), and now all three say so.
+- The kernel comment's stack figures predated the groups; it now gives finding 175's per-target numbers.
+- `cf_run_rounds` ignored the return codes of the device and occupancy queries; a failure there would have been left as the runtime's last error and reported by `cf_run_side` as a failed launch. Now checked: G stays 1 and the error is cleared.
+- `ab_r62.sh` (six):
+  - It now refuses when the NEW revision lacks `k_cofac_ecm` with its groups, or OLD already has it (run today it would have timed rows 60/61, which are also output-identical, and looked valid).
+  - It refuses a result without all three numbers, instead of shifting columns.
+  - It kills a run after `RUN_TIMEOUT` (1800 s) and counts it as failed.
+  - It no longer cites the deleted `ab_r6061.py`.
+  - It defaults to `work/ab_r62` (survives a WSL restart).
+  - It sets `CUDA_DEVICE_ORDER=PCI_BUS_ID` and names the card from bench's own "dev 0:" line.
+
+ckpttest's upgrade check only mirrors the writer: its comment now says that `pipe_checkpoint`'s caller zeroes `ck` and recomputes `ck.fp` before every write (`pipeline.cuh`, verified by reading), and that the test cannot catch that recompute being dropped. The legacy hash being accepted under `--norm horner` stays, as in finding 174 (finding 167's policy).
+
+Rebuilt fat **`ecaf13b3`**: device SASS identical to the gated `158f9713` in all 798 bodies, so §4's gates and timings stand; `make check` passed (ckpttest's legacy case ran), `make -q all` clean, the seed and past-a-checkpoint kill -9 resumes identical. `ab_r62.sh` refused on today's HEAD (fd8094f, no Row 62) with exit 2, and with `-o`/`-n` ran c135 and de222b73 cleanly (de222b73 −6.4%, relations identical).
+
+### What is left
+
+Install (Kyle's call; `work/row62c-port/install.sh`, which installs fat/ `ecaf13b3` and refuses with the client up or `bench/bench` not `7f799a7e`), then `bench/ab_r62.sh` on the RTX 4080 SUPER and RTX 3060 once Row 62 is committed. A larger card should gain more from (c): the late rounds' latency does not shrink with SM count, while everything around them does.

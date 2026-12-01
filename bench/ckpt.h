@@ -227,6 +227,38 @@ static inline void ckpt_fingerprint(const poly_t *P, const bench_cfg_t *cfg,
     snprintf(out, 17, "%016llx", (unsigned long long)h);
 }
 
+/* Legacy fingerprint written by 0a0ce96 (--norm interp) and 77e73886 (before
+ * norm mode was removed from ckpt_job_text): identical to ckpt_job_text with
+ * " norm=interp" appended inside the same 2048-byte buffer. */
+static inline void ckpt_fingerprint_legacy_interp(const poly_t *P,
+                                                  const bench_cfg_t *cfg,
+                                                  char out[17])
+{
+    char text[2048];
+    size_t k;
+    uint64_t h = 1469598103934665603ULL;
+    ckpt_job_text(P, cfg, text, sizeof text);
+    k = strlen(text);
+    ckpt_fp_cat(text, sizeof text, &k, " norm=interp");
+    ckpt_fp_feed(&h, text);
+    snprintf(out, 17, "%016llx", (unsigned long long)h);
+}
+
+/* Does a checkpoint's stored fingerprint match this job? Accepts both the
+ * canonical fingerprint and the legacy 0a0ce96/77e73886 " norm=interp" hash
+ * for the exact same job; the next checkpoint write upgrades the sidecar to
+ * the canonical fingerprint. */
+static inline int ckpt_fingerprint_matches(const poly_t *P,
+                                           const bench_cfg_t *cfg,
+                                           const char *stored_fp)
+{
+    char cur[17], legacy[17];
+    ckpt_fingerprint(P, cfg, cur);
+    if (strcmp(stored_fp, cur) == 0) return 1;
+    ckpt_fingerprint_legacy_interp(P, cfg, legacy);
+    return strcmp(stored_fp, legacy) == 0;
+}
+
 /* Paths may contain whitespace, so store the candidate staging name as hex
  * rather than relying on the checkpoint's whitespace-delimited parser. */
 static inline int ckpt_path_hex_encode(const char *path, char *out, size_t n)

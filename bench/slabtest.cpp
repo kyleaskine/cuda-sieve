@@ -521,12 +521,63 @@ static int check_bklay(void)
     return 0;
 }
 
+static int check_cofbits_sat(void)
+{
+    const unsigned lpb = 32, mfb = 96;
+    const double lim = 1e7;
+    const struct {
+        int bit;       /* 0 -> zero; k >= 1 -> 2^(k-1) (+ 1 when add1) */
+        int add1;
+        uint8_t want_bits;
+        int want_status;
+    } cases[] = {
+        { 0,   0,   0u, COF_SPLIT },
+        { 1,   0,   1u, COF_SPLIT },
+        { 32,  1,  32u, COF_ACCEPT },
+        { 97,  0,  97u, COF_REJECT_MFB },
+#if BN_LIMBS >= 8
+        { 255, 0, 255u, COF_REJECT_MFB },
+        /* 256..256+lpb wrapped into 0..lpb under bare (uint8_t)bn_bits(&N),
+         * turning 256/257-bit residuals into COF_SPLIT and 258..288-bit
+         * residuals into COF_ACCEPT before m_from_bn ran. */
+        { 256, 0, 255u, COF_REJECT_MFB },
+#endif
+#if BN_LIMBS > 8
+        { 257, 0, 255u, COF_REJECT_MFB },
+        { 258, 1, 255u, COF_REJECT_MFB },
+        { 288, 1, 255u, COF_REJECT_MFB },
+        { BN_LIMBS * 32, 1, 255u, COF_REJECT_MFB },
+#endif
+    };
+    for (unsigned k = 0; k < sizeof(cases) / sizeof(cases[0]); k++) {
+        bn_t n;
+        bn_zero(&n);
+        if (cases[k].bit > 0) {
+            const int b = cases[k].bit - 1;
+            n.v[b / 32] |= 1u << (b % 32);
+            if (cases[k].add1) n.v[0] |= 1u;
+        }
+        const int exact = bn_bits(&n);
+        const uint8_t sat = td_cofbits_sat(&n);
+        const int st = cof_classify(&n, sat, lpb, mfb, lim);
+        if (exact != cases[k].bit || sat != cases[k].want_bits ||
+            st != cases[k].want_status) {
+            fprintf(stderr, "slabtest: cofbits case %u (bit %d): exact=%d"
+                    " sat=%u (want %u) status=%d (want %d)\n",
+                    k, cases[k].bit, exact, sat, cases[k].want_bits,
+                    st, cases[k].want_status);
+            return -1;
+        }
+    }
+    return 0;
+}
+
 int main(void)
 {
     if (check_plan() || check_bkthresh_integration() || check_phase() ||
         check_magic() || check_ss_tail() || check_walk_continuation() ||
-        check_bklay()) return 1;
+        check_bklay() || check_cofbits_sat()) return 1;
     printf("slabtest: plan, bkthresh wiring, phase, reciprocal, small-sieve tail,"
-           " continued-walk and row-class bucket layout gates OK\n");
+           " continued-walk, row-class bucket layout and cofbits saturation gates OK\n");
     return 0;
 }

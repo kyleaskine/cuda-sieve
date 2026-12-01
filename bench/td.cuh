@@ -110,6 +110,17 @@ TD_MOD_HD uint32_t td_mod_magic(uint32_t w, uint32_t m,
 #endif
     return w - q * m;
 }
+
+/* Saturate bn_bits() into the uint8_t cofbits[] channel. BN_LIMBS=12 carries
+ * up to 384-bit norms; casting directly wraps 256..256+lpb into 0..lpb, which
+ * cof_classify accepts as COF_SPLIT/COF_ACCEPT and k_cof_enqueue can mark
+ * CF_OK with the cofactor omitted. Since mfb <= 127 < 255, saturating at 255
+ * ensures every >=256-bit cofactor hits COF_REJECT_MFB. */
+TD_MOD_HD uint8_t td_cofbits_sat(const bn_t *x)
+{
+    const int b = bn_bits(x);
+    return (uint8_t)(b > 255 ? 255 : b);
+}
 #undef TD_MOD_HD
 
 /* ---- ss_first's reciprocals (small-prime line sieve) -------------------- *
@@ -1069,7 +1080,7 @@ __global__ void k_td(const int64_t *__restrict A, const int64_t *__restrict B,
 
         if (active) {
             cof[t] = N;
-            cofbits[t] = (uint8_t)bn_bits(&N);
+            cofbits[t] = td_cofbits_sat(&N);
             if (RECORD) faccnt[t] = nf;
             if (myflags) atomicOr(flags, myflags);
         }
@@ -1473,7 +1484,7 @@ __global__ void k_td_norm_and_div(
         }
     }
     cof[t] = N;
-    cofbits[t] = (uint8_t)bn_bits(&N);
+    cofbits[t] = td_cofbits_sat(&N);
     if (myflags) atomicOr(flags, myflags);
 }
 
@@ -1697,7 +1708,7 @@ __global__ void k_td_record_warp(const int64_t *__restrict A,
 
         if (leader) {
             cof[t] = N;
-            cofbits[t] = (uint8_t)bn_bits(&N);
+            cofbits[t] = td_cofbits_sat(&N);
             faccnt[t] = nf;
             if (myflags) atomicOr(flags, myflags);
         }

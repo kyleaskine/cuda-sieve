@@ -3190,7 +3190,7 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
                     recovery.checkpoint_candidate_required = 1;
                     recovery.checkpoint_candidate_known = cr > 0;
                 }
-                if (strcmp(ck.fp, fp)) {
+                if (!ckpt_fingerprint_matches(&POLY, &cfg, ck.fp)) {
                     BOINC_RECOVER_OR_RETURN(
                         "the checkpoint belongs to a different job");
                     fprintf(stderr,
@@ -3362,6 +3362,14 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
                                " completed q; nothing to do\n", ck.nqdone);
                         return 0;
                     }
+                }
+                /* Here and not at the fingerprint test: every refusal and
+                 * early exit is above (two reviews, 2026-12-01), so this
+                 * prints only on a resume that goes on to write. */
+                if (strcmp(ck.fp, fp) != 0) {
+                    printf("  resume: accepting legacy norm=interp checkpoint"
+                           " fingerprint %s (will upgrade to %s)\n",
+                           ck.fp, fp);
                 }
                 printf("resume: %s at q=%llu rho=%llu -- %llu relations,"
                        " %llu q done, %llu bytes kept\n",

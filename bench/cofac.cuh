@@ -105,9 +105,9 @@
                            * 92/32 on the algebraic side of a GNFS one -- so 4
                            * leaves one slot of headroom and an unexpected
                            * shape is reported (CF_OVERFLOW) rather than
-                           * silently truncated. mz_split's stack peaks at 3
-                           * for a 3-way split, which its `sp + 2 > CF_MAXFAC`
-                           * guard admits exactly. Raising this to allow 4LP
+                           * silently truncated. The split's stack (mz_split,
+                           * k_cofac_ecm) peaks at 3 for a 3-way split, which
+                           * their `sp + 2 > CF_MAXFAC` guard admits exactly. Raising this to allow 4LP
                            * means revisiting that guard, not just this line.
                            *
                            * NOTE this is a count of PARTS, not of limbs, and
@@ -1038,14 +1038,21 @@ CF_FN int mz_ecm(mz<L> *fac, const mz<L> *n, uint32_t sigma,
  * 0. Any future path that skips a prime's hits must either drop the point or
  * make this rule test primality; `--check-relations` catches the symptom.
  */
-/* METHOD 0 is Pollard-Brent rho and `budget` is an iteration count; METHOD 1 is
- * ECM and `budget` is a CURVE count. Both are bounded per launch and
- * neither turns an exhausted budget into a proof, so the requeue structure
- * around them is unchanged.
+/* Pollard-Brent rho only: `budget` is an iteration count, bounded per launch,
+ * and an exhausted budget is never turned into a proof, so the requeue
+ * structure around it is unchanged.
  *
  * On CF_INCOMPLETE, *nout is the number of splits this call made before the
  * budget ran out (0: it found nothing). The round driver's abort rule reads
- * it; see cf_sched_t's abort_after. */
+ * it; see cf_sched_t's abort_after.
+ *
+ * ECM SPLITS IN k_cofac_ecm (finding 174). This function had an ECM path too
+ * (METHOD 1: `budget` curves per composite, sigma `c0*1000 + cv + 6`), run by
+ * k_cofac one record per thread until k_cofac_ecm replaced it. Nothing
+ * launched it after that, so it was removed rather than kept as a copy that
+ * no build would compile; k_cofac_ecm states the sequence it keeps. The
+ * template keeps METHOD and STAGE2 so k_cofac's signature is unchanged, and
+ * the static_assert stops anyone instantiating the missing path. */
 template <int L, int METHOD, int STAGE2>
 CF_FN int mz_split(const mz<L> *n0, const mz<L> *lim2, uint32_t lpb,
                    uint32_t c0, uint32_t budget, uint64_t *out, int *nout,
@@ -1053,6 +1060,8 @@ CF_FN int mz_split(const mz<L> *n0, const mz<L> *lim2, uint32_t lpb,
                    const uint8_t *__restrict s2mask, uint32_t s2vmin,
                    uint32_t s2nv, uint32_t *s_bx, uint32_t tid)
 {
+    static_assert(METHOD == 0 && STAGE2 == 0,
+                  "mz_split is rho only: ECM runs in k_cofac_ecm (finding 174)");
     mz<L> st[CF_MAXFAC];
     int sp = 0, nf = 0;
     st[sp++] = *n0;
@@ -1071,15 +1080,7 @@ CF_FN int mz_split(const mz<L> *n0, const mz<L> *lim2, uint32_t lpb,
             continue;
         }
         if (mz_sprp2<L>(&m)) return CF_DEAD;        /* prime, and >= lim2 > 2^lpb */
-        if constexpr (METHOD == 0) {
-            if (!mz_rho<L>(&g, &m, c0, budget, acc)) { *nout = nf + sp; return CF_INCOMPLETE; }
-        } else {
-            uint32_t cv = 0;
-            for (; cv < budget; cv++)
-                if (mz_ecm<L, STAGE2>(&g, &m, c0 * 1000u + cv + 6u, prac, nprac,
-                                      s2mask, s2vmin, s2nv, acc, s_bx, tid)) break;
-            if (cv == budget) { *nout = nf + sp; return CF_INCOMPLETE; }
-        }
+        if (!mz_rho<L>(&g, &m, c0, budget, acc)) { *nout = nf + sp; return CF_INCOMPLETE; }
         mz_divexact<L>(&h, &m, &g);
         if (sp + 2 > CF_MAXFAC) return CF_OVERFLOW;
         st[sp++] = g; st[sp++] = h;
@@ -1091,6 +1092,11 @@ CF_FN int mz_split(const mz<L> *n0, const mz<L> *lim2, uint32_t lpb,
 #if defined(__CUDACC__)
 
 /* ---- the kernel -------------------------------------------------------- *
+ *
+ * Rho only since finding 174: every ECM launch runs k_cofac_ecm, below, which
+ * keeps the compacted list, the record slices and the launch bounds described
+ * here but packs records onto lanes differently. The register history below is
+ * k_cofac's ECM instantiations, measured before that.
  *
  * One thread per job, and a job that runs out of budget keeps its slot: the
  * host relaunches with a different rho constant and a larger budget, and a
@@ -1187,8 +1193,209 @@ void k_cofac(const mz<L> *__restrict n, mz<L> lim2, uint32_t lpb,
     }
 }
 
+/* ---- the ECM kernel: one curve per pass, warp-converged, with refill ---- *
+ *
+ * Every ECM launch runs this (findings 173-174); rho runs k_cofac. Per record
+ * it runs the split that k_cofac's ECM path (mz_split's METHOD 1, removed)
+ * ran in one thread, and the relations are byte-identical to it: a stack of
+ * composites seeded with the cofactor; pop; 1 is skipped; below lim^2 it is a
+ * prime by size, DEAD above 2^lpb, else a factor (OVERFLOW past CF_MAXFAC);
+ * an SPRP is DEAD; otherwise up to `budget` curves, sigma `c0*1000 + cv + 6`
+ * with cv from 0 for each composite, a split pushes g then h (OVERFLOW past
+ * CF_MAXFAC); `budget` curves without one is CF_INCOMPLETE with nf + sp
+ * splits. Results are stored by record index, so they cannot depend on which
+ * lane runs which record. This kernel is now the only statement of that
+ * sequence: changing it changes the relations.
+ *
+ * WHY NOT ONE SPLIT PER THREAD. Records need very different numbers of
+ * curves and passes, so under k_cofac the lanes of a warp drifted apart: some
+ * finished, some at another pass of the split's `while (sp)`, some a curve
+ * ahead. A curve
+ * is ~10k instructions of straight-line arithmetic, and lanes at different
+ * points of it run one after another. ncu on the production k_cofac<4> (AS276,
+ * a three-wave round-1 launch) had 95% of its warp instructions in the curve
+ * arithmetic at a uniform 10 of 32 lanes (finding 172).
+ *
+ * WHAT THIS DOES. Each lane keeps one record's split state (the stack, `m`,
+ * the factors found, `cv`, `acc`) in a small state machine: 0 no record, 1
+ * bookkeeping, 2 at a curve. The warp loops:
+ *
+ *   bookkeep: every lane in mode 1 runs the split's steps up to its next
+ *     curve (pop, prime by size, SPRP), or finishes its record
+ *   refill:   lanes with no record take the next ones from `next`, a
+ *     per-launch atomic counter, a warp at a time; then bookkeep again
+ *   curve:    every lane at a curve runs ONE curve; the rest wait
+ *
+ * Every loop test is a full-warp vote (`__ballot_sync` / `__any_sync` over
+ * the warp's lanes), so each curve starts with the warp converged by
+ * construction. Refill keeps a warp's lanes busy until the launch runs out of
+ * records, instead of each lane waiting for its warp's slowest record. Measured
+ * on the RTX 5070, relations byte-identical in every run: the algebraic ECM
+ * queue 53-63% shorter on the 4-limb 3LP sides and 35% on a 3-limb one, a 2LP
+ * rational kernel 44.1 -> 31.0 ms (12.7 -> 16.6 lanes), and the wall -7.7%
+ * AS276, -7.5% SNFS-301, -4.9% de222b73, -1.8% nfs.
+ *
+ * ORDER MATTERS INSIDE THE PASS. The bookkeeping runs before the refill vote,
+ * not after it: a lane whose curve has just split its composite comes back in
+ * mode 1 and must be bookkept even when no lane wants a record. The lab's
+ * first version had them the other way round and lost 9-74% of the relations.
+ *
+ * GROUPS FOR THE LATE ROUNDS (finding 175). A round whose live records
+ * cannot fill the card is latency-bound: in the late rounds a few dozen
+ * records each run their round's `budget` curves one after another on one
+ * lane while the card idles (AS276's 4-limb rounds 2-3, 78 and 21 records:
+ * 15 ms each). So each record gets G lanes, G in {1, 2, 4, 8}: the largest
+ * with live * G <= `rlanes` (the lanes the card holds resident, from the
+ * host's occupancy query, capped by the grid) and G <= budget. All G lanes
+ * hold the record's state and do its bookkeeping in step; lane gj of the
+ * group runs curve cv + gj; the group commits the LOWEST curve that split,
+ * which is the curve one lane alone would have stopped at, broadcasting its
+ * factor, and counts work (`acc`, hence `iters`) only up to that curve. So
+ * relations and iters are exactly G = 1's (finding 175 checks both, at
+ * budgets 8, 6 and 3). The live count is read on the device, so the choice
+ * needs no host sync; G = 1 is the kernel described above. Measured: the
+ * late rounds 2-7x shorter, the ECM queues 14-33% shorter on saved batches.
+ *
+ * `next` must be zero at every launch (cf_run_rounds clears it): it counts
+ * records (groups) handed out from `ibeg`, and lanes stop at `min(iend, *njp)`. The
+ * launch width does not have to be a multiple of 32 (--threads is refused
+ * otherwise, but this kernel does not rely on it): the votes run over the
+ * warp's actual lanes. Same __launch_bounds__ and 128-register cliff as
+ * k_cofac (finding 97). In the fat build under CUDA 13.5, with the groups
+ * (finding 175), the stage-2 instances are 128 registers on every target,
+ * with stack at L=4 / L=3 of 464 / 304 B on sm_120, 416 / 288 on sm_90, 384 /
+ * 272 on sm_80 and 368 / 272 on sm_75, sm_86 and sm_89 (k_cofac's old ECM
+ * instances: 432 / 368 on sm_120, 400 / 288-304 elsewhere). Spill grows with
+ * the stack; re-check `-Xptxas -v` and time it if this kernel grows. */
+template <int L, int STAGE2>
+__global__ __launch_bounds__(256, 2)
+void k_cofac_ecm(const mz<L> *__restrict n, mz<L> lim2, uint32_t lpb,
+                 uint32_t c0, uint32_t budget,
+                 const uint32_t *__restrict sel,
+                 const uint32_t *__restrict njp,
+                 uint32_t *__restrict next,
+                 uint8_t *__restrict status,
+                 uint64_t *__restrict fac, uint8_t *__restrict nfac,
+                 unsigned long long *__restrict iters,
+                 const uint8_t *__restrict prac, uint32_t nprac,
+                 const uint8_t *__restrict s2mask, uint32_t s2vmin,
+                 uint32_t s2nv, uint32_t ibeg, uint32_t iend,
+                 uint8_t *__restrict part, uint32_t rlanes)
+{
+    /* k_cofac's stage-2 baby table, striped by tid in the same way. */
+    __shared__ uint32_t s_bx_arr[STAGE2 ? (CF_ECM_NBABY * L * COFAC_THREADS_MAX) : 1];
+    uint32_t *const s_bx = STAGE2 ? s_bx_arr : NULL;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    /* This warp's lanes: all 32 unless the block is not a whole number of
+     * warps. No lane leaves the loop below before the others, so the mask
+     * stays exact for every vote. */
+    const uint32_t nl = blockDim.x - (tid & ~31u);
+    const unsigned wm = (nl >= 32u) ? 0xffffffffu : ((1u << nl) - 1u);
+    const uint32_t cnt = *njp;
+    const uint32_t hi = (iend < cnt) ? iend : cnt;
+    /* G lanes per record (see GROUPS above). The same on every thread, so
+     * uniform. Groups need whole warps: a partial-warp block keeps G = 1. */
+    const uint32_t live = (hi > ibeg) ? hi - ibeg : 0u;
+    uint32_t G = 1;
+    if (!(blockDim.x & 31u))
+        while (G < 8u && 2u * G <= budget && (uint64_t)live * (2u * G) <= rlanes)
+            G <<= 1;
+    const uint32_t gj = lane & (G - 1u);             /* my curve within the group */
+    const uint32_t gbase = lane & ~(G - 1u);         /* the group's first lane */
+    const unsigned gm = ((1u << G) - 1u) << gbase;   /* the group's lanes */
 
+    /* One record's split state, kept across the warp's passes. */
+    mz<L> st[CF_MAXFAC], m;
+    uint64_t o[CF_MAXFAC];
+    uint64_t acc = 0;
+    uint32_t t = 0, cv = 0;
+    int sp = 0, nf = 0;
+    int mode = 0;          /* 0 no record, 1 bookkeeping, 2 at a curve */
+    int exhausted = 0;     /* the counter has passed `hi` for this lane */
 
+    /* k_cofac's epilogue, for a record that has resolved this round. Every
+     * lane of a group holds the same state; its first lane writes. */
+    auto finish = [&](int stt, int k) {
+        if (gj == 0) {
+            if (iters) iters[t] += (unsigned long long)acc;   /* summed over rounds */
+            if (part && stt == CF_INCOMPLETE && k) part[t] = 1;
+            status[t] = (uint8_t)stt;
+            if (stt == CF_OK) {
+                nfac[t] = (uint8_t)k;
+                for (int i = 0; i < k; i++) fac[(size_t)t * CF_MAXFAC + i] = o[i];
+            }
+        }
+        mode = 0;
+    };
+
+    for (;;) {
+        /* Bookkeep and refill until every lane is at a curve or out of
+         * records. A record that resolves in bookkeeping frees its lane for
+         * the next refill in the same pass. */
+        for (;;) {
+            /* the split's loop up to its next curve */
+            while (mode == 1) {
+                if (!sp) { finish(CF_OK, nf); break; }
+                m = st[--sp];
+                if (mz_is_one<L>(&m)) continue;
+                if (mz_cmp<L>(&m, &lim2) < 0) {              /* prime by size */
+                    if ((uint32_t)mz_bits<L>(&m) > lpb) { finish(CF_DEAD, 0); break; }
+                    if (nf >= CF_MAXFAC) { finish(CF_OVERFLOW, 0); break; }
+                    if constexpr (L >= 2) o[nf++] = ((uint64_t)m.v[1] << 32) | m.v[0];
+                    else                  o[nf++] = (uint64_t)m.v[0];
+                    continue;
+                }
+                if (mz_sprp2<L>(&m)) { finish(CF_DEAD, 0); break; }
+                cv = 0; mode = 2;
+                if (cv == budget) finish(CF_INCOMPLETE, nf + sp);  /* budget 0 */
+            }
+            const unsigned need = __ballot_sync(wm, mode == 0 && !exhausted);
+            if (!need) break;
+            const int leader = __ffs(need) - 1;
+            uint32_t base = 0;
+            if ((int)lane == leader) base = atomicAdd(next, (uint32_t)__popc(need) / G);
+            base = __shfl_sync(wm, base, leader);
+            if ((need >> lane) & 1u) {         /* a group's lanes agree: whole groups */
+                const uint64_t ii = (uint64_t)ibeg + base
+                                  + (uint32_t)__popc(need & ((1u << gbase) - 1u)) / G;
+                if (ii >= hi) exhausted = 1;
+                else {
+                    t = sel[(uint32_t)ii];
+                    if (status[t] == CF_INCOMPLETE) {   /* else: refill again */
+                        st[0] = n[t]; sp = 1; nf = 0; acc = 0; mode = 1;
+                    }
+                }
+            }
+        }
+        /* Here every lane is at a curve (mode 2) or out of records (mode 0). */
+        if (!__any_sync(wm, mode == 2)) break;
+        if (mode == 2) {           /* one curve per lane: the group's cv + gj */
+            mz<L> g, h;
+            const uint32_t mycv = cv + gj;
+            uint64_t a = 0;          /* this curve's work (mz_ecm only adds) */
+            int found = 0;
+            if (mycv < budget)
+                found = mz_ecm<L, STAGE2>(&g, &m, c0 * 1000u + mycv + 6u, prac,
+                                          nprac, s2mask, s2vmin, s2nv, &a, s_bx, tid);
+            /* Commit the lowest curve that split and count work up to it. */
+            const unsigned fm = (__ballot_sync(gm, found) >> gbase) & ((1u << G) - 1u);
+            const uint32_t jw = fm ? (uint32_t)(__ffs(fm) - 1) : G - 1u;
+            uint64_t v = (gj <= jw) ? a : 0;
+            for (uint32_t off = G >> 1; off; off >>= 1) v += __shfl_xor_sync(gm, v, off, G);
+            acc += v;
+            if (fm) {
+                #pragma unroll
+                for (int i = 0; i < L; i++) g.v[i] = __shfl_sync(gm, g.v[i], jw, G);
+                mz_divexact<L>(&h, &m, &g);
+                if (sp + 2 > CF_MAXFAC) finish(CF_OVERFLOW, 0);
+                else { st[sp++] = g; st[sp++] = h; mode = 1; }
+            } else if ((cv += G) >= budget) {
+                finish(CF_INCOMPLETE, nf + sp);
+            }
+        }
+    }
+}
 
 /* Flag the jobs a round still has to run, and pack their indices. Rebuilt
  * before every round, so round r+1 sees only what round r left unresolved --
@@ -1276,12 +1483,13 @@ typedef struct {
      * slower volunteer hardware, reported at cofq_flush's sync because that is
      * where an async launch failure first surfaces, not where it happened.
      *
-     * WHY THE RECORD AXIS AND NOT THE WORK AXIS: every record's mz_split call
-     * is independent and is left completely untouched by this, so splitting the
-     * compacted list cannot change a single result -- the golden test's exact
-     * relation counts hold by construction. Chunking the OTHER axes cannot say
-     * that: sigma is `c0*1000 + cv + 6` and mz_split restarts its factor stack
-     * from the original cofactor on every call, so a curve sub-range makes a
+     * WHY THE RECORD AXIS AND NOT THE WORK AXIS: every record's split (rho's
+     * mz_split call, or its lane in k_cofac_ecm) is independent and is left
+     * completely untouched by this, so splitting the compacted list cannot
+     * change a single result -- the golden test's exact relation counts hold
+     * by construction. Chunking the OTHER axes cannot say that: sigma is
+     * `c0*1000 + cv + 6` and the split restarts its factor stack from the
+     * original cofactor at every launch, so a curve sub-range makes a
      * later chunk restart the top composite with sigmas that cannot split it,
      * and capping rho's budget moves the rho constant. Both change which
      * sequences run.
@@ -1301,6 +1509,10 @@ typedef struct {
 typedef struct {
     uint32_t *d_flag, *d_off, *d_bsum, *d_sel, *d_nsel;
     uint8_t  *d_part;   /* per record: has split at least once (abort rule) */
+    /* k_cofac_ecm's record counter, cleared before every ECM launch. Both
+     * callers point it at the second word of d_nsel's allocation (two words:
+     * the round's live count, then this), so it needs no buffer of its own. */
+    uint32_t *d_next;
 } cf_work_t;
 
 /* Run one side of one batch to exhaustion of its round budget. Records that
@@ -1365,6 +1577,34 @@ static void cf_run_rounds(const mz<L> *d_n, mz<L> lim2, uint32_t lpb, uint32_t n
      * -- nothing written -- unless the rule can actually fire. */
     uint8_t *part = (S->abort_after && S->abort_after < S->rounds) ? W->d_part : NULL;
     if (part) cudaMemsetAsync(part, 0, n, 0);
+    /* Clamped, not passed through: k_cofac's __launch_bounds__ makes
+     * COFAC_THREADS_MAX a hard ceiling, and --threads may be wider for the
+     * other kernels. The stride loop covers [ibeg, iend) at any width. */
+    const int kth = (threads < COFAC_THREADS_MAX) ? threads : COFAC_THREADS_MAX;
+    /* The lanes the ECM kernel can run at once: resident blocks per SM from
+     * the occupancy query, times the SMs, capped by the grid. k_cofac_ecm
+     * gives each record G lanes while live * G fits in them (finding 175). */
+    uint32_t rlanes = 0;
+    if (S->method) {
+        int dev = 0, nsm = 0, nbk = 0;
+        cudaError_t qe = cudaGetDevice(&dev);
+        if (qe == cudaSuccess)
+            qe = cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, dev);
+        if (qe == cudaSuccess)
+            qe = S->ecm->s2nv
+               ? cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nbk, k_cofac_ecm<L, 1>, kth, 0)
+               : cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nbk, k_cofac_ecm<L, 0>, kth, 0);
+        if (qe != cudaSuccess) {
+            /* G = 1 then, which is correct, just slower in the late rounds.
+             * Clear the error: the caller's cudaGetLastError() after this
+             * function would otherwise report it as a failed launch. */
+            (void)cudaGetLastError();
+            nsm = nbk = 0;
+        }
+        long long res = (long long)nsm * nbk;
+        if (res > blocks) res = blocks;
+        if (res > 0) rlanes = (uint32_t)(res * kth);
+    }
     for (int r = 0; r < S->rounds; r++) {
         /* Ordered prefix scan, not an atomic append: the job order is then a
          * function of the status array alone and the output stays reproducible
@@ -1384,28 +1624,28 @@ static void cf_run_rounds(const mz<L> *d_n, mz<L> lim2, uint32_t lpb, uint32_t n
          * because the count lives on the device; see k_cofac. */
         uint32_t step = (S->chunk < n) ? S->chunk : n;
         if (!step) step = n;   /* b += 0 would never terminate */
-        /* Clamped, not passed through: k_cofac's __launch_bounds__ makes
-         * COFAC_THREADS_MAX a hard ceiling, and --threads may be wider for the
-         * other kernels. The stride loop covers [ibeg, iend) at any width. */
-        const int kth = (threads < COFAC_THREADS_MAX) ? threads : COFAC_THREADS_MAX;
         for (uint32_t b = 0; b < n; b += step) {
             const uint32_t e = (n - b > step) ? b + step : n;
             /* The flush's worst-case launch; see the safety valve above. */
             const int _peak = (r == 0 && b == 0 && g_cof_peak
                                && g_cof_peak->armed);
+            /* k_cofac_ecm hands out [b, e) from this counter, so every launch
+             * starts it from zero. Same stream as the launch. */
+            if (S->method) cudaMemsetAsync(W->d_next, 0, sizeof(uint32_t), 0);
             if (_peak) cudaEventRecord(g_cof_peak->a);
             if (S->method) {
                 if (S->ecm->s2nv)
-                    k_cofac<L, 1, 1><<<blocks, kth>>>(
+                    k_cofac_ecm<L, 1><<<blocks, kth>>>(
                         d_n, lim2, lpb, (uint32_t)(r + 1), S->curves,
-                        W->d_sel, W->d_nsel, d_status, d_fac, d_nfac, d_iters,
-                        S->ecm->d_prac, S->ecm->nprac, S->ecm->d_s2mask,
-                        S->ecm->s2vmin, S->ecm->s2nv, b, e, part);
+                        W->d_sel, W->d_nsel, W->d_next, d_status, d_fac, d_nfac,
+                        d_iters, S->ecm->d_prac, S->ecm->nprac, S->ecm->d_s2mask,
+                        S->ecm->s2vmin, S->ecm->s2nv, b, e, part, rlanes);
                 else
-                    k_cofac<L, 1, 0><<<blocks, kth>>>(
+                    k_cofac_ecm<L, 0><<<blocks, kth>>>(
                         d_n, lim2, lpb, (uint32_t)(r + 1), S->curves,
-                        W->d_sel, W->d_nsel, d_status, d_fac, d_nfac, d_iters,
-                        S->ecm->d_prac, S->ecm->nprac, NULL, 0, 0, b, e, part);
+                        W->d_sel, W->d_nsel, W->d_next, d_status, d_fac, d_nfac,
+                        d_iters, S->ecm->d_prac, S->ecm->nprac, NULL, 0, 0,
+                        b, e, part, rlanes);
             } else {
                 k_cofac<L, 0, 0><<<blocks, kth>>>(
                     d_n, lim2, lpb, (uint32_t)(r + 1), S->budget << r,
@@ -2198,7 +2438,7 @@ static int cofq_init(cofq_t *Q, cofq_out_t *O, uint32_t cap,
     COF_INIT_CK(cudaMalloc(&Q->d_idx, (size_t)Q->rcap * 4));
     COF_INIT_CK(cudaMalloc(&Q->d_nrel, 4));
     COF_INIT_CK(cudaMalloc(&Q->d_sel, (size_t)cap * 4));
-    COF_INIT_CK(cudaMalloc(&Q->d_nsel, 4));
+    COF_INIT_CK(cudaMalloc(&Q->d_nsel, 8));   /* + cf_work_t's d_next */
     COF_INIT_CK(cudaMalloc(&Q->d_ovf, 4));
     COF_INIT_CK(cudaMemset(Q->d_ovf, 0, 4));
     COF_INIT_CK(cudaMalloc(&Q->d_nst, 10 * sizeof(unsigned long long)));
@@ -2573,6 +2813,7 @@ static int cofq_flush(cofq_t *Q, cofq_out_t *O, uint64_t lim0, uint32_t lpb0,
     cf_sched_t S, S1;
     W.d_flag = Q->d_flag; W.d_off = Q->d_off; W.d_bsum = Q->d_bsum;
     W.d_sel = Q->d_sel;   W.d_nsel = Q->d_nsel;   W.d_part = Q->d_part[0];
+    W.d_next = Q->d_nsel + 1;
     S.method = Q->meth[0]; S.rounds = rounds; S.budget = budget;
     S.curves = Q->ecm_curves; S.ecm = &Q->ecm[0];
     S.abort_after = Q->abort_after[0];
@@ -3034,8 +3275,9 @@ static int cf_run_side(mz<L> *h_n, uint32_t nj, uint64_t lim, uint32_t lpb,
     CK(cudaMalloc(&W.d_off,  (size_t)nj * 4));
     CK(cudaMalloc(&W.d_bsum, (size_t)nb * 4));
     CK(cudaMalloc(&W.d_sel,  (size_t)nj * 4));
-    CK(cudaMalloc(&W.d_nsel, 4));
+    CK(cudaMalloc(&W.d_nsel, 8));   /* + W.d_next, below */
     CK(cudaMalloc(&W.d_part, nj));
+    W.d_next = W.d_nsel + 1;
     CK(cudaMemcpy(d_n, h_n, (size_t)nj * sizeof(mz<L>), cudaMemcpyHostToDevice));
     CK(cudaMemset(d_status, CF_INCOMPLETE, nj));
     CK(cudaMemset(d_nfac, 0, nj));
