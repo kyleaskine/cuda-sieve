@@ -337,6 +337,186 @@ __global__ void k_fill_atomic(const plat_t *__restrict plat,
                                                index, icap, ibase, index_ovf, skip57);
 }
 
+/* ---- dedicated gated slabbed side-0 fill (k_fill_s0_dyn) --------------- *
+ *
+ * Baseline k_fill_atomic<4, true, true> on 4608 x 32 runs at 46% occupancy
+ * (24 blks/SM x 32 thr on sm_120), stalls on 1-in-flight L1-cached gate loads
+ * (4.7-6.0% L1 hit rate, 70-73% L2 throughput), spends ~34% of instructions on
+ * % 3/% 5/% 7, writes out[at] and index[at] as two separate 32B L2 sectors,
+ * and fills all 24 block slots/SM, starving concurrent stream-0 TD.
+ *
+ * k_fill_s0_dyn fixes all five for slabbed gated side-0 fills (4-byte records,
+ * unbounded index):
+ *   1. UNROLL=4 predicated __ldcg (L1-bypass) gate[] loads: 4x MLP, no L1
+ *      thrashing, lockstep lanes.
+ *   2. Short-circuit Granlund-Montgomery exact divisibility tests for 3, 5, 7
+ *      (exact for all uint32_t; bit-identical to pos_both_even/mod3/pos_gcd_57).
+ *   3. atomicAdd(&cursor[b], 1u) issued before bklay_base so address math
+ *      hides under the L2 atomic round-trip; early walk_cur[k] >= xmax exit
+ *      skips plat[k] loads while preserving UINT64_MAX for PL_INVALID entries.
+ *   4. Optional interleaved uint2 {rec, fbi} output (U2=true, single STG.E.64
+ *      = 1 L2 sector instead of 2) into bk->index when free VRAM permits.
+ *   5. Confined 1-wave dynamic warp work-stealing (8 blocks/SM x 128 thr on
+ *      >= 1536-thr SMs = 67% occupancy, leaving 512 thr + 24K regs + 100 KB
+ *      SMEM/SM free so TD co-resides inside fill_s0 instead of stalling).
+ *
+ * __launch_bounds__(FILL_S0_THREADS, 12) holds <= 40 regs / 0 B stack on
+ * sm_80..120 (40*1024 + 40*512 = 61,440 <= 65,536 regs/SM alongside
+ * k_resieve_scatter_coarse). */
+__device__ __forceinline__ bool fill_s0_skip_gm(uint32_t xl, uint32_t Imask, int logI,
+                                                uint32_t j_base, int sieve_skip, int skip57,
+                                                uint32_t c3, uint32_t c5, uint32_t c7)
+{
+    if (!sieve_skip) return false;
+    const uint32_t j = (xl >> logI) + j_base;
+    if (((xl | j) & 1u) == 0u) return true;
+    const uint32_t o = xl & Imask;
+    if (sieve_skip > 1 && (j * 0xAAAAAAABu <= 0x55555555u) &&
+        (((o + c3) * 0xAAAAAAABu) <= 0x55555555u))
+        return true;
+    if (skip57) {
+        if ((j * 0xCCCCCCCDu <= 0x33333333u) &&
+            (((o + c5) * 0xCCCCCCCDu) <= 0x33333333u))
+            return true;
+        if ((j * 0xB6DB6DB7u <= 0x24924924u) &&
+            (((o + c7) * 0xB6DB6DB7u) <= 0x24924924u))
+            return true;
+    }
+    return false;
+}
+
+template <bool INDEX, bool U2>
+__device__ __forceinline__ void fill_s0_emit(uint32_t xl, uint32_t k, uint32_t sl,
+                                             int log_region, uint32_t offmask,
+                                             uint32_t *__restrict cursor,
+                                             uint32_t *__restrict out32,
+                                             uint2 *__restrict out_u2,
+                                             bklay_t lay,
+                                             uint32_t *__restrict overflow,
+                                             uint32_t *__restrict index,
+                                             uint32_t ibase)
+{
+    const uint32_t b = xl >> log_region;
+    const uint32_t slot = atomicAdd(&cursor[b], 1u);
+    uint32_t capb;
+    const uint32_t base = bklay_base(lay, b, &capb);
+    if (slot >= capb) { atomicAdd(overflow, 1u); return; }
+    const uint32_t at = base + slot;
+    const uint32_t rec = (xl & offmask) | (sl << 16);
+    if constexpr (U2) {
+        out_u2[at] = make_uint2(rec, ibase + k);
+    } else {
+        out32[at] = rec;
+        if constexpr (INDEX) index[at] = ibase + k;
+    }
+}
+
+template <bool INDEX, bool U2>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+__global__ __launch_bounds__(FILL_S0_THREADS, 8)
+#else
+__global__ __launch_bounds__(FILL_S0_THREADS, 12)
+#endif
+void k_fill_s0_dyn(const plat_t *__restrict plat,
+                   const uint8_t *__restrict logp,
+                   uint32_t n, uint32_t xmax, int logI,
+                   int log_region,
+                   uint32_t *__restrict cursor,
+                   uint8_t *__restrict out,
+                   uint2 *__restrict out_u2,
+                   bklay_t lay,
+                   uint32_t *__restrict overflow,
+                   const uint64_t *__restrict walk_cur,
+                   uint64_t *__restrict walk_next,
+                   int sieve_skip, uint32_t j_base,
+                   const uint32_t *__restrict gate,
+                   int gate_shift,
+                   uint32_t *__restrict index,
+                   uint32_t ibase,
+                   int skip57,
+                   uint32_t *__restrict d_next)
+{
+    static_assert(!U2 || INDEX, "interleaved uint2 requires INDEX");
+    const uint32_t Imask = (1u << logI) - 1u;
+    const uint32_t offmask = (1u << log_region) - 1u;
+    const uint32_t half = 1u << (logI - 1);
+    const uint32_t c3 = (3u - (half % 3u)) % 3u;
+    const uint32_t c5 = (5u - (half % 5u)) % 5u;
+    const uint32_t c7 = (7u - (half % 7u)) % 7u;
+    uint32_t *const out32 = (uint32_t *)out;
+
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t nw_blk = blockDim.x >> 5;
+    const uint32_t tot_w = gridDim.x * nw_blk;
+    const uint32_t nwarps = (n + 31u) >> 5;
+
+    /* Round-robin initial seeding across blocks spreads the smallest bucketed
+     * primes evenly across all SMs; subsequent work is claimed dynamically. */
+    uint32_t w_cur = warp * gridDim.x + blockIdx.x;
+    uint32_t w_end = (w_cur < nwarps) ? (w_cur + 1u) : 0u;
+
+    for (;;) {
+        for (uint32_t w = w_cur; w < w_end; w++) {
+            const uint32_t k = (w << 5) + lane;
+            if (k >= n) continue;
+            uint64_t x = walk_cur[k];
+            if (x >= xmax) {
+                walk_next[k] = (x == UINT64_MAX) ? UINT64_MAX : (x - xmax);
+                continue;
+            }
+            const plat_t P = plat[k];
+            if (P.inc_warp == PL_INVALID) {
+                walk_next[k] = x;
+                continue;
+            }
+            const uint32_t sl = logp[k];
+            const uint32_t NONE = 0xFFFFFFFFu;
+            while (x < xmax) {
+                uint32_t xs[4];
+                #pragma unroll
+                for (int u = 0; u < 4; u++) {
+                    uint32_t v = NONE;
+                    if (x < xmax) {
+                        const uint32_t xl = (uint32_t)x;
+                        x = pl_next64(x, &P, Imask);
+                        if (!fill_s0_skip_gm(xl, Imask, logI, j_base, sieve_skip, skip57,
+                                             c3, c5, c7))
+                            v = xl;
+                    }
+                    xs[u] = v;
+                }
+                uint32_t gw[4];
+                #pragma unroll
+                for (int u = 0; u < 4; u++) {
+                    const uint32_t xl = xs[u];
+                    if (xl != NONE) {
+                        const uint32_t g = xl >> gate_shift;
+                        gw[u] = (__ldcg(gate + (g >> 5)) >> (g & 31u)) & 1u;
+                    } else {
+                        gw[u] = 0u;
+                    }
+                }
+                #pragma unroll
+                for (int u = 0; u < 4; u++) {
+                    if (gw[u]) {
+                        fill_s0_emit<INDEX, U2>(xs[u], k, sl, log_region, offmask,
+                            cursor, out32, out_u2, lay, overflow, index, ibase);
+                    }
+                }
+            }
+            walk_next[k] = x - xmax;
+        }
+        uint32_t base_w = 0u;
+        if (lane == 0u) base_w = tot_w + atomicAdd(d_next, FILL_S0_CHUNK);
+        base_w = __shfl_sync(0xFFFFFFFFu, base_w, 0);
+        if (base_w >= nwarps) break;
+        w_cur = base_w;
+        w_end = base_w + FILL_S0_CHUNK;
+        if (w_end > nwarps) w_end = nwarps;
+    }
+}
+
 /* ---- --fill-rows: the smallest bucketed moduli, row by row ------------ *
  *
  * k_fill_atomic gives each modulus ONE thread, and that thread visits all of
@@ -1324,7 +1504,8 @@ __device__ __forceinline__ void apply_region_dense(
                         uint32_t probe_x, uint32_t *__restrict probe_out,
                         uint32_t *__restrict survbits, int not_both_even,
                         int sieve_skip, uint32_t j_base,
-                        const uint32_t *__restrict ngate)
+                        const uint32_t *__restrict ngate,
+                        int rec_shift = 0)
 {
     const uint32_t ncell  = 1u << log_region;
     const uint32_t nword  = ncell / (32 / CELLBITS);
@@ -1648,11 +1829,11 @@ __device__ __forceinline__ void apply_region_dense(
 
     /* ---- apply ---- */
     uint32_t cap;
-    const uint32_t *const rec = buckets + bklay_base(lay, b, &cap);
+    const uint32_t *const rec = buckets + ((size_t)bklay_base(lay, b, &cap) << rec_shift);
     uint32_t n = cnt[b];
     if (n > cap) n = cap;
     for (uint32_t i = tid; i < n; i += nth) {
-        const uint32_t r = rec[i];
+        const uint32_t r = rec[(size_t)i << rec_shift];
         const uint32_t off = r & (ncell - 1);
         const uint32_t lp  = r >> 16;               /* the prime's log (finding 130) */
         const uint32_t w   = off / CPW;
@@ -1832,14 +2013,16 @@ void k_apply(const uint32_t *__restrict buckets,
              uint32_t probe_x, uint32_t *__restrict probe_out,
              uint32_t *__restrict survbits, int not_both_even,
              int sieve_skip, uint32_t j_base,
-             const uint32_t *__restrict ngate)
+             const uint32_t *__restrict ngate,
+             int rec_shift = 0)
 {
     extern __shared__ uint32_t sm[];
     apply_region_dense<CELLBITS, ATOMIC, NORMMODE, SLABBED, SSTAIL, NGATE>(
         sm, blockIdx.x, buckets, cnt, lay, logI, log_region,
         N, CINIT, THRESH, tconst, dump, nsurv, dbg_cells, dbg_region,
         sp, srt, sg, slp, smag, nsmall, nblk, nwrp, nsplit, nfold, ntab,
-        probe_x, probe_out, survbits, not_both_even, sieve_skip, j_base, ngate);
+        probe_x, probe_out, survbits, not_both_even, sieve_skip, j_base, ngate,
+        rec_shift);
 }
 
 /* ---- --sparse-apply (row 53): row-wide sparse side-0 apply + fallback --- *
@@ -1876,7 +2059,8 @@ void k_apply_ovf_dense(const uint32_t *__restrict d_novf,
                        uint32_t nsplit, uint32_t nfold, uint32_t ntab,
                        uint32_t *__restrict survbits, int not_both_even,
                        int sieve_skip, uint32_t j_base,
-                       const uint32_t *__restrict ngate)
+                       const uint32_t *__restrict ngate,
+                       int rec_shift = 0)
 {
     const uint32_t novf = *d_novf;
     if (!novf) return;
@@ -1891,7 +2075,8 @@ void k_apply_ovf_dense(const uint32_t *__restrict d_novf,
             sm, b, buckets, cnt, lay, logI, log_region,
             N, CINIT, THRESH, tconst, nullptr, nsurv, nullptr, 0xFFFFFFFFu,
             sp, srt, sg, slp, smag, nsmall, nblk, nwrp, nsplit, nfold, ntab,
-            0xFFFFFFFFu, nullptr, survbits, not_both_even, sieve_skip, j_base, ngate);
+            0xFFFFFFFFu, nullptr, survbits, not_both_even, sieve_skip, j_base, ngate,
+            rec_shift);
         __syncthreads();
     }
 }
@@ -1984,7 +2169,8 @@ void k_apply_sparse(const uint32_t *__restrict buckets,
                     int sieve_skip, uint32_t j_base,
                     const uint32_t *__restrict ngate,
                     uint32_t *__restrict d_novf,
-                    uint32_t *__restrict d_ovf_rows)
+                    uint32_t *__restrict d_ovf_rows,
+                    int rec_shift = 0)
 {
     __shared__ uint32_t s_gate[NROWS * 2048];
     __shared__ uint16_t s_rank[NROWS * 2048];
@@ -2317,12 +2503,12 @@ void k_apply_sparse(const uint32_t *__restrict buckets,
             for (uint32_t q = 0; q < rpr; q++) {
                 const uint32_t b = b_start + q;
                 uint32_t cap;
-                const uint32_t *const rec = buckets + bklay_base(lay, b, &cap);
+                const uint32_t *const rec = buckets + ((size_t)bklay_base(lay, b, &cap) << rec_shift);
                 uint32_t n = cnt[b];
                 if (n > cap) n = cap;
                 const uint32_t col_base = q << log_region;
                 for (uint32_t i = tid; i < n; i += nth) {
-                    const uint32_t r  = rec[i];
+                    const uint32_t r  = rec[(size_t)i << rec_shift];
                     const uint32_t c  = col_base + (r & (ncell - 1u));
                     const uint32_t lp = r >> 16;
                     sparse_add(s_gate, s_rank, s_buf.sum, w_off, c, lp);

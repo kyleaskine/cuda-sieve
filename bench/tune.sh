@@ -65,7 +65,7 @@
 #   --fill-blocks 1152 2304 4608 9216 18432 36864 294912 1048576   default
 #                                        4608; 589824 on sm_86 and sm_89 at
 #                                        logI 16
-#   --fill-gate-shift 1 2 4              default 3
+#   --fill-gate-shift 1 2 3 4            default 3; 2 on cards with >= 48 MB L2
 #   --no-fill-merge                      default on with the row tier, at
 #                                        one slab per q; not timed elsewhere
 #   --slab-fill-ahead at --slab-fill-blocks 256 384 512 768 1024 1536 2048
@@ -204,6 +204,7 @@ SS_WARP_MAX=32768    # SS_WARP_CUT_MAX
 SS_BLOCK_DEF=36      # SS_BLOCK_CUT_DEFAULT
 SS_WARP_DEF=256      # SS_WARP_CUT_DEFAULT
 FILL_DEF=4608        # FILL_BLOCKS_DEFAULT, --fill-blocks 0's automatic grid
+GATE_SHIFT_DEF=3     # FILL_GATE_SHIFT_DEFAULT
 SFA_BLOCKS_DEF=384   # SLAB_FILL_BLOCKS_DEFAULT, the slab fill ahead's grid
 SFA_DEF_SMS=30       # SLAB_FILL_DEFAULT_SMS, ... per this many SMs
 # Those are bench.h's constants. A card can have its own defaults (sm_89's
@@ -220,7 +221,7 @@ ARMS_GIVEN=$ARMS
 [ -n "$ARMS" ] || ARMS="B40=--ss-block-cut,40 B48=--ss-block-cut,48 B64=--ss-block-cut,64
   W128=--ss-warp-cut,128 W256=--ss-warp-cut,256 W384=--ss-warp-cut,384 W512=--ss-warp-cut,512 W1024=--ss-warp-cut,1024
   W2048=--ss-warp-cut,2048 F1152=--fill-blocks,1152 F2304=--fill-blocks,2304 F4608=--fill-blocks,4608 F9216=--fill-blocks,9216
-  F18432=--fill-blocks,18432 F36864=--fill-blocks,36864 F294912=--fill-blocks,294912 F1048576=--fill-blocks,1048576 G1=--fill-gate-shift,1 G2=--fill-gate-shift,2 G4=--fill-gate-shift,4 M0=--no-fill-merge
+  F18432=--fill-blocks,18432 F36864=--fill-blocks,36864 F294912=--fill-blocks,294912 F1048576=--fill-blocks,1048576 G1=--fill-gate-shift,1 G2=--fill-gate-shift,2 G3=--fill-gate-shift,3 G4=--fill-gate-shift,4 M0=--no-fill-merge
   SFA0=--no-slab-fill-ahead SFA256=--slab-fill-ahead,--slab-fill-blocks,256 SFA384=--slab-fill-ahead,--slab-fill-blocks,384
   SFA512=--slab-fill-ahead,--slab-fill-blocks,512 SFA768=--slab-fill-ahead,--slab-fill-blocks,768
   SFA1024=--slab-fill-ahead,--slab-fill-blocks,1024 SFA1536=--slab-fill-ahead,--slab-fill-blocks,1536
@@ -455,13 +456,26 @@ run_stage() {
         FILL_LO=${sms:-1}
         WDEF=$(sed -n 's/^small sieve tiers: block m < [0-9]*, warp m < \([0-9][0-9]*\).*/\1/p' "$o.out" | head -1)
         FDEF=$(sed -n 's/^grid: \([0-9][0-9]*\) x [0-9][0-9]* for fill.*/\1/p' "$o.out" | head -1)
+        gs_pos=$(sed -n 's/.*--fill-gate:.* 1 gate bit per \([0-9][0-9]*\) position.*/\1/p' "$o.out" | head -1)
         case $WDEF in ''|*[!0-9]*) WDEF=$SS_WARP_DEF ;; esac
         case $FDEF in ''|*[!0-9]*) FDEF=$FILL_DEF ;; esac
-        nm=; cd_=
+        case $gs_pos in
+          1) GDEF=0 ;; 2) GDEF=1 ;; 4) GDEF=2 ;; 8) GDEF=3 ;; 16) GDEF=4 ;; 32) GDEF=5 ;;
+          *) GDEF=$GATE_SHIFT_DEF ;;
+        esac
+        nm=; nm_q=; cd_=
         [ "$WDEF" = "$SS_WARP_DEF" ] || cd_="$cd_, --ss-warp-cut $WDEF (bench.h's $SS_WARP_DEF)"
         [ "$FDEF" = "$FILL_DEF" ] || cd_="$cd_, --fill-blocks $FDEF (bench.h's $FILL_DEF)"
+        [ "$GDEF" = "$GATE_SHIFT_DEF" ] || cd_="$cd_, --fill-gate-shift $GDEF (default $GATE_SHIFT_DEF)"
         for a in $ARMS; do
-          case ${a#*=} in "--ss-warp-cut,$WDEF"|"--fill-blocks,$FDEF") nm="$nm ${a%%=*}" ;; esac
+          case ${a#*=} in
+            "--ss-warp-cut,$WDEF")
+              if [ "$WDEF" != "$SS_WARP_DEF" ] || [ -n "$ARMS_GIVEN" ]; then nm="$nm ${a%%=*}"; else nm_q="$nm_q ${a%%=*}"; fi ;;
+            "--fill-blocks,$FDEF")
+              if [ "$FDEF" != "$FILL_DEF" ] || [ -n "$ARMS_GIVEN" ]; then nm="$nm ${a%%=*}"; else nm_q="$nm_q ${a%%=*}"; fi ;;
+            "--fill-gate-shift,$GDEF")
+              if [ "$GDEF" != "$GATE_SHIFT_DEF" ] || [ -n "$ARMS_GIVEN" ]; then nm="$nm ${a%%=*}"; else nm_q="$nm_q ${a%%=*}"; fi ;;
+          esac
         done
         # the bracket arms next to this card's defaults on the ladders: timed
         bt=; fn=" $(ladder_next fill $FDEF up) $(ladder_next fill $FDEF down) "
@@ -476,7 +490,7 @@ run_stage() {
         elif [ -n "$nm" ] && [ -n "$ARMS_GIVEN" ]; then
           say "   not timing$nm: the defaults' own setting on this card"
         fi
-        NOOP="$NOOP$nm"
+        NOOP="$NOOP$nm$nm_q"
         nm=; why=
         if ! grep -q -- "--q-pipeline: each slab's sieve" "$o.out"; then why="it needs a plan of several slabs per q under --q-pipeline"; fi
         for a in $ARMS; do

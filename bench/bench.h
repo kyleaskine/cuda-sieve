@@ -664,6 +664,11 @@ typedef struct {
      * --fill-concurrent, where an explicit --fill-gate is refused. */
     int      fill_gate;
     int      fill_gate_shift;
+    int      fill_gate_shift_default;  /* 1 = card L2 default (2 on >= 48 MB L2) */
+    /* --fill-s0-dyn / --no-fill-s0-dyn: on slabbed gated runs, use the
+     * dedicated confined 1-wave dynamic side-0 fill kernel (k_fill_s0_dyn) on
+     * its own grid instead of k_fill_atomic. Default on. */
+    int      fill_s0_dyn;
     /* --resieve-scan (finding 118): side 0's resieve takes its (survivor,
      * prime) pairs from its own gated bucket records instead of walking its
      * factor base. Side 0's fill also stores each record's factor-base index,
@@ -1053,8 +1058,16 @@ static inline uint32_t ss_warp_cut(const bench_cfg_t *cfg)
  * algorithm in the experimental section and stays on the per-SM grid; pushing
  * an unmeasured constant onto it would be inventing a number. k_fill_l2 is
  * data-driven (one block per super-bucket) and has no grid to tune. */
-#define FILL_BLOCKS_DEFAULT  4608
-#define FILL_THREADS_DEFAULT 32
+#define FILL_BLOCKS_DEFAULT     4608
+#define FILL_THREADS_DEFAULT    32
+#define FILL_GATE_SHIFT_DEFAULT 3
+/* Dedicated gated slabbed side-0 fill kernel (k_fill_s0_dyn): 128-thread
+ * blocks, 8 blocks/SM on >= 1536-thread SMs (4 on Turing) so 512 threads/SM +
+ * 24K regs + 100 KB SMEM remain free for concurrent TD (k_resieve_scatter_coarse
+ * et al.), UNROLL=4 predicated __ldcg gate loads, Granlund-Montgomery 3/5/7
+ * skip, and dynamic warp work-stealing in FILL_S0_CHUNK-warp chunks. */
+#define FILL_S0_THREADS      128
+#define FILL_S0_CHUNK        4u
 /* k_fill_atomic's grid: --fill-blocks, else this card's default (sm_86 and
  * sm_89 at logI 16 under --pipeline take 589824: tuned_card_defaults in
  * tuned.h, STATUS row 44), else FILL_BLOCKS_DEFAULT. */

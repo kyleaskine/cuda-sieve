@@ -949,6 +949,43 @@ __global__ void k_record_scan(const uint32_t *__restrict bucket,
     }
 }
 
+/* Interleaved uint2 {rec, fbi} counterpart of k_record_scan for slabbed gated
+ * side-0 fills when free VRAM grants the 2x side-0 record array. */
+__global__ void k_record_scan_u2(const uint2 *__restrict bkt_u2,
+                                 const uint32_t *__restrict cursor, bklay_t lay,
+                                 int log_region,
+                                 const uint32_t *__restrict two,
+                                 const uint32_t *__restrict primes,
+                                 uint32_t *__restrict px, uint32_t *__restrict pp,
+                                 uint32_t pcap, uint32_t *__restrict npair)
+{
+    const uint32_t b = blockIdx.x;
+    const uint32_t offmask = (1u << log_region) - 1u;
+    const uint32_t lane = threadIdx.x & 31u;
+    uint32_t cap;
+    const uint32_t at = bklay_base(lay, b, &cap);
+    const uint2 *rec = bkt_u2 + at;
+    const uint32_t m = min(cursor[b], cap);
+
+    for (uint32_t base = threadIdx.x & ~31u; base < m; base += blockDim.x) {
+        const uint32_t k = base + lane;
+        uint32_t x = 0, fbi = 0;
+        bool hit = false;
+        if (k < m) {
+            const uint2 p = rec[k];
+            x = (b << log_region) | (p.x & offmask);
+            fbi = p.y;
+            hit = (two[x >> 5] >> (x & 31u)) & 1u;
+        }
+        const uint32_t mask = __ballot_sync(0xFFFFFFFFu, hit);
+        if (!mask) continue;
+        uint32_t slot = 0;
+        if (lane == 0) slot = atomicAdd(npair, (uint32_t)__popc(mask));
+        slot = __shfl_sync(0xFFFFFFFFu, slot, 0) + __popc(mask & ((1u << lane) - 1u));
+        if (hit && slot < pcap) { px[slot] = x; pp[slot] = primes[fbi]; }
+    }
+}
+
 /* k_resieve_scatter's append, for the pairs k_record_scan copied out. */
 __global__ void k_pair_scatter(const uint32_t *__restrict px,
                                const uint32_t *__restrict pp, uint32_t n,

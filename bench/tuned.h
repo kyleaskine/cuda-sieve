@@ -96,14 +96,17 @@ extern "C" {
 #define TUNED_CARD_SS_WARP_CUT_SM89  1024
 #define TUNED_CARD_FILL_BLOCKS       589824
 #define TUNED_CARD_FILL_LOGI         16
+#define TUNED_CARD_GATE2_L2_MIN      (48 * 1024 * 1024)
+#define TUNED_CARD_GATE2_LOGI_MAX    16
 typedef struct {
     int ss_warp_cut;       /* 0 = SS_WARP_CUT_DEFAULT */
     int fill_blocks;       /* 0 = FILL_BLOCKS_DEFAULT (k_fill_atomic's grid) */
     int slab_fill_ahead;   /* 1 = on by default; bench_main adds the run's conditions */
     int sparse_apply;      /* 1 = on by default on sm_86/sm_89/sm_120; bench_main adds conditions */
     int norm_interp;       /* 1 = --norm interp default on sm_86/sm_89/sm_120; bench_main adds shape */
+    int fill_gate_shift;   /* -1 = default 3; 2 at logI <= 16 on >= 48 MB L2 (bench_main also checks slab gate <= L2/3) */
 } tuned_card_defaults_t;
-void tuned_card_defaults(int cc_major, int cc_minor, int logI,
+void tuned_card_defaults(int cc_major, int cc_minor, int logI, int l2_bytes,
                          tuned_card_defaults_t *d);
 
 /* Families of knobs, with the flags that ask for a setting of one: a

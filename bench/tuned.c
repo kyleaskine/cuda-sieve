@@ -11,10 +11,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-void tuned_card_defaults(int cc_major, int cc_minor, int logI,
+void tuned_card_defaults(int cc_major, int cc_minor, int logI, int l2_bytes,
                          tuned_card_defaults_t *d)
 {
     memset(d, 0, sizeof *d);
+    d->fill_gate_shift = (l2_bytes >= TUNED_CARD_GATE2_L2_MIN &&
+                          logI <= TUNED_CARD_GATE2_LOGI_MAX) ? 2 : -1;
     if (cc_major == 8 && cc_minor == 9)
         d->ss_warp_cut = TUNED_CARD_SS_WARP_CUT_SM89;
     if (cc_major == 8 && (cc_minor == 6 || cc_minor == 9)) {

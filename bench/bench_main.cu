@@ -316,7 +316,13 @@ static void usage(void)
 "  --fill-gate / --no-fill-gate  --pipeline only; side 0's fill stores\n"
 "                   records only under side 1's survivors\n"
 "                   [on, off under --fill-concurrent, which refuses it]\n"
-"  --fill-gate-shift N  positions per gate bit = 2^N, 0..5        [3]\n"
+"  --fill-gate-shift N  positions per gate bit = 2^N, 0..5\n"
+"                   [2 at logI <= 16 on >= 48 MB L2 when gate <= L2/3, else 3]\n"
+"  --fill-s0-dyn / --no-fill-s0-dyn  --pipeline only; on slabbed gated runs,\n"
+"                   run side 0's fill in k_fill_s0_dyn on its own confined\n"
+"                   1-wave grid (ignoring --fill-blocks/--fill-threads) so\n"
+"                   stream-0 TD co-resides inside it [on; --no-fill-s0-dyn\n"
+"                   restores k_fill_atomic]\n"
 "  --norm interp|horner  side 1's apply log-norm method\n"
 "                   [interp on sm_86/89/120 when shape fits, else horner]\n"
 "                   interp uses guarded 128-cell quadratic interpolation with\n"
@@ -336,9 +342,10 @@ static void usage(void)
 "  --sparse-apply-rows N  rows per sparse block: 0=auto, 1, 2         [0]\n"
 "  --resieve-scan / --no-resieve-scan  --pipeline only; side 0's resieve\n"
 "                   reads its pairs from its own gated fill records instead\n"
-"                   of walking its factor base. Costs an index array the size\n"
-"                   of the bucket array; off when it does not fit, and any\n"
-"                   slab that outgrows it is walked [on with the gate, else off]\n"
+"                   of walking its factor base. Interleaves {rec, fbi} when\n"
+"                   free VRAM fits (2x bucket array, reserving ahead fill),\n"
+"                   else separate 1x index; off when it does not fit, and\n"
+"                   any slab that outgrows it is walked [on with gate]\n"
 "  --resieve-scan-cap N  index slots a region at most; 0 = all of the\n"
 "                   region's (a test knob for the fallback)            [0]\n"
 "  --resieve-scan-pairs N  first capacity of the scan's pair list; 0 =\n"
@@ -1316,7 +1323,8 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
     /* -1 = resolved below once logI and --fill-concurrent are known */
     cfg.fill_rows = -1; cfg.fill_row_bands = 0; cfg.resieve_rows = -1;
     cfg.fill_merge = -1; cfg.fill_merge_cut = 0; cfg.fill_skip57 = -1;
-    cfg.fill_gate = -1; cfg.fill_gate_shift = 3;
+    cfg.fill_gate = -1; cfg.fill_gate_shift = FILL_GATE_SHIFT_DEFAULT;
+    cfg.fill_gate_shift_default = 0; cfg.fill_s0_dyn = 1;
     cfg.resieve_scan = -1; cfg.resieve_scan_cap = 0; cfg.resieve_scan_pairs = 0;
     cfg.norm_gate = -1;
     cfg.sparse_apply = -1; cfg.sparse_apply_default = 0; cfg.sparse_apply_rows = 0;
@@ -1539,6 +1547,8 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
                                     &cfg.fill_gate_shift)) return 1;
             fill_gate_shift_set = 1;
         }
+        else if (!strcmp(argv[i], "--fill-s0-dyn")) { cfg.fill_s0_dyn = 1; }
+        else if (!strcmp(argv[i], "--no-fill-s0-dyn")) { cfg.fill_s0_dyn = 0; }
         else if (!strcmp(argv[i], "--resieve-scan")) { cfg.resieve_scan = 1; }
         else if (!strcmp(argv[i], "--no-resieve-scan")) { cfg.resieve_scan = 0; }
         else if (!strcmp(argv[i], "--norm-gate")) { cfg.norm_gate = 1; }
@@ -2647,7 +2657,8 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
          * they set cfg.ss_warp_cut / cfg.fill_blocks, which ss_warp_cut() and
          * fill_blocks_auto() read first. */
         tuned_card_defaults_t card_def;
-        tuned_card_defaults(prop.major, prop.minor, cfg.logI, &card_def);
+        tuned_card_defaults(prop.major, prop.minor, cfg.logI,
+                            (int)prop.l2CacheSize, &card_def);
         if (cfg.pipeline) {
             cfg.ss_warp_cut_card = (uint32_t)card_def.ss_warp_cut;
             cfg.fill_blocks_card = card_def.fill_blocks;
@@ -2658,6 +2669,25 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
         if (cfg.pipeline)
             tuned_step(&cfg, &prop, argc, argv, tuned_path_arg, no_tuned,
                        alim, rlim, &tuned_applied, tuned_line, sizeof tuned_line);
+
+        /* --fill-gate-shift card default: 2 at logI <= 16 on cards with
+         * >= 48 MB L2 when the slab's shift-2 gate fits inside 1/3 of L2
+         * (16 MiB at I16 auto-slabbed <= 48 MiB / 3), unless set on the
+         * command line or by a saved entry. */
+        if (cfg.pipeline && cfg.fill_gate && !fill_gate_shift_set &&
+            !(tuned_applied & TUNED_F_GATE_SHIFT) &&
+            card_def.fill_gate_shift >= 0 && prop.l2CacheSize > 0) {
+            slab_plan_t gplan;
+            if (slab_make_plan(cfg.logI, cfg.log_region, cfg.J, 0u,
+                               cfg.slab_j, &gplan) == 0) {
+                const uint64_t xmax_b = ((uint64_t)1u << cfg.logI) * (uint64_t)gplan.jmax;
+                const uint64_t g2_bytes = (xmax_b + 31u) >> 5;
+                if (g2_bytes * 3u <= (uint64_t)prop.l2CacheSize) {
+                    cfg.fill_gate_shift = card_def.fill_gate_shift;
+                    cfg.fill_gate_shift_default = 1;
+                }
+            }
+        }
 
         /* --slab-fill-ahead's default, which needs the card: on only on the
          * architecture where it won, sm_120 (tuned_card_defaults: the RTX
@@ -2890,7 +2920,8 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
             "--no-q-pipeline", "--q-prep", "--fill-ahead", "--no-fill-ahead",
             "--slab-fill-ahead", "--no-slab-fill-ahead", "--slab-fill-blocks",
             "--td-ahead", "--no-td-ahead",
-            "--fill-gate-shift", "--resieve-scan", "--no-resieve-scan",
+            "--fill-gate-shift", "--fill-s0-dyn", "--no-fill-s0-dyn",
+            "--resieve-scan", "--no-resieve-scan",
             "--resieve-scan-cap", "--resieve-scan-pairs", "--no-row-cap",
             "--norm-gate", "--no-norm-gate",
             "--sparse-apply", "--no-sparse-apply", "--sparse-apply-rows",

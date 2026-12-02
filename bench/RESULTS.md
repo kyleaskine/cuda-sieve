@@ -21524,3 +21524,87 @@ ECM queues fell **34–41%** on Ampere and **39–57%** on Ada (with 80-SM `c135
 1. **Ascending prime order is not the mechanism:** scrambling `p >= 500K` (`perm`) retained 94% of `g589824`'s wall gain on the 3 MB-L2 RTX 3060 (prime order = only ~1.65% wall / ~5.5% fill) and **beat** `g589824` in 8/8 rounds on the 64 MB-L2 RTX 4080 SUPER (−0.95% `c194`, −0.46% `de222b73`, likely smoothing `cursor[]` atomic bursts across 80 SMs).
 2. **Real mechanism:** load balance + 1-warp-per-CTA hardware dispatch. Replacing `g4608`'s static stride with dynamic `ctr` recovered 60–80% of the fill penalty on both cards, and one-shot `589824 × 32` CTAs took the rest without `ctr`'s `chunk=8` tail, register pressure, or counter overhead. Shipped defaults (`--fill-blocks 589824` on Ada/Ampere, `--fill-blocks 4608` + `--slab-fill-ahead` on Blackwell) stand; Row 54 is closed.
 3. **New Ampere lead uncovered in the 3060 `apply` column:** on the 28-SM 3060, `g589824` dropped `apply` by −33% (`108.87 → 72.51` `c194`, `53.51 → 35.17` `de222b73`) while `wall − (fill + apply)` jumped from `31.6 → 94.5 ms/q` (`c194`) and `25.7 → 57.4 ms/q` (`de222b73`), whereas `perm` regained ~34 ms/q of overlap (`apply 72.5 → 98.0`, `wall` only `+7.65 ms`). This mirrors finding 149 on the 5070: `g589824`'s 589K zero-tail CTAs saturate all 16 CTA slots/SM and starve equal-priority `TD` on stream 0 (80-SM 4080 SUPER did not starve: `wall − (fill + apply) = 9.6 ms/q`). Putting `TD` on a higher-priority stream than `st_sv` on Ampere/low-SM cards is a cheap future lead.
+
+## Finding 179 — Row 64: side-0 gated slabbed fill redesign (`k_fill_s0_dyn`), interleaved `uint2` record+index (`U2`), and L2-sized `--fill-gate-shift 2` default (fat `fa03145a` installed 2026-12-02, −2.9% to −11.0% wall on I16, 24/24 byte-identical)
+
+After Row 50 part 2 (finding 177) hid every side-1 slab fill behind side-1 `k_apply`, side-0's gated fill (`k_fill_atomic` on `4608 × 32`) became the sole remaining serial fill on the I16 sieve chain (`17.3–30.3 ms/q`, 22–32% of wall). Lab diagnosis and sweeps live in `work/s0-fill/`; the production port, gates, fat A/B, and install live in `work/s0-port/`.
+
+### 1. Diagnosis (`ncu` + `nsys` on installed `c17f8517`) and rejected lab variants
+
+`ncu` on slab 1 (`c17f8517`, RTX 5070) showed side-0 `k_fill_atomic` running at **45.8–46.9% achieved occupancy** and **13.4–15.3 active lanes/warp** (`de222` `7.50 ms`, `nfs` `5.74 ms`), throttled by: (i) static-stride small-prime stragglers + full-SM slot saturation (`4608 × 32`) stalling stream-0 TD co-residency, (ii) L1 thrashing from random `gate[]` reads + dependent `bklay_base` + integer-mod `3/5/7` skips, (iii) two separate 4-byte writes per hit (`bucket[at]` + `index[at]` = 2 L2 sectors), and (iv) `--fill-gate-shift 3` passing ~1.8× more false-positive side-0 records than `--fill-gate-shift 2` (16 MB gate array, fitting comfortably inside a 48 MB L2).
+
+**Lab variants tested and rejected (`work/s0-fill/`, all output-identical):**
+- *SMEM coarse pre-filter in `fill_s0`:* diagnostic census (`S0_DIAG`) showed `empty(1024)` is only 0–10% across all five I16 jobs.
+- *Fusing `k_gate_fold` into side-1 `k_apply`:* 16-bit warp stores inside `k_apply` regressed `apply` by +1.6 to +2.6 ms/q, outweighing `k_gate_fold`'s 0.6 ms/q.
+- *`--fill-gate-shift 1` (32 MB) on 48 MB L2:* even with `U2` + PTX `L2::evict_last`/`evict_first` (which saved −2.1 ms/q at `gs1`), `gs1` still lost to `gs2` on 48 MB L2 (`de222` `50.51` vs `48.02 ms/q`); at `gs2`, plain `__ldcg` matched PTX cache hints without inline PTX.
+- *`skip11`, `UNROLL=6`, `chunk >= 16`, lazy `logp[k]`, bitwise `&` in GM skip, multi-wave `2304 × 64` blocks:* all tied or regressed (`2304 × 64` regressed `nfs` `fill0` by +9 ms/q from `s1_ahead`/TD contention).
+
+### 2. Implementation (`bench/bench.h`, `bench_kernels.cu`, `td.cuh`, `pipeline.cuh`, `tuned.{h,c}`, `bench_main.cu`, `tune.sh`, `tunecheck.sh`, `tunedtest.c`)
+
+1. **Dedicated confined dynamic gated slabbed side-0 fill (`k_fill_s0_dyn<INDEX, U2>`):**
+   - `UNROLL=4` predicated `__ldcg` (L1-bypass) `gate[]` loads, short-circuit Granlund–Montgomery exact `3/5/7` skip (`fill_s0_skip_gm`), eager `logp[k]`, early `walk_cur[k] >= xmax` exit (preserving `UINT64_MAX`), `atomicAdd(&cursor[b], 1u)` issued before `bklay_base`, compiled-out `icap` when unbounded.
+   - Confined 1-wave dynamic warp work-stealing (`FILL_S0_THREADS = 128`, `FILL_S0_CHUNK = 4u`, `s0_grid = nsm * ((maxThreadsPerMultiProcessor >= 1536) ? 8 : 4)` = `384 × 128` on RTX 5070 = 67% occupancy, leaving 512 threads + 24K regs + 100 KB SMEM/SM free so `k_resieve_scatter_coarse` on stream 0 co-resides inside `fill_s0`). Uses its own dedicated 4-byte `d_s0_next` counter (never aliases TD's `C.d_rs_next`).
+   - Runs on slabbed gated side-0 fills with default `--fill-threads` and unbounded index (`!bk->index || bk->icap == UINT32_MAX`); falls back to `k_fill_atomic` under `--fill-threads` or `--resieve-scan-cap`.
+2. **Interleaved `uint2 { rec, fbi }` side-0 array (`U2`):**
+   - Writes `{rec, fbi}` in one `STG.E.64` (1 L2 sector instead of 2) into `2x` `d_ridx` (+0.88–0.90 GB VRAM when free VRAM permits); read by `k_apply`, `k_apply_sparse`, and `k_apply_ovf_dense` via `int rec_shift = 0` (`1` under `U2`) and by `k_record_scan_u2`.
+   - Auto-granted only when `SLABBED && rs_icap == UINT32_MAX && S0.nrow_fill == 0 && !cfg->fill_threads` AND free VRAM fits `2 * need + pneed + sfa_reserve` (explicitly reserving `--slab-fill-ahead`'s `extra + 2 * PIPE_VRAM_MARGIN` so `U2` can never crowd out `--slab-fill-ahead` on 8 GB cards). Retries `1x` on `cudaMalloc` failure and resets `bk0.u2 = 0` cleanly on mid-band `growfail` after draining `st_sv`.
+3. **L2-sized `--fill-gate-shift 2` default (`TUNED_CARD_GATE2_L2_MIN = 48 MiB`):**
+   - `tuned_card_defaults(..., l2_bytes, &d)` sets `d->fill_gate_shift = (l2_bytes >= 48 MiB) ? 2 : -1` (applied under `--pipeline` when `--fill-gate` is on and neither CLI nor a saved `tuned.txt` entry set `--fill-gate-shift`; `TUNED_POLICY` stays `2`).
+   - `tune.sh` adds `G3=--fill-gate-shift,3`, parses the active gate shift from `--fill-gate:`, and skips whichever arm equals the card's own default (`tunecheck.sh` section 57 added).
+
+**6-arch `cuobjdump` resources (`GPU_ARCH=all CF_LMAX=4`, fat `fa03145a`):**
+- `k_fill_s0_dyn<0/1, 0/1>`: `sm_120` **39–40 regs**, `sm_90` **38–40 regs**, `sm_89`/`sm_86` **33–34 regs**, `sm_80` **32–34 regs**, `sm_75` **34–35 regs**; **0 B stack / 0 B local** across all 6 archs.
+- `k_record_scan_u2`: **26 regs** (`sm_90`/`sm_120`), **20 regs** (`sm_75..89`), **0 B stack**.
+- `k_apply` / `k_apply_sparse`: unchanged at **40 regs** (0 B stack on `k_apply_sparse`, 8 B on `k_apply`).
+
+**Lab `ncu --set full` before/after (slab 1, RTX 5070, `work/s0-fill/`):**
+- `de222`: `7.50 → 4.99 ms` (**−33.5%, 1.50×**), L2 sectors `335.9M → 268.0M` (−20.2%), L2 throughput `73.3% → 85.8%`, L2 hit `91.9% → 92.1%`, L1 hit `4.7% → 7.4%`, occupancy `46.9% → 66.4%`, active lanes/warp `13.4 → 16.5`.
+- `nfs`: `5.74 → 4.44 ms` (**−22.6%, 1.29×**), L2 throughput `69.7% → 79.5%`, L2 hit `92.5% → 92.7%`, occupancy `45.8% → 66.4%`, active lanes/warp `15.3 → 20.1`.
+
+### 3. Gates (fat 6-arch `fa03145a`, `work/s0-port/`)
+
+- `make check`: **all gates passed** (`ckpttest`, `stoptest`, `tunedtest` **100/100**, `tunecheck.sh` **145/145**, `multest`, `xftest`, `cofcheck`, `chunksimcheck`, `fbgencheck`, `sqgencheck`, `walkcheck`, `slabcheck`, `fbtest`).
+- `tunedgate.sh`: **48/48 passed**.
+- `abcheck.sh` vs installed `c17f8517`: **36/36 `IDENTICAL`**, 0 failed, 0 skipped, 0 overflow warnings.
+- `fillcheck.sh`: **125/125 arms byte-identical** across all 5 jobs (`c143-i13`, `c143-i14`, `c183-i15`, `c183-i15-slab`, `c194-i16`).
+- `qhcheck.sh`: **14/14 cases passed**, 0 skipped, 0 failed (including `memcheck` 0 errors).
+- Edge-case & `compute-sanitizer --tool memcheck` suite (`work/s0-port/edge_gates.sh`): all 8 fallback modes (`def`, `gs3`, `--no-resieve-scan`, `--resieve-scan-cap 100`, `--resieve-scan-pairs 100`, `--fill-rows 4`, `--fill-threads 64`, `--no-sparse-apply`) byte-identical with expected banners; **0 errors** across 8 `memcheck` runs (`U2` sparse, `U2` dense, `U2` `k_apply_ovf_dense`, `no-resieve-scan`, `rows4`, `cap100`, `de222`, `growfail`); `PIPE_RS_TEST_GROW_FAIL=1` (`u2 → walk` mid-band fallback), `PIPE_TEST_OVF_EVERY=5` (`U2 + sfa` slab-skip vs `--no-slab-fill-ahead`), and `PIPE_TEST_SPARSE_MAX_NS=64` (`k_apply_ovf_dense` with `rec_shift=1`) all byte-identical; mid-band `SIGINT` stop (`17/20` q on `c194`) + auto-resume (`3` q) **2218/2218** relations byte-identical to continuous run.
+
+### 4. End-to-end A/B (RTX 5070, quiet box, `--no-tuned`, 4 rounds interleaved)
+
+**Lab 4-round component attribution (`work/s0-fill/ab_4round.sh`, 96/96 byte-identical):**
+- `de222`: `52.98 → 48.02 ms/q` (**−9.36%**, 4/4; `gs3+dyn+U2` −5.91%, `gs2+dyn noU2` −6.70%)
+- `snfs301`: `94.34 → 85.95 ms/q` (**−8.89%**, 4/4; `gs3+dyn+U2` −5.50%, `gs2+dyn noU2` −7.22%)
+- `c194`: `86.83 → 84.05 ms/q` (**−3.20%**, 4/4; `gs3+dyn+U2` −2.05%, `gs2+dyn noU2` −2.86%)
+- `AS276`: `89.19 → 86.45 ms/q` (**−3.07%**, 4/4; `gs3+dyn+U2` −2.21%, `gs2+dyn noU2` −2.95%)
+- `nfs`: `85.11 → 82.72 ms/q` (**−2.81%**, 4/4; `gs3+dyn+U2` −2.07%, `gs2+dyn noU2` −2.37%)
+
+**Fat 6-arch A/B (`work/s0-port/ab_fat.sh`, installed `c17f8517` → `fa03145a`, 24/24 byte-identical):**
+
+| Job | `c17f8517` (ms/q) | `fa03145a` (ms/q) | Wall delta (wins) | Serial `fill` | `apply` | `rscan` | Rels |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `de222` (SNFS I16/J16384) | 54.16 | **48.21** | **−10.98%** (4/4)* | 17.78 → 12.82 | 26.39 → 25.63 | 1.26 → 1.06 | 4/4 |
+| `snfs301` (SNFS I16/J32768) | 94.03 | **85.81** | **−8.74%** (4/4) | 30.31 → 23.04 | 50.02 → 49.23 | 1.97 → 1.77 | 4/4 |
+| `c194` (GNFS I16/J32768) | 86.52 | **83.78** | **−3.16%** (4/4) | 19.63 → 18.58 | 53.45 → 51.90 | 1.06 → 0.85 | 4/4 |
+| `AS276` (GNFS I16/J32768) | 88.93 | **85.98** | **−3.31%** (4/4) | 21.13 → 18.29 | 54.54 → 54.59 | 0.92 → 0.77 | 4/4 |
+| `nfs` (GNFS I16/J32768) | 85.08 | **82.61** | **−2.90%** (4/4) | 20.28 → 17.73 | 54.59 → 54.68 | 0.77 → 0.64 | 4/4 |
+| `c135` (unslabbed I13) | 2.34 | **2.29** | **−1.92%** (3/4) | 1.35 → 1.31 | 0.81 → 0.80 | 0.04 → 0.03 | 4/4 |
+
+*\*`de222` `c17f8517` r1–r3 ran `54.11–55.22` vs r4 `53.01`; vs r4 alone `48.21` is −9.1%, matching the lab −9.36%.*
+
+Installed 2026-12-02 08:21, Kyle's call (`work/s0-port/install.sh`): fat `fa03145a` (`cec862e8-dirty`, all 6 archs `sm_75..120`, `make -q all` clean; prior installed `c17f8517` preserved at `work/r50-port/bench.installed.c17f8517`, new binary copied to `work/s0-port/bench.installed.fa03145a`). Still to confirm on Ada (`sm_89`) and Ampere (`sm_86`) on the next rental.
+
+### 5. Review follow-up (fourth `/code-review xhigh`, 2026-12-02; `work/s0-port/fat-cr/`, `work/s0-port/cr_checks/`)
+
+No correctness bugs; all nine nits fixed:
+
+1. **Observability & dedicated flag (`bench.h`, `bench_main.cu`, `pipeline.cuh`):** added `--fill-s0-dyn` / `--no-fill-s0-dyn` (default on under `--pipeline`, refused outside `--pipeline`, treated as a non-plain-base override by `tuned.c`), removed the silent `--fill-threads` fallback side effect, and added an explicit `--fill-s0-dyn:` banner line plus `# fill-s0` runlog note naming the active side-0 kernel (`k_fill_s0_dyn` vs `k_fill_atomic`), grid, and `uint2` layout (and stating that `k_fill_s0_dyn` ignores `--fill-blocks`/`--fill-threads`).
+2. **VRAM headroom & slack for `U2` (`pipeline.cuh`):** the optional `2x` interleaved `d_ridx` upgrade now always requires `2 * PIPE_VRAM_MARGIN` (matching `--slab-fill-ahead`'s optional-claim rule) when `--slab-fill-ahead` is off, and adds 16 MiB alignment/companion slack on top of `--slab-fill-ahead`'s footprint + `2 * PIPE_VRAM_MARGIN` when `--slab-fill-ahead` is on; the `1x` index check stays at a single margin.
+3. **Full-set `1x` retry (`pipeline.cuh`):** if a `2x` `d_ridx` allocation succeeds and any later scan allocation (`rp_x`, `rp_p`, `d_rsc`, events) fails, the entire partial set is freed and retried once at `1x` before turning `--resieve-scan` off.
+4. **Single fill/apply layout invariant (`pipeline.cuh`):** `pipe_side_sieve_issue` computes one `use_s0_dyn` and `use_u2` pair at function entry, fails closed if `use_u2` is ever set without `k_fill_s0_dyn` + unbounded index + `nrow_fill == 0` + `do_fill`, and shares `use_u2` across fill and apply.
+5. **Gate-shift default scope (`tuned.h`, `tuned.c`, `bench_main.cu`, `tunedtest.c`):** capped `tuned_card_defaults`'s `>= 48 MB` L2 shift-2 default to `logI <= 16` (`TUNED_CARD_GATE2_LOGI_MAX = 16`, so untimed `logI 17` stays at shift 3), and in `bench_main.cu` also required the slab's shift-2 gate (`slab_make_plan` with `pmax = 0`) to fit within `L2 / 3` (verified `--slab-j 16384` on `c194` stays at shift 3 because its 32 MiB gate exceeds `48 MiB / 3`).
+6. **`FILL_GATE_SHIFT_DEFAULT` (`bench.h`, `bench_main.cu`, `tune.sh`, `tunecheck.sh`):** promoted the base gate shift `3` to `bench.h` and added `FILL_GATE_SHIFT_DEFAULT:GATE_SHIFT_DEF` to `tunecheck.sh` section 21.
+7. **`sm_75` launch bounds (`bench_kernels.cu`):** guarded `k_fill_s0_dyn` with `__launch_bounds__(FILL_S0_THREADS, 8)` for `__CUDA_ARCH__ < 800` (1024 thr/SM on Turing; 0 ptxas `.minnctapersm` warnings, 34–35 regs, 0 B stack) and `12` on `sm_80..120`.
+8. **`tunedtest.c` L2 comments:** corrected RTX 3060 (`3 MB L2`) and RTX 5060 (`32 MB L2`), added a `24 MB` (RTX 4060) case and `logI 17` assertions.
+
+Rebuilt fat **`a5a9abfc`** (`work/s0-port/fat-cr/bench/bench`): `sm_80`, `sm_86`, `sm_89`, `sm_90`, and `sm_120` SASS are **100% identical** to `fa03145a`, and `sm_75` builds with 0 `k_fill_s0_dyn` warnings. Re-gated: `make check` passed (`tunedtest` **102/102**, `tunecheck.sh` **146/146**), `tunedgate.sh` **48/48**, `abcheck.sh` vs `fa03145a` **36/36 `IDENTICAL`**, and all 5 targeted CR checks (`work/s0-port/cr_checks/`) passed. Installed 2026-12-02 09:12, Kyle's call (`work/s0-port/install_cr.sh`, `make -q all` clean; `fa03145a` preserved at `work/s0-port/bench.installed.fa03145a`, `a5a9abfc` archived at `work/s0-port/bench.installed.a5a9abfc`).

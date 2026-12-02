@@ -1034,6 +1034,14 @@ typedef struct {
      * of them; a test's --resieve-scan-cap gives fewer. NULL everywhere else. */
     uint32_t    *index, *index_ovf;
     uint32_t     icap;
+    /* Dedicated slabbed gated side-0 fill (k_fill_s0_dyn): 1-wave confined
+     * dynamic grid, its own 4-byte work counter (never shared with TD's
+     * d_rs_next because fill_s0 and TD run concurrently on different streams),
+     * and u2 = 1 when index holds interleaved uint2 {rec, fbi} records (bucket
+     * is then unused on side 0). */
+    int          u2;
+    uint32_t     s0_grid;
+    uint32_t    *s0_next;
 } pbkt_t;
 
 /* Area-dependent work for one side and one slab, ISSUED but not awaited.
@@ -1133,7 +1141,20 @@ static int pipe_side_sieve_issue(const fb_t *fb, const bench_cfg_t *cfg,
     /* the layout at this slab, whose rows are pos_row's: global under
      * SLABBED only */
     const bklay_t lay = bklay_at(bk->lay, SLABBED ? j_base : 0u);
+    /* Single decision shared by fill and apply so the bucket layout can never
+     * disagree between them: interleaved uint2 (use_u2) is legal only when
+     * side 0 runs k_fill_s0_dyn with an unbounded index and no row tier. */
+    const int use_s0_dyn = SLABBED && side == 0 && gate_bits != NULL &&
+                           bk->s0_grid != 0 && bk->s0_next != NULL &&
+                           (!bk->index || bk->icap == UINT32_MAX);
+    const int use_u2 = (side == 0 && bk->u2 != 0);
     int rc = -1;
+
+    if (use_u2 && (!use_s0_dyn || !bk->index || S->nrow_fill != 0 || !do_fill)) {
+        fprintf(stderr, "  internal error: side-0 u2 layout requires"
+                " k_fill_s0_dyn with unbounded index and no row tier\n");
+        return -1;
+    }
 
 #define SLAB_CK(x) do { if (CUDA_CHECKED(x)) goto done; } while (0)
     if (part && part->after) SLAB_CK(cudaStreamWaitEvent(st, part->after, 0));
@@ -1207,17 +1228,51 @@ static int pipe_side_sieve_issue(const fb_t *fb, const bench_cfg_t *cfg,
                         S->walk_cur, S->walk_next);
             }
             /* The rest by pointer offset: k_fill_atomic indexes every per-entry
-             * array by the same k. */
+             * array by the same k. On slabbed gated side-0 fills with --fill-s0-dyn
+             * and unbounded index, run k_fill_s0_dyn (1-wave confined dynamic grid
+             * that leaves 512 threads + 24K regs + 100 KB SMEM/SM for concurrent
+             * stream-0 TD, with optional interleaved uint2 output). */
             if (fb->n > nrow) {
-                auto *const fill_kern = bk->index ? k_fill_atomic<4, SLABBED, true>
-                                                  : k_fill_atomic<4, SLABBED, false>;
-                fill_kern<<<fblocks, fthreads, 0, st>>>(
-                    S->plat + nrow, S->logp + nrow, fb->n - nrow, xmax, cfg->logI,
-                    log_region, bk->cursor, bk->bucket, lay, bk->overflow,
-                    SLABBED ? S->walk_cur + nrow : NULL,
-                    SLABBED ? S->walk_next + nrow : NULL,
-                    cfg->sieve_skip, j_base, gate, gshift,
-                    bk->index, bk->icap, nrow, bk->index_ovf, skip57);
+                if constexpr (SLABBED) {
+                    if (use_s0_dyn) {
+                        SLAB_CK(cudaMemsetAsync(bk->s0_next, 0, 4, st));
+                        if (use_u2) {
+                            k_fill_s0_dyn<true, true><<<bk->s0_grid, FILL_S0_THREADS, 0, st>>>(
+                                S->plat + nrow, S->logp + nrow, fb->n - nrow, xmax, cfg->logI,
+                                log_region, bk->cursor, bk->bucket, (uint2 *)bk->index, lay,
+                                bk->overflow, S->walk_cur + nrow, S->walk_next + nrow,
+                                cfg->sieve_skip, j_base, gate, gshift, NULL, nrow,
+                                skip57, bk->s0_next);
+                        } else {
+                            auto *const s0_kern = bk->index ? k_fill_s0_dyn<true, false>
+                                                            : k_fill_s0_dyn<false, false>;
+                            s0_kern<<<bk->s0_grid, FILL_S0_THREADS, 0, st>>>(
+                                S->plat + nrow, S->logp + nrow, fb->n - nrow, xmax, cfg->logI,
+                                log_region, bk->cursor, bk->bucket, NULL, lay,
+                                bk->overflow, S->walk_cur + nrow, S->walk_next + nrow,
+                                cfg->sieve_skip, j_base, gate, gshift, bk->index, nrow,
+                                skip57, bk->s0_next);
+                        }
+                    } else {
+                        auto *const fill_kern = bk->index ? k_fill_atomic<4, true, true>
+                                                          : k_fill_atomic<4, true, false>;
+                        fill_kern<<<fblocks, fthreads, 0, st>>>(
+                            S->plat + nrow, S->logp + nrow, fb->n - nrow, xmax, cfg->logI,
+                            log_region, bk->cursor, bk->bucket, lay, bk->overflow,
+                            S->walk_cur + nrow, S->walk_next + nrow,
+                            cfg->sieve_skip, j_base, gate, gshift,
+                            bk->index, bk->icap, nrow, bk->index_ovf, skip57);
+                    }
+                } else {
+                    auto *const fill_kern = bk->index ? k_fill_atomic<4, false, true>
+                                                      : k_fill_atomic<4, false, false>;
+                    fill_kern<<<fblocks, fthreads, 0, st>>>(
+                        S->plat + nrow, S->logp + nrow, fb->n - nrow, xmax, cfg->logI,
+                        log_region, bk->cursor, bk->bucket, lay, bk->overflow,
+                        NULL, NULL,
+                        cfg->sieve_skip, j_base, gate, gshift,
+                        bk->index, bk->icap, nrow, bk->index_ovf, skip57);
+                }
             }
         }
     }
@@ -1287,29 +1342,32 @@ apply:
             }
         }
         S->last_sp_mode = (side == 0 && cfg->sparse_apply) ? sp_mode : -1;
+        const uint32_t *const app_bkt = use_u2
+            ? (const uint32_t *)bk->index : (const uint32_t *)bk->bucket;
+        const int rec_shift = use_u2 ? 1 : 0;
         if (sp_mode) {
             const uint32_t nrows = (uint32_t)sp_mode;
             SLAB_CK(cudaMemsetAsync(S->d_novf, 0, 4, st));
             auto *const sp_kern = pipe_apply_sparse_kern<SLABBED>(sp_mode, tail);
             sp_kern<<<rows / nrows, 512, 0, st>>>(
-                (const uint32_t *)bk->bucket, bk->cursor, lay, cfg->logI, log_region,
+                app_bkt, bk->cursor, lay, cfg->logI, log_region,
                 S->N, S->CINIT, S->CINIT - S->BOUND,
                 S->d_nsurv,
                 S->sp, S->srt, S->sg, S->slp, S->smag,
                 S->nsmall, S->nblk, S->nwrp, S->nsplit,
                 S->survbits, cfg->not_both_even, cfg->sieve_skip,
-                j_base, ngate, S->d_novf, S->d_ovf_rows);
+                j_base, ngate, S->d_novf, S->d_ovf_rows, rec_shift);
             const uint32_t ovf_grid = (nregion < 1024u) ? nregion : 1024u;
             auto *const ovf_kern = pipe_apply_ovf_kern<SLABBED>(tail);
             ovf_kern<<<ovf_grid, 512, S->apply_smem, st>>>(
                 S->d_novf, S->d_ovf_rows, nrows,
-                (const uint32_t *)bk->bucket, bk->cursor, lay, cfg->logI, log_region,
+                app_bkt, bk->cursor, lay, cfg->logI, log_region,
                 S->N, S->CINIT, S->CINIT - S->BOUND, S->tconst,
                 S->d_nsurv,
                 S->sp, S->srt, S->sg, S->slp, S->smag,
                 S->nsmall, S->nblk, S->nwrp, S->nsplit, S->nfold, S->ntab,
                 S->survbits, cfg->not_both_even, cfg->sieve_skip,
-                j_base, ngate);
+                j_base, ngate, rec_shift);
         } else {
             const int use_interp = (side == 1 && ngate == NULL &&
                                     cfg->norm_mode == NORM_INTERP &&
@@ -1318,13 +1376,13 @@ apply:
             auto *const apply_kern = pipe_apply_kern<SLABBED>(ngate != NULL, tail,
                                                               use_interp);
             apply_kern<<<nregion, athr, S->apply_smem, st>>>(
-                (const uint32_t *)bk->bucket, bk->cursor, lay, cfg->logI, log_region,
+                app_bkt, bk->cursor, lay, cfg->logI, log_region,
                 S->N, S->CINIT, S->CINIT - S->BOUND,
                 S->tconst, NULL, S->d_nsurv, NULL, 0xFFFFFFFFu,
                 S->sp, S->srt, S->sg, S->slp, S->smag,
                 S->nsmall, S->nblk, S->nwrp, S->nsplit, S->nfold, S->ntab,
                 0xFFFFFFFFu, NULL, S->survbits, cfg->not_both_even, cfg->sieve_skip,
-                j_base, ngate);
+                j_base, ngate, rec_shift);
         }
     }
     SLAB_CK(cudaEventRecord(S->ev[3], st));
@@ -2771,8 +2829,10 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
      * scan's pair list and its two counters {pairs, index overflow}. rs_on
      * can turn off mid-band (a pair list that could not grow); rs_granted
      * says whether the band ever had it, for the summary. */
-    int rs_on = 0, rs_granted = 0;
+    int rs_on = 0, rs_granted = 0, rs_u2 = 0, s0_dyn = 0;
     uint32_t *d_ridx = NULL, *rp_x = NULL, *rp_p = NULL, *d_rsc = NULL;
+    uint32_t *d_s0_next = NULL;
+    uint32_t s0_grid = 0;
     uint32_t rs_icap = 0, rs_pcap = 0;
     cudaEvent_t escan = NULL, escan0 = NULL;   /* the scan alone, bracketed */
     double acc_rscan = 0;
@@ -3501,6 +3561,32 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
             VRAM_MARK("fill-ahead bucket array");
         }
     }
+    /* Confined 1-wave grid and dedicated work-stealing counter for slabbed
+     * gated side-0 fill (k_fill_s0_dyn). 8 blocks/SM x 128 threads on cards
+     * with >= 1536 threads/SM (67% occupancy, leaving 512 threads + 24K regs
+     * + 100 KB SMEM/SM free so stream-0 TD co-resides inside fill_s0); 4
+     * blocks/SM on 1024-thread SMs (Turing). Dedicated 4-byte counter so it
+     * never aliases TD's C.d_rs_next on stream 0. */
+    if constexpr (SLABBED) {
+        if (cfg->fill_s0_dyn && cfg->fill_gate && !concurrent) {
+            int s0_dev = 0, s0_nsm = 0, s0_maxthr = 0;
+            if (cudaGetDevice(&s0_dev) == cudaSuccess &&
+                cudaDeviceGetAttribute(&s0_nsm, cudaDevAttrMultiProcessorCount,
+                                       s0_dev) == cudaSuccess &&
+                cudaDeviceGetAttribute(&s0_maxthr, cudaDevAttrMaxThreadsPerMultiProcessor,
+                                       s0_dev) == cudaSuccess &&
+                s0_nsm > 0) {
+                if (cudaMalloc(&d_s0_next, 4) == cudaSuccess) {
+                    s0_grid = (uint32_t)s0_nsm * ((s0_maxthr >= 1536) ? 8u : 4u);
+                } else {
+                    cudaGetLastError();
+                    d_s0_next = NULL;
+                }
+            } else {
+                cudaGetLastError();
+            }
+        }
+    }
     /* --resieve-scan (finding 118): side 0's fill stores each record's
      * factor-base index at the record's own slot of an array laid out as the
      * bucket array, so every record it stores has an index slot, and
@@ -3511,41 +3597,68 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
      * (finding 132). --resieve-scan-cap N is a test knob: only a region's
      * first N slots get an index, which drives the walk fallback as N slots
      * a region did. Like --q-pipeline, OFF rather than refused when it does
-     * not fit: side 0 is then walked, as it always was. */
+     * not fit: side 0 is then walked, as it always was.
+     *
+     * On slabbed gated side-0 fills with --fill-s0-dyn, no row tier and
+     * unbounded index, free VRAM also upgrades the index allocation to 2x
+     * (interleaved uint2 {rec, fbi}, one 8-byte store per hit instead of two
+     * 4-byte stores). As an optional claim it always requires 2*PIPE_VRAM_MARGIN
+     * (matching --slab-fill-ahead below), plus --slab-fill-ahead's footprint
+     * and 16 MiB slack for alignment/small allocations when --slab-fill-ahead
+     * is enabled, so u2 can never crowd out --slab-fill-ahead or TD growth. */
     if (cfg->resieve_scan) {
         char why[160] = "";
         rs_icap = cfg->resieve_scan_cap ? cfg->resieve_scan_cap : UINT32_MAX;
         rs_pcap = cfg->resieve_scan_pairs ? cfg->resieve_scan_pairs : PIPE_RS_PAIRS_INIT;
-        const size_t ineed = need;
+        size_t ineed = need;
         const size_t pneed = (size_t)rs_pcap * 8 + 8;
+        const int can_s0_u2 = SLABBED && cfg->fill_s0_dyn && rs_icap == UINT32_MAX &&
+                              S0.nrow_fill == 0 && s0_grid != 0 && d_s0_next != NULL;
+        const size_t u2_slack = 16u * 1024u * 1024u;
+        const size_t u2_reserve = (SLABBED && cfg->slab_fill_ahead > 0 && qpipe && !fa)
+            ? (need + (size_t)nregion_alloc * 4 + 4 + (size_t)S1.nfb * sizeof(uint64_t) +
+               u2_slack + 2 * (size_t)PIPE_VRAM_MARGIN)
+            : (2 * (size_t)PIPE_VRAM_MARGIN);
         if (concurrent || !cfg->fill_gate) {
             snprintf(why, sizeof why, "it needs the fill gate");
         } else {
             size_t f4 = 0, t4 = 0;
             PIPE_CK(cudaMemGetInfo(&f4, &t4));
-            if (ineed + pneed + PIPE_VRAM_MARGIN > f4)
+            if (can_s0_u2 && 2 * need + pneed + u2_reserve <= f4) {
+                rs_u2 = 1;
+                ineed = 2 * need;
+            } else if (ineed + pneed + PIPE_VRAM_MARGIN > f4) {
                 snprintf(why, sizeof why, "it needs %.2f GB more and %.2f GB"
                          " is free", (ineed + pneed) / 1073741824.0,
                          f4 / 1073741824.0);
+            }
         }
         if (!why[0]) {
             /* as for --q-pipeline: a failure after the check passed falls
-             * back instead of failing the band */
-            cudaError_t e = cudaMalloc(&d_ridx, ineed);
-            if (e == cudaSuccess) e = cudaMalloc(&rp_x, (size_t)rs_pcap * 4);
-            if (e == cudaSuccess) e = cudaMalloc(&rp_p, (size_t)rs_pcap * 4);
-            if (e == cudaSuccess) e = cudaMalloc(&d_rsc, 8);
-            if (e == cudaSuccess) e = cudaEventCreate(&escan);
-            if (e == cudaSuccess) e = cudaEventCreate(&escan0);
-            if (e != cudaSuccess) {
+             * back instead of failing the band. If a 2x interleaved attempt
+             * fails at any allocation (including rp_x/rp_p/d_rsc/events after
+             * d_ridx succeeded), free the partial set and retry once at 1x. */
+            cudaError_t e = cudaSuccess;
+            for (int attempt = 0; attempt < 2; attempt++) {
+                e = cudaMalloc(&d_ridx, ineed);
+                if (e == cudaSuccess) e = cudaMalloc(&rp_x, (size_t)rs_pcap * 4);
+                if (e == cudaSuccess) e = cudaMalloc(&rp_p, (size_t)rs_pcap * 4);
+                if (e == cudaSuccess) e = cudaMalloc(&d_rsc, 8);
+                if (e == cudaSuccess) e = cudaEventCreate(&escan);
+                if (e == cudaSuccess) e = cudaEventCreate(&escan0);
+                if (e == cudaSuccess) break;
                 cudaGetLastError();
                 cudaFree(d_ridx); cudaFree(rp_x); cudaFree(rp_p); cudaFree(d_rsc);
                 d_ridx = rp_x = rp_p = d_rsc = NULL;
                 if (escan) { cudaEventDestroy(escan); escan = NULL; }
                 if (escan0) { cudaEventDestroy(escan0); escan0 = NULL; }
+                if (!rs_u2) break;
+                rs_u2 = 0;
+                ineed = need;
+            }
+            if (e != cudaSuccess)
                 snprintf(why, sizeof why, "allocating it failed (%s)",
                          cudaGetErrorString(e));
-            }
         }
         if (why[0]) {
             printf("  --resieve-scan: side 0 is walked, because %s\n", why);
@@ -3557,11 +3670,14 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                 snprintf(capped, sizeof capped, ", %u slots a region at most"
                          " (--resieve-scan-cap)", rs_icap);
             printf("  --resieve-scan: side 0 resieved from its own records;"
-                   " index in the bucket array's layout%s, %.2f GB, pair"
-                   " list %u\n", capped, ineed / 1073741824.0, rs_pcap);
-            runlog_note("resieve-scan", "on, index as the buckets%s, +%.2f GB",
+                   " %s%s, %.2f GB, pair list %u\n",
+                   rs_u2 ? "interleaved record+index array"
+                         : "index in the bucket array's layout",
+                   capped, ineed / 1073741824.0, rs_pcap);
+            runlog_note("resieve-scan", "on, %s%s, +%.2f GB",
+                        rs_u2 ? "interleaved record+index" : "index as the buckets",
                         capped, (ineed + pneed) / 1073741824.0);
-            VRAM_MARK("side-0 record index");
+            VRAM_MARK(rs_u2 ? "side-0 record+index (uint2)" : "side-0 record index");
         }
     } else {
         runlog_note("resieve-scan", "off");
@@ -3732,8 +3848,36 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         printf("  --resieve-rows: the same tier is resieved by row\n");
     if (cfg->fill_gate)
         printf("  --fill-gate: side 0 stores fill records only under side 1's"
-               " survivors, 1 gate bit per %u positions\n",
-               1u << cfg->fill_gate_shift);
+               " survivors, 1 gate bit per %u positions%s\n",
+               1u << cfg->fill_gate_shift,
+               cfg->fill_gate_shift_default ? ", this card's default" : "");
+    s0_dyn = SLABBED && cfg->fill_s0_dyn && cfg->fill_gate && !concurrent &&
+             s0_grid != 0 && d_s0_next != NULL &&
+             (!rs_on || rs_icap == UINT32_MAX);
+    if constexpr (SLABBED) {
+        if (s0_dyn) {
+            printf("  --fill-s0-dyn: slabbed gated side-0 fill runs k_fill_s0_dyn"
+                   " (%u x %d, ignoring --fill-blocks/--fill-threads%s)\n",
+                   s0_grid, FILL_S0_THREADS,
+                   rs_u2 ? ", interleaved uint2 records" : "");
+            runlog_note("fill-s0", "k_fill_s0_dyn %u x %d%s",
+                        s0_grid, FILL_S0_THREADS,
+                        rs_u2 ? ", uint2" : "");
+        } else if (cfg->fill_gate && !concurrent) {
+            const char *why_s0 = !cfg->fill_s0_dyn ? "--no-fill-s0-dyn"
+                               : (rs_on && rs_icap != UINT32_MAX) ? "--resieve-scan-cap"
+                               : "device query/alloc fallback";
+            printf("  --fill-s0-dyn: off (%s); side-0 fill runs k_fill_atomic"
+                   " (%d x %d)\n", why_s0, fblocks, fthreads);
+            runlog_note("fill-s0", "k_fill_atomic %d x %d (%s)",
+                        fblocks, fthreads, why_s0);
+        } else {
+            runlog_note("fill-s0", "k_fill_atomic %d x %d (ungated)",
+                        fblocks, fthreads);
+        }
+    } else {
+        runlog_note("fill-s0", "unslabbed");
+    }
     if (cfg->norm_mode == NORM_INTERP)
         printf("  --norm interp: side 1's apply uses guarded 128-cell quadratic"
                " log-norm interpolation (approximate; exact Horner fallback on"
@@ -3798,12 +3942,14 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
     bk1.bucket = d_bucket; bk1.cursor = d_cursor;
     bk1.overflow = d_overflow; bk1.lay = lay;
     bk1.index = bk1.index_ovf = NULL; bk1.icap = 0;
+    bk1.u2 = 0; bk1.s0_grid = 0; bk1.s0_next = NULL;
     bk1.stream = concurrent ? st_side[1] : 0;
     if (concurrent) {
         bk0.bucket = d_bucket_c; bk0.cursor = d_cursor_c;
         bk0.overflow = d_overflow_c; bk0.lay = lay;
         bk0.stream = st_side[0];
         bk0.index = bk0.index_ovf = NULL; bk0.icap = 0;
+        bk0.u2 = 0; bk0.s0_grid = 0; bk0.s0_next = NULL;
     } else {
         bk0 = bk1;
         /* Redundant today -- bk1.stream is provably 0 on this branch -- and
@@ -3822,7 +3968,14 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         bk0 = bk1;
     }
     /* --resieve-scan: side 0's fill writes the index; side 1's never does */
-    if (rs_on) { bk0.index = d_ridx; bk0.icap = rs_icap; bk0.index_ovf = d_rsc + 1; }
+    if (rs_on) {
+        bk0.index = d_ridx; bk0.icap = rs_icap; bk0.index_ovf = d_rsc + 1;
+        bk0.u2 = rs_u2;
+    }
+    if (s0_dyn) {
+        bk0.s0_grid = s0_grid;
+        bk0.s0_next = d_s0_next;
+    }
     /* --fill-ahead's two workspaces: the first is the array above. Only the
      * storage alternates; each side keeps its stream and index settings
      * (use_ws, in the band's block below). */
@@ -5195,12 +5348,20 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
             if (rs_on) {
                 PIPE_CK(cudaMemsetAsync(d_rsc, 0, 4, srs));
                 PIPE_CK(cudaEventRecord(escan0, srs));
-                k_record_scan<<<xmax >> cfg->log_region, PIPE_SCAN_THREADS, 0, srs>>>(
-                    (const uint32_t *)bk0.bucket, bk0.cursor,
-                    bklay_at(bk0.lay, SLABBED ? j_base : 0u), d_ridx,
-                    bk0.icap, cfg->log_region,
-                    d_two, S0.primes, rp_x, rp_p,
-                    rs_pcap, d_rsc);
+                if (bk0.u2) {
+                    k_record_scan_u2<<<xmax >> cfg->log_region, PIPE_SCAN_THREADS, 0, srs>>>(
+                        (const uint2 *)d_ridx, bk0.cursor,
+                        bklay_at(bk0.lay, SLABBED ? j_base : 0u), cfg->log_region,
+                        d_two, S0.primes, rp_x, rp_p,
+                        rs_pcap, d_rsc);
+                } else {
+                    k_record_scan<<<xmax >> cfg->log_region, PIPE_SCAN_THREADS, 0, srs>>>(
+                        (const uint32_t *)bk0.bucket, bk0.cursor,
+                        bklay_at(bk0.lay, SLABBED ? j_base : 0u), d_ridx,
+                        bk0.icap, cfg->log_region,
+                        d_two, S0.primes, rp_x, rp_p,
+                        rs_pcap, d_rsc);
+                }
                 PIPE_CK(cudaEventRecord(escan, srs));
                 PIPE_CK(cudaMemcpyAsync(C.h_rb->rscan, d_rsc, 8,
                                         cudaMemcpyDeviceToHost, srs));
@@ -5384,8 +5545,9 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                         cudaFree(rp_x); cudaFree(rp_p);
                         cudaFree(d_ridx); cudaFree(d_rsc);
                         rp_x = rp_p = d_ridx = d_rsc = NULL;
-                        rs_on = 0;
+                        rs_on = 0; rs_u2 = 0;
                         bk0.index = bk0.index_ovf = NULL; bk0.icap = 0;
+                        bk0.u2 = 0;
                         runlog_warn("  --resieve-scan: growing the pair list to"
                                     " %u failed (%s); side 0 is walked for the"
                                     " rest of the band", ncap,
@@ -6792,6 +6954,7 @@ done:
     if (st_side[1]) cudaStreamDestroy(st_side[1]);
     cudaFree(d_two); cudaFree(d_n); cudaFree(d_pre); cudaFree(d_gate);
     cudaFree(d_ridx); cudaFree(rp_x); cudaFree(rp_p); cudaFree(d_rsc);
+    cudaFree(d_s0_next);
     if (escan) cudaEventDestroy(escan);
     if (escan0) cudaEventDestroy(escan0);
     if (ea) cudaEventDestroy(ea);

@@ -1691,11 +1691,14 @@ in `bench/tuned.h`):
 - sm_86 and sm_89 at logI 16: `--fill-blocks 589824`.
 - sm_120 (Blackwell), any SM count: `--slab-fill-ahead` on, at 384 blocks per
   30 SMs scaled to the card (614 on the 5070's 48, 384 on the 5060's 30).
+- Any card with >= 48 MB of L2 cache (finding 179, e.g. RTX 4070 SUPER,
+  4080 SUPER, 5070, 5080) at `logI <= 16` when the slab's shift-2 gate fits
+  within `L2 / 3`: `--fill-gate-shift 2` (1 gate bit per 4 positions).
 
 A flag or a saved entry still wins over them, and the banner marks a card
-default `[this card's default]`. tune.sh reads them from the defaults' first
+default `[this card's default]` (or `this card's default`). tune.sh reads them from the defaults' first
 run, so it times the arms around this card's default and leaves out the arm
-equal to it. W256 and F4608 are timed where those are not the defaults, and
+equal to it. W256, F4608 and G3 are timed where those are not the defaults, and
 W2048, F294912 and F1048576 where they are the next steps either side of the
 card's default, so the search sees both sides of it. Every knob is
 output-identical, so on a card no one has timed the worst case is speed. A

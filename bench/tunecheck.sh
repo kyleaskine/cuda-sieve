@@ -109,6 +109,9 @@ echo "args:$flags"
 echo "grid: 28 SMs x 6 = 168 blocks (dev 0: FAKE RTX 3060, 2 MB L2)"
 echo "grid: ${fb:-${FAKE_FDEF:-4608}} x 32 for fill (absolute, not per SM)"
 echo "small sieve tiers: block m < $bc, warp m < $wc"
+gs=${FAKE_GDEF:-3}
+for x in $flags; do case $x in --fill-gate-shift=*) gs=${x#*=} ;; esac; done
+echo "  --fill-gate: side 0 stores fill records only under side 1's survivors, 1 gate bit per $((1 << gs)) positions"
 if [ -z "${FAKE_OLD:-}" ] && [ -n "$pipe" ]; then
   echo "tuned: fake verdict $st ($would)"
   echo "tuned-run: FAKE RTX 3060|8.6|28|16|32768|14|1|300000000|200000000|1|2147483647|16|$st|$would|$(echo $over)|$tp"
@@ -156,7 +159,7 @@ JOB="--pipeline --cofactor --poly x.job --logI 16 --qrange 50000000: --nq 10"
 GRIDLOSE="--ss-block-cut=40:1.01 --ss-block-cut=48:1.01 --ss-block-cut=64:1.01 --ss-warp-cut=128:1.01
   --ss-warp-cut=384:1.01 --ss-warp-cut=512:1.01 --ss-warp-cut=1024:1.01 --fill-blocks=1152:1.01
   --fill-blocks=2304:1.01 --fill-blocks=9216:1.01 --fill-blocks=18432:1.01 --fill-gate-shift=1:1.01
-  --fill-gate-shift=2:1.01 --fill-gate-shift=4:1.01 --slab-fill-blocks=256:1.01 --slab-fill-blocks=384:1.01
+  --fill-gate-shift=2:1.01 --fill-gate-shift=3:1.01 --fill-gate-shift=4:1.01 --slab-fill-blocks=256:1.01 --slab-fill-blocks=384:1.01
   --ss-warp-cut=2048:1.01 --fill-blocks=294912:1.01 --fill-blocks=1048576:1.01"
 # flags_in FILE: the flags field of the fake card's entry
 flags_in() { grep '^FAKE' "$1" | cut -d'|' -f12; }
@@ -285,6 +288,7 @@ hdef() { sed -n "s/^#define $1 *\([0-9][0-9]*\)u* *\$/\1/p" "$B/bench.h" | head 
 tdef() { sed -n "s/^$1=\([0-9][0-9]*\).*/\1/p" "$B/tune.sh" | head -1; }
 for p in SS_BLOCK_CUT_MIN:SS_BLOCK_MIN SS_BLOCK_CUT_MAX:SS_BLOCK_MAX SS_WARP_CUT_MAX:SS_WARP_MAX \
          SS_BLOCK_CUT_DEFAULT:SS_BLOCK_DEF SS_WARP_CUT_DEFAULT:SS_WARP_DEF FILL_BLOCKS_DEFAULT:FILL_DEF \
+         FILL_GATE_SHIFT_DEFAULT:GATE_SHIFT_DEF \
          SLAB_FILL_BLOCKS_DEFAULT:SFA_BLOCKS_DEF SLAB_FILL_DEFAULT_SMS:SFA_DEF_SMS; do
   h=$(hdef ${p%:*}); t=$(tdef ${p#*:})
   check '[ -n "$h" ] && [ "$h" = "$t" ]' "${p#*:} ($t) is bench.h's ${p%:*} ($h)"
@@ -573,6 +577,13 @@ rm -f "$T/smi.on"; echo 1 > "$T/smi"
 FAKE_SMI="$T/smi" FAKE_SMI_STICKY=1 FAKE_F="--ss-warp-cut=384:0.95" tunerun 3 -n -a "W384=--ss-warp-cut,384" -- $JOB
 check 'grep -q "another process came onto the card during stage 1 default round 1" "$R.txt"' "a PID this shell can see (not bench's): the tune stops"
 rm -f "$T/smi.on"
+
+echo "== 57. a card whose default --fill-gate-shift is 2 (>= 48 MB L2): G2 is not timed, G3 is, and a winning G3 is saved"
+rm -f "$W"
+FAKE_GDEF=2 FAKE_F="$GRIDLOSE --fill-gate-shift=3:0.95" tunerun 0 -q -w "$W" -- $JOB
+check 'grep -q "this card.s defaults: --fill-gate-shift 2 (default 3); not timing G2 (the defaults. own setting)" "$R.txt"' "the report names the card's gate shift default and skips G2"
+check '! ls "$R" | grep -q "^s1[.]G2[.]" && ls "$R" | grep -q "^s1[.]G3[.]1[.]out$"' "G2 not timed; G3 timed"
+check 'grep -q "recommended for this card and job: --fill-gate-shift 3$" "$R.txt" && [ "$(flags_in "$W")" = "--fill-gate-shift 3" ]' "--fill-gate-shift 3 recommended and written"
 
 echo "tunecheck: $((checks - fails)) of $checks checks passed"
 [ $fails -eq 0 ]
