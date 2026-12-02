@@ -643,7 +643,81 @@ __global__ void k_emit_ranked(const uint32_t *__restrict bits,
  * set of (survivor, prime) pairs is unchanged: a coarse bit is clear only
  * when every summary bit under it is.
  */
-template <int UNROLL, bool SLABBED = false, bool COARSE = false>
+template <int UNROLL, bool SLABBED, bool COARSE>
+__device__ __forceinline__ unsigned long long
+rs_walk_one(uint32_t k, const plat_t *__restrict plat,
+            const uint32_t *__restrict primes, const uint8_t *__restrict ispow,
+            uint32_t xmax, int logI, uint32_t Imask,
+            const uint32_t *__restrict summary, const uint32_t *__restrict bits,
+            const uint32_t *__restrict gbase, uint32_t *__restrict plist,
+            uint32_t *__restrict pcnt, uint32_t K, int log_gran,
+            const uint64_t *__restrict walk_cur,
+            const uint32_t *__restrict s_coarse, int cshift)
+{
+    const uint32_t NONE = 0xFFFFFFFFu;      /* local x < 2^31, cannot collide */
+    plat_t P = plat[k];
+    if (P.inc_warp == PL_INVALID) return 0;
+    if (ispow && ispow[k]) return 0;
+
+    /* Resieve never carries walk state forward, so the only slab difference is
+     * WHERE the walk starts -- one loop serves both. The walk itself is 64-bit
+     * in both, for the reason measured in k_fill_atomic: pl_next's saturating
+     * add is a branch per increment and pl_next64's is not. The run-ahead
+     * buffer stays uint32 because every in-slab position is below 2^31. */
+    uint64_t x;
+    if constexpr (SLABBED) x = walk_cur[k];   /* may already be past xmax */
+    else                   x = pl_first64(&P, logI);
+    unsigned long long ovf = 0;
+    while (x < xmax) {
+        uint32_t xs[UNROLL], hit[UNROLL];
+
+        #pragma unroll
+        for (int u = 0; u < UNROLL; u++) {
+            if (x < xmax) { xs[u] = (uint32_t)x; x = pl_next64(x, &P, Imask); }
+            else xs[u] = NONE;
+        }
+        if constexpr (COARSE) {
+            /* shared memory first; only a step whose coarse bit is set loads
+             * its summary word. The loads stay independent, so they still
+             * issue together. */
+            uint32_t pass[UNROLL];
+            #pragma unroll
+            for (int u = 0; u < UNROLL; u++) {
+                const uint32_t c = (xs[u] >> (log_gran + 5)) >> cshift;
+                pass[u] = (xs[u] == NONE) ? 0u
+                                          : ((s_coarse[c >> 5] >> (c & 31u)) & 1u);
+            }
+            #pragma unroll
+            for (int u = 0; u < UNROLL; u++) {
+                uint32_t sb = xs[u] >> log_gran;
+                hit[u] = pass[u] ? ((summary[sb >> 5] >> (sb & 31u)) & 1u) : 0u;
+            }
+        } else {
+            /* every one of these is independent, so they issue together */
+            #pragma unroll
+            for (int u = 0; u < UNROLL; u++) {
+                uint32_t sb = xs[u] >> log_gran;
+                hit[u] = (xs[u] == NONE) ? 0u
+                                         : ((summary[sb >> 5] >> (sb & 31u)) & 1u);
+            }
+        }
+        #pragma unroll
+        for (int u = 0; u < UNROLL; u++) {
+            if (!hit[u]) continue;
+            uint32_t xv = xs[u];
+            if (!((bits[xv >> 5] >> (xv & 31u)) & 1u)) continue;
+            uint32_t idx = td_rank(bits, gbase, xv);
+            uint32_t slot = atomicAdd(&pcnt[idx], 1u);
+            /* Lazy primes[k] load: < 1% of bucketed primes hit a two-sided
+             * survivor, so deferring avoids ~54 MB/slab of cold DRAM reads. */
+            if (slot < K) plist[(size_t)idx * K + slot] = primes[k];
+            else ovf++;
+        }
+    }
+    return ovf;
+}
+
+template <int UNROLL, bool SLABBED = false>
 __global__ void k_resieve_scatter(const plat_t *__restrict plat,
                                   const uint32_t *__restrict primes,
                                   const uint8_t *__restrict ispow,
@@ -656,83 +730,84 @@ __global__ void k_resieve_scatter(const plat_t *__restrict plat,
                                   uint32_t K,
                                   unsigned long long *__restrict noverflow,
                                   int log_gran,
-                                  const uint64_t *__restrict walk_cur,
-                                  const uint32_t *__restrict coarse = nullptr,
-                                  uint32_t ncoarse = 0, int cshift = 0)
+                                  const uint64_t *__restrict walk_cur)
 {
     const uint32_t Imask = (1u << logI) - 1;
-    const uint32_t NONE = 0xFFFFFFFFu;      /* local x < 2^31, cannot collide */
     const uint64_t stride = bench_grid_stride_x();
     unsigned long long ovf = 0;
-    /* COARSE: one bit per 2^cshift summary words, set when any is nonzero
-     * (k_build_summary_g over the summary, wper = 2^cshift), copied to
-     * shared memory once per block. See the note above. */
-    extern __shared__ uint32_t s_coarse[];
-    if constexpr (COARSE) {
-        for (uint32_t w = threadIdx.x; w < ncoarse; w += blockDim.x)
-            s_coarse[w] = coarse[w];
-        __syncthreads();
-    }
 
     for (uint64_t kk = bench_grid_thread_x(); kk < n; kk += stride) {
-        const uint32_t k = (uint32_t)kk;
-        plat_t P = plat[k];
-        if (P.inc_warp == PL_INVALID) continue;
-        if (ispow && ispow[k]) continue;
-        uint32_t p = primes[k];
+        ovf += rs_walk_one<UNROLL, SLABBED, false>(
+            (uint32_t)kk, plat, primes, ispow, xmax, logI, Imask,
+            summary, bits, gbase, plist, pcnt, K, log_gran, walk_cur,
+            nullptr, 0);
+    }
+    if (ovf) atomicAdd(noverflow, ovf);
+}
 
-        /* Resieve never carries walk state forward, so the only slab
-         * difference is WHERE the walk starts -- one loop serves both. The
-         * walk itself is 64-bit in both, for the reason measured in
-         * k_fill_atomic: pl_next's saturating add is a branch per increment
-         * and pl_next64's is not. The run-ahead buffer stays uint32 because
-         * every in-slab position is below 2^31. */
-        uint64_t x;
-        if constexpr (SLABBED) x = walk_cur[k];   /* may already be past xmax */
-        else                   x = pl_first64(&P, logI);
-        while (x < xmax) {
-            uint32_t xs[UNROLL], hit[UNROLL];
+/* Coarse-filtered persistent resieve (PIPE_RS_THREADS = 512, one wave of
+ * resident blocks to amortise the 32 KB shared-memory coarse bitmap).
+ *
+ * A static grid-stride loop on one wave piles all 512 smallest bucketed primes
+ * (p ~ I, ~8,192 steps each at I16) plus 185 subsequent passes onto block 0,
+ * leaving a 22-29% SM-idle tail (ncu: SM Active/Elapsed 71.4% de222, 78.4% nfs).
+ * Seeding each warp round-robin across blocks for [0, tot_w) spreads the heavy
+ * warps one per block across all SMs, and dynamic warp work-stealing via d_next
+ * for [tot_w, nwarps) lets heavy warps exit once their small prime finishes
+ * instead of carrying 185 extra passes (SM Active/Elapsed 71.4% -> 86.0%,
+ * achieved occupancy 83.5% -> 96.9%, resieve -20% to -26%, byte-identical).
+ *
+ * __launch_bounds__(512, 3) keeps 40 regs / 0 B stack (3 blocks/SM) on
+ * sm_80..120; caller must launch with PIPE_RS_THREADS == 512 (whole warps). */
+template <int UNROLL, bool SLABBED>
+__global__ __launch_bounds__(512, 3)
+void k_resieve_scatter_coarse(const plat_t *__restrict plat,
+                              const uint32_t *__restrict primes,
+                              const uint8_t *__restrict ispow,
+                              uint32_t n, uint32_t xmax, int logI,
+                              const uint32_t *__restrict summary,
+                              const uint32_t *__restrict bits,
+                              const uint32_t *__restrict gbase,
+                              uint32_t *__restrict plist,
+                              uint32_t *__restrict pcnt,
+                              uint32_t K,
+                              unsigned long long *__restrict noverflow,
+                              int log_gran,
+                              const uint64_t *__restrict walk_cur,
+                              const uint32_t *__restrict coarse,
+                              uint32_t ncoarse, int cshift,
+                              uint32_t *__restrict d_next,
+                              uint32_t chunk_warps)
+{
+    const uint32_t Imask = (1u << logI) - 1;
+    unsigned long long ovf = 0;
+    extern __shared__ uint32_t s_coarse[];
+    for (uint32_t w = threadIdx.x; w < ncoarse; w += blockDim.x)
+        s_coarse[w] = coarse[w];
+    __syncthreads();
 
-            #pragma unroll
-            for (int u = 0; u < UNROLL; u++) {
-                if (x < xmax) { xs[u] = (uint32_t)x; x = pl_next64(x, &P, Imask); }
-                else xs[u] = NONE;
-            }
-            if constexpr (COARSE) {
-                /* shared memory first; only a step whose coarse bit is set
-                 * loads its summary word. The loads stay independent, so
-                 * they still issue together. */
-                uint32_t pass[UNROLL];
-                #pragma unroll
-                for (int u = 0; u < UNROLL; u++) {
-                    const uint32_t c = (xs[u] >> (log_gran + 5)) >> cshift;
-                    pass[u] = (xs[u] == NONE) ? 0u
-                                              : ((s_coarse[c >> 5] >> (c & 31u)) & 1u);
-                }
-                #pragma unroll
-                for (int u = 0; u < UNROLL; u++) {
-                    uint32_t sb = xs[u] >> log_gran;
-                    hit[u] = pass[u] ? ((summary[sb >> 5] >> (sb & 31u)) & 1u) : 0u;
-                }
-            } else {
-                /* every one of these is independent, so they issue together */
-                #pragma unroll
-                for (int u = 0; u < UNROLL; u++) {
-                    uint32_t sb = xs[u] >> log_gran;
-                    hit[u] = (xs[u] == NONE) ? 0u
-                                             : ((summary[sb >> 5] >> (sb & 31u)) & 1u);
-                }
-            }
-            #pragma unroll
-            for (int u = 0; u < UNROLL; u++) {
-                if (!hit[u]) continue;
-                uint32_t xv = xs[u];
-                if (!((bits[xv >> 5] >> (xv & 31u)) & 1u)) continue;
-                uint32_t idx = td_rank(bits, gbase, xv);
-                uint32_t slot = atomicAdd(&pcnt[idx], 1u);
-                if (slot < K) plist[(size_t)idx * K + slot] = p;
-                else ovf++;
-            }
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t tot_w = gridDim.x * (blockDim.x >> 5);
+    const uint32_t nwarps = (uint32_t)(((uint64_t)n + 31u) >> 5);
+    if (!chunk_warps) chunk_warps = 1u;
+    uint32_t w = (threadIdx.x >> 5) * gridDim.x + blockIdx.x;
+    uint32_t w1 = (w < nwarps) ? (w + 1u) : w;
+    for (;;) {
+        if (w >= w1) {
+            uint32_t rel = 0;
+            if (lane == 0) rel = atomicAdd(d_next, chunk_warps);
+            rel = __shfl_sync(0xffffffffu, rel, 0);
+            if (rel >= nwarps || tot_w >= nwarps - rel) break;
+            w = tot_w + rel;
+            w1 = (chunk_warps < nwarps - w) ? (w + chunk_warps) : nwarps;
+        }
+        const uint32_t k = (w << 5) + lane;
+        w++;
+        if (k < n) {
+            ovf += rs_walk_one<UNROLL, SLABBED, true>(
+                k, plat, primes, ispow, xmax, logI, Imask,
+                summary, bits, gbase, plist, pcnt, K, log_gran, walk_cur,
+                s_coarse, cshift);
         }
     }
     if (ovf) atomicAdd(noverflow, ovf);

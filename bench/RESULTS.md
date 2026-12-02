@@ -21398,7 +21398,7 @@ End to end in the lab (`abwall.sh`, against the port `e7fb2fc3`, 4 rounds, 48/48
 | de222b73 | 61.67 | −5.49% | **−7.20%** (4/4: −6.17 to −7.91) | −1.80% (−0.83 to −2.81) | 7.78 → 4.42 → 3.60 |
 | nfs | 92.61 | −2.28% | **−2.15%** (−0.10 to −4.68) | +0.12% (noise; ECM −0.40 ms per q) | 4.77 → 3.21 → 2.81 |
 
-### 5. The cross-card script (`bench/ab_r62.sh`, temporary)
+### 5. The cross-card script (`bench/ab_r62.sh`, temporary: this version is in commit `25cc8a4`; extended for row 54 in `27f433a` and deleted after finding 178)
 
 For the Ada and Ampere A/B: builds OLD (default `HEAD~1`) and NEW (`HEAD`) natively in throwaway git worktrees (the checkout's `bench/bench` is never touched), generates each job's factor base once with NEW's `fbgen_gpu`, then runs AS276, c194, de222b73 (the client's cached files, if present) and c135, 4 rounds interleaved, `--no-tuned`, relations compared every round, and prints medians. Refuses with the CUDA client up. Delete it once the results are in. Its build path was tested here (two native builds in worktrees, cleaned up), and its run path with `-o` installed / `-n` this build, 2 rounds, as the 5070's reference:
 
@@ -21432,3 +21432,95 @@ Rebuilt fat **`ecaf13b3`**: device SASS identical to the gated `158f9713` in all
 ### What is left
 
 Installed 2026-12-01 14:47, Kyle's call, after the commit (`25cc8a4`): `work/row62c-port/install.sh` put fat/ `ecaf13b3` in place, and the tree's `make all` then rebuilt `runlog.o` alone, because the commit had moved the git stamp from `fd8094f7-dirty` to `25cc8a4f`, and relinked. The script stopped on its own check that the relink must not replace the binary, as written for an install before a commit. Every other object is fat/'s, `make -q all` is clean, and the installed `d349829f`'s device SASS is identical to the gated `158f9713` (798/798 arch x function bodies), so it stands as the install (a copy is in `work/row62c-port/bench.installed.d349829f`). The script also skips `ab_r62.sh` in its source check now; fat/ predates it, and it is not a build input. Left: `bench/ab_r62.sh` on the RTX 4080 SUPER and RTX 3060. A larger card should gain more from (c): the late rounds' latency does not shrink with SM count, while everything around them does.
+
+## Finding 176 — Post-Row-62 profile (`work/profile-20261201/`) and Row 63: dynamic warp work-stealing + lazy `primes[k]` load in `k_resieve_scatter_coarse` (`resieve` −16 to −25%, 20/20 I16 wins, fat `8f2825bd`, 2026-12-01)
+
+A fresh post-Row-60/61/62 `nsys` + `ncu` profile of installed `d349829f` (`--no-tuned`, RTX 5070, `work/profile-20261201/`) confirmed `k_cofac_ecm<4,1>` on AS276 round 0 lifted active lanes `9.3 → 20.82/32` (`35.48 ms`), `k_apply_sparse` (`de222`) hit 83.2% SM/Issue (IPC 3.31), and `k_td_scan_1x` hit 78.9% SM (IPC 3.33, 31.65/32 lanes), while exposing two remaining targets:
+1. **`k_resieve_scatter` single-block tail (Row 63):** On I16 (`de222` `SM Active/Elapsed = 5.44M/7.63M = 71.4%`, occ 83.5%; `nfs` 78.4%, occ 81.5%), static 1-wave grid-stride (`144 × 512`) gave block 0 all 512 smallest bucketed primes (`p = 65K..70K`, ~8K steps each) plus 185 subsequent passes, and unconditionally streamed `primes[k]` (~54 MB/slab) before checking the coarse/summary masks.
+2. **Fill exposure (Row 50 part 2):** Solo slab-0 side-1 serial fill (`7.1–7.9 ms/q`) directly followed the previous q's solo last-slab side-1 `k_apply` (`5.1–7.2 ms/q`) on every I16 job.
+
+### Row 63 implementation (`bench/td.cuh`, `bench/pipeline.cuh`)
+
+- Extracted `rs_walk_one<UNROLL, SLABBED, COARSE>` with lazy `primes[k]` load inside the rare survivor-hit branch.
+- Kept non-coarse `k_resieve_scatter<UNROLL, SLABBED>` unbound for arbitrary `--threads` (`--threads 512` non-coarse verified byte-identical); added `k_resieve_scatter_coarse<UNROLL, SLABBED>` (`__launch_bounds__(512, 3)`) exclusively for the `PIPE_RS_THREADS == 512` coarse path.
+- Single 32-bit warp loop: each warp first processes its round-robin seed `[0, tot_w)` (spreading the small-prime prefix uniformly across all resident warps/SMs), then dynamically claims 4-warp chunks (`PIPE_RS_CHUNK = 4`, 128 primes) from `C->d_rs_next` (zeroed via `cudaMemsetAsync` per launch).
+- **6-arch `cuobjdump` resources (`GPU_ARCH=all CF_LMAX=4`, `k_resieve_scatter_coarse<4, 0/1>`):** `sm_75` 39/40 regs, `sm_80`/`sm_86`/`sm_89` 38/40 regs, `sm_90` 39/40 regs, `sm_120` 40/40 regs; **0 B stack** on all 6 archs.
+- **Lab `ncu` (`work/r63-tail/`, `de222` slab 1):** duration `2.95 → 2.25 ms` (**−23.7%**), `SM Active/Elapsed` `71.4% → 86.0%`, achieved occupancy `83.54% → 96.86%`, SM `45.9% → 60.4%`, L2 `43.1% → 59.4%` (hit `81.6% → 84.5%`), IPC `2.57 → 2.79`, SM active cycles −8.2%.
+- **Gates (`work/r63-port/`, fat `8f2825bd` vs installed `d349829f`):** `make check` passed, `--threads 512` non-coarse byte-identical, `abcheck.sh` 36/36 `IDENTICAL` (0 warnings).
+- **Abandoned in the same lab (`work/r63-tail/`):** counter-fed `k_fill_atomic` on `4608 × 32` regressed Blackwell `+1.5 to +4 ms/q` isolated from `cursor[b]` atomic contention; zero-SMEM counter-fed `s1_ahead` (`614 × 32`) cut `sfa` 18–23.5% with co-residency preserved, but added ~0 wall gain because the overrun past `k_apply` is a thin tail.
+
+## Finding 177 — Row 50 part 2: across-q `--slab-fill-ahead` (zero extra VRAM) + combined Row 63 & Row 50 pt 2 install (`c17f8517`, −3.7% to −6.1% on I16, 20/20 wins, 2026-12-01)
+
+Completes STATUS row 50 by moving slab 0's side-1 fill across the special-q boundary onto `st_sfa` beside the previous q's last-slab side-1 `k_apply`, using **zero extra VRAM** (`work/r50-qbound/`, `work/r50-port/`).
+
+### 1. Design (`bench/pipeline.cuh`)
+
+- **Trigger at `slab == nslab - 2`'s issue point** (after `issue_behind_isect(nslab - 1, 3)`): at that point `S1.plat_alt`, `S1.rowrt_alt`, and `S1.walk_x` (after `pside_rotate_walk(&S1)`) are free for every `nslab >= 2` (previous q's last-slab resieve already completed; belt-and-braces `etd` check), and `S1.walk_next` is this q's dead last-slab output. Pulls `qi + 1` once into `spec_raw`, validates/builds `spec_L`, waits on `S1.ev[2]` on `st_sfa` (so `nslab - 2`'s intersect/rscan stay untouched and `nslab - 1`'s `k_apply` reaches the card first), runs next-q side-1 `k_transform` into `S1.plat_alt`/`S1.rowrt_alt`/`S1.walk_x` (timed via dedicated events `sfa_tr0`/`sfa_tr1`), and launches next-q slab-0 side-1 ahead fill into `ws[sv_ws ^ 1]` and `S1.walk_next` (tagged `sfa_qseq = sv_qseq + 1`, `sfa_slab = 0`).
+- **Handoff at `slab == nslab - 1`'s `prepare_next_q()`:** permutes `S1`'s 4 walk buffers via `pside_rotate_walk_sfa_q` (`(cur, next, x, spare) -> (x, next, spare, cur)`), runs `pipe_side_prepare_q(..., skip_transform=1)` for side 1 (retaining norm-width admission, small-sieve uploads, and `ev_up`), and reads `sfa_tr0..sfa_tr1` into `ts1[0]` at next-q slab 0 join (with `pipe_read_transform` accepting `t1 == NULL` while still synchronizing `S1.ev_up`).
+- **Two `nsys`-driven q-boundary refinements (`work/r50-qbound/nsys/`):**
+  1. Launch side-0 `k_transform` on `st_sfa` (waiting on `S0.ev[2]` if not yet done) so it overlaps next-q slab-0 `k_apply` instead of serializing 1.0–1.55 ms ahead of it on `st_sv` (`k_fill_atomic` already waits on `S0.ev[4]`).
+  2. Inside `td_busy_wait()` (`--q-prep auto/td`), move `pipe_td_prepare_next(..., 0)` (on stream 0, behind this q's TD and ahead of next q's TD) after `issue_ahead(0)` so next-q slab-0 `k_apply` launches immediately while TD tables build in parallel.
+  Together these added a further −0.39 to −0.78 ms/q on all four I16 jobs (`de222` `54.31 → 53.53`, `nfs` `86.24 → 85.63`, `snfs301` `94.44 → 94.05`, `AS276` `89.48 → 88.89`).
+- **Grid check:** `--slab-fill-blocks` sweep (`384..1024`) confirmed the shipped default (`614` on 48 SMs) remains optimal/near-optimal (`de222` best at `614`; `AS276` within 0.5% of `512`).
+
+### 2. Gates & quiet 4-round 3-way A/B (RTX 5070, `--no-tuned`, fat 6-arch `GPU_ARCH=all CF_LMAX=4`)
+
+- **Gates on fat `c17f8517` (`work/r50-port/build_and_gate.sh`):** 6-arch `cuobjdump` unchanged (`<= 40` regs / `0 B` stack across `sm_75..120`); full `make check` passed; `abcheck.sh` vs installed `d349829f` **36/36 `IDENTICAL`** (0 failed, 0 warnings); `tunedgate.sh` **48/48** passed; mid-band `SIGINT` stop at 39/80 q on 5-slab `c183 --slab-fill-ahead` + resume (41 q) byte-identical (3,577 rels). Lab edge-case suite (`work/r50-qbound/`): `n_slab_fill_ahead == nq * nslab - 1` across `nslab = 2, 4, 5` (`nq = 1, 2, 3, 6, 8, 10`), `--q-prep auto/join/td`, `--fill-rows 4`, `--target-rels`, host-join (no `--cofactor`), `PIPE_TEST_OVF_EVERY=5` (auto/join/td), and slabbed `--slab-fill-ahead` `BN_LIMBS=4` `skipcheck` (16 side-1 skips + 12 side-0 skips) all passed byte-identically.
+- **Quiet 4-round Latin-square A/B (`work/r50-port/ab_combined.sh`, 48/48 relation files byte-identical):**
+
+| Job | `BASE` (`d349829f`) | `R63` (`8f2825bd`) | `R63 + R50 pt 2` (`c17f8517`) | `R50 pt 2` vs `R63` | **Combined vs `BASE`** | `resieve` (`BASE → R63 → BOTH`) | Serial `fill` (`BASE → BOTH`) |
+|---|---:|---:|---:|---:|---:|---|---|
+| `de222` (I16, 2 slabs, sq0) | 56.31 ms/q | 56.10 (−0.38%, 4/4) | **52.90 ms/q** | −5.70% (4/4) | **−6.06%** (4/4) | 7.43 → 5.89 (−20.9%) → 6.22 | 23.23 → 17.30 |
+| `c194` (I16, 4 slabs, sq1) | 90.74 ms/q | 90.19 (−0.61%, 4/4) | **86.61 ms/q** | −3.97% (4/4) | **−4.55%** (4/4) | 12.34 → 10.37 (−16.0%) → 10.36 | 26.56 → 19.58 |
+| `nfs` (I16, 4 slabs, sq1) | 88.81 ms/q | 88.49 (−0.37%, 4/4) | **84.92 ms/q** | −4.03% (4/4) | **−4.39%** (4/4) | 11.87 → 9.35 (−21.2%) → 9.41 | 27.47 → 20.26 |
+| `AS276` (I16, 4 slabs, sq1) | 93.08 ms/q | 92.88 (−0.23%, 4/4) | **89.03 ms/q** | −4.14% (4/4) | **−4.36%** (4/4) | 11.86 → 9.84 (−17.1%) → 9.77 | 28.22 → 21.11 |
+| `snfs301` (I16, 4 slabs, sq0) | 97.25 ms/q | 97.06 (−0.19%, 4/4) | **93.64 ms/q** | −3.53% (4/4) | **−3.71%** (4/4) | 12.72 → 9.55 (−24.9%) → 9.53 | 36.51 → 30.26 |
+| `c135` (I13, 1 slab, sq1) | 2.52 ms/q | 2.45 (2/4, neutral) | **2.38 ms/q** | neutral (2/4) | neutral (3/4) | 0.54 → 0.53 → 0.54 | 1.34 → 1.33 |
+
+Installed 2026-12-01 18:57, Kyle's call (`work/r50-port/install.sh`): fat `c17f8517` (`27f433a5-dirty`, all 6 archs `sm_75..120`, `make -q all` clean; prior installed `d349829f` preserved at `work/row62c-port/bench.installed.d349829f`, new binary copied to `work/r50-port/bench.installed.c17f8517`).
+
+### 3. Review follow-up (a third `/code-review xhigh`, 2026-12-01 evening; `work/r50-review/gate.sh`, `queue.log`)
+
+No blocking bugs. The review traced the coarse resieve kernel (every warp of primes covered once, uniform work claims, counter zeroed per launch) and the across-q path through nslab = 2 and >= 3, a soft-skipped last slab, a norm-width skip of the next q, the stop flag, a deferred prep that never runs, and a re-prepared next q, and found the walk rotation, plat/rowrt swap, `sfa_next` cleanup, `sv_qseq`/`sfa_qseq` match and `ev_up` drain correct. All eight nits were fixed, all in host code, comments and docs:
+
+1. The side-1 `k_transform` launch was hand-copied into `slab_fill_ahead_next_q`. Both copies are now one helper, `pipe_side_transform<SLABBED>` (counter memsets, timing events, launch, `cudaGetLastError`), called from `pipe_side_prepare_q` and the across-q trigger with their own buffers, events and stream.
+2. The trigger issued the next q's work while the watchdog still named this q. It now calls `wd_q(next q)` and `wd_phase("q.fill_ahead_next")` while it issues, and the caller names this q again on every return.
+3. A failure in the trigger drained the streams and broke with no attribution. It now prints the same kind of "any of them may be its source" line as the other issue points, naming this slab's intersection and the last slab's sieve as possible sources.
+4. The `--slab-fill-ahead` banner and `--help` now add "and the next q's side-1 transform and slab-0 fill beside this q's last". The text before it is unchanged, so every consumer's regex (`tunedgate.sh` 134/142/150-153, `tune.sh` 442) matches as before; `tunecheck.sh`'s fake banner (line 119) follows the new text. The runlog note only records on/off, grid and VRAM, so it had nothing to update.
+5. The upload-drain comment above `pipe_side_prepare_q` now covers the across-q case: with `skip_transform`, side 1's `ev[4]` is never recorded after the uploads and side 0's is on `st_sfa`, so `ev_up` is the drain, and the two waits on it (`pipe_read_transform`, including its `t1 == NULL` branch, and the end-of-q block) are marked load-bearing.
+6. The `slab_fill_ahead` comment no longer describes the q boundary as unbuilt. It needs no event of its own because `ws[sv_ws ^ 1]`'s last reader, slab nslab-2's record scan, is on `st_sv` ahead of `S1.ev[2]`. `pside_rotate_walk`'s comment now names `pside_rotate_walk_sfa_q` for side 1 across q.
+7. The ownership comment in the trigger was wrong for nslab >= 3. `plat_alt`/`rowrt_alt` hold the previous q's transform for any nslab; `walk_x` is slab nslab-3's start (nslab >= 3) or the previous q's last-slab start (nslab = 2).
+8. Finding 178 and STATUS row 54 cited the deleted `bench/ab_r62.sh`. They now cite it at commit `27f433a`, with a copy in `work/ab_r62/ab_r62.sh`.
+
+Gated with the rebuilt fat **`137b4cfe`** (`27f433a5-dirty`), 10 of 10 checks passed (run 21:59-22:17 once the box had been idle 5 min). Device SASS is identical to the installed `c17f8517` in all 798 arch x function bodies (sm_75 to sm_120). `make check` passed, `tunedgate.sh` 48/48, and `abcheck.sh` against `c17f8517` gave 36/36 identical with no overflow warnings. On 5-slab `c183 --slab-fill-ahead` (80 q, 3,577 rels) the banner carries the across-q text, a SIGINT stopped the band at 41 of 80 q, and the resume was byte-identical to the full band. A run with `--watchdog 120` printed "watchdog armed", produced identical relations and made no report. **Not installed**: `c17f8517` stays installed. The rebuild has the same device code and differs only in diagnostics and text, so installing it is Kyle's call.
+
+## Finding 178 — Cross-card Ada (RTX 4080 SUPER) & Ampere (RTX 3060) confirmation for Row 62 (`k_cofac_ecm`) and Row 54 (fill prime order & counter grid closed, 2026-12-01)
+
+Run via `bench/ab_r62.sh` as committed in `27f433a` (deleted since; a copy is in `work/ab_r62/ab_r62.sh`) on rented Vast.ai hosts (4 rounds interleaved/rotated, `--no-tuned`, `OLD fd8094f` → `NEW 27f433a`; `ncu` unavailable under Vast `ERR_NVGPUCTRPERM`, `nsys` captured on 4080 SUPER). Every relation comparison across both cards and both parts matched byte for byte (64/64).
+
+### 1. Row 62 (`k_cofac_ecm`) — universal win across all three architectures
+
+| Job | RTX 3060 (`sm_86`, 28 SMs) | RTX 4080 SUPER (`sm_89`, 80 SMs) |
+|---|---|---|
+| `AS276` | `481.40 → 472.99` (**−1.75%**, rat `3.24→2.04`, alg `18.68→11.47`) | `114.36 → 110.97` (**−2.96%**, rat `1.42→0.76`, alg `6.32→3.53`) |
+| `c194` | `469.83 → 464.54` (**−1.13%**, rat `4.22→2.47`, alg `11.45→7.59`) | `112.26 → 109.83` (**−2.16%**, rat `1.92→1.00`, alg `3.91→2.38`) |
+| `de222b73` | `296.57 → 292.20` (**−1.47%**, rat `3.86→2.54`, alg `9.27→6.07`) | `67.46 → 65.49` (**−2.93%**, rat `1.66→0.92`, alg `3.07→1.85`) |
+| `c135` | `6.21 → 6.16` (**−0.89%**, rat `0.09→0.05`, alg `0.14→0.08`) | `2.21 → 2.14` (**−3.39%**, rat `0.05→0.02`, alg `0.07→0.03`) |
+
+ECM queues fell **34–41%** on Ampere and **39–57%** on Ada (with 80-SM `c135` gaining −3.39% as predicted by late-round lane groups). Combined with RTX 5070 (finding 175), Row 62 wins on every job on all three generations.
+
+### 2. Row 54 (`R54_TILE=4` blks = 128 primes, `R54_CHUNK=8` blks = 256 primes, `p < 500000` pinned) — prime-order hypothesis falsified, counter grid loses, row closed
+
+| Card, job | `g4608` (wall / fill / apply) | `g589824` (wall / fill / apply) | `perm` (wall / fill / apply) | `ctr` (wall / fill / apply) |
+|---|---|---|---|---|
+| **3060 `c194`** | `602.10` / `461.61` / `108.87` | `464.29` (**−22.89%**) / `297.25` (−35.61%) / `72.51` | `471.94` (−21.62%, +1.65% vs 589824) / `313.41` / `98.04` | `513.81` (−14.66%, +10.67%) / `354.17` / `92.23` |
+| **3060 `de222b73`** | `375.26` / `296.09` / `53.51` | `292.45` (**−22.07%**) / `199.88` (−32.49%) / `35.17` | `297.24` (−20.79%, +1.64% vs 589824) / `211.29` / `46.05` | `322.03` (−14.18%, +10.12%) / `231.75` / `44.03` |
+| **4080S `c194`** | `118.90` / `70.12` / `39.59` | `109.76` (−7.68%) / `58.91` (−15.98%) / `41.26` | `108.72` (**−8.56%, −0.95% vs 589824**) / `57.78` (−17.60%) / `41.20` | `112.46` (−5.42%, +2.46%) / `63.29` / `36.57` |
+| **4080S `de222b73`** | `72.97` / `44.38` / `21.55` | `65.45` (−10.31%) / `35.28` (−20.50%) / `22.55` | `65.15` (**−10.72%, −0.46% vs 589824**) / `35.01` (−21.12%) / `22.46` | `67.62` (−7.33%, +3.32%) / `36.71` / `19.48` |
+
+4080 SUPER `nsys` (`c194`, 3 q, 12 launches each of side-1 / side-0 `k_fill_atomic*`): `g4608` `11.96 / 5.45 ms`, `ctr` `10.56 / 4.82 ms`, `g589824` `10.07 / 4.44 ms`, `perm` **`9.84 / 4.49 ms`**.
+
+**Conclusions:**
+1. **Ascending prime order is not the mechanism:** scrambling `p >= 500K` (`perm`) retained 94% of `g589824`'s wall gain on the 3 MB-L2 RTX 3060 (prime order = only ~1.65% wall / ~5.5% fill) and **beat** `g589824` in 8/8 rounds on the 64 MB-L2 RTX 4080 SUPER (−0.95% `c194`, −0.46% `de222b73`, likely smoothing `cursor[]` atomic bursts across 80 SMs).
+2. **Real mechanism:** load balance + 1-warp-per-CTA hardware dispatch. Replacing `g4608`'s static stride with dynamic `ctr` recovered 60–80% of the fill penalty on both cards, and one-shot `589824 × 32` CTAs took the rest without `ctr`'s `chunk=8` tail, register pressure, or counter overhead. Shipped defaults (`--fill-blocks 589824` on Ada/Ampere, `--fill-blocks 4608` + `--slab-fill-ahead` on Blackwell) stand; Row 54 is closed.
+3. **New Ampere lead uncovered in the 3060 `apply` column:** on the 28-SM 3060, `g589824` dropped `apply` by −33% (`108.87 → 72.51` `c194`, `53.51 → 35.17` `de222b73`) while `wall − (fill + apply)` jumped from `31.6 → 94.5 ms/q` (`c194`) and `25.7 → 57.4 ms/q` (`de222b73`), whereas `perm` regained ~34 ms/q of overlap (`apply 72.5 → 98.0`, `wall` only `+7.65 ms`). This mirrors finding 149 on the 5070: `g589824`'s 589K zero-tail CTAs saturate all 16 CTA slots/SM and starve equal-priority `TD` on stream 0 (80-SM 4080 SUPER did not starve: `wall − (fill + apply) = 9.6 ms/q`). Putting `TD` on a higher-priority stream than `st_sv` on Ampere/low-SM cards is a cheap future lead.

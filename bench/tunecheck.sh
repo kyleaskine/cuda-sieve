@@ -116,7 +116,7 @@ if [ -z "${FAKE_OLD:-}" ] && [ -n "$pipe" ]; then
 fi
 if [ -n "${FAKE_SFA_ON:-}" ]; then case " $flags " in *" --no-slab-fill-ahead "*) ;; *)
   g=512; for x in $flags; do case $x in --slab-fill-blocks=*) g=${x#*=} ;; esac; done
-  echo "  --slab-fill-ahead: each later slab's side-1 fill beside the previous slab's side-1 apply, $g x 32 at the greatest priority [--slab-fill-blocks]" ;; esac
+  echo "  --slab-fill-ahead: each later slab's side-1 fill beside the previous slab's side-1 apply, and the next q's side-1 transform and slab-0 fill beside this q's last, $g x 32 at the greatest priority [--slab-fill-blocks]" ;; esac
 fi
 case "$flags " in *" --slab-fill-ahead "*) if [ -n "${FAKE_SFA_OFF:-}" ]; then
   echo "  --slab-fill-ahead: off, because this plan has one slab per q"

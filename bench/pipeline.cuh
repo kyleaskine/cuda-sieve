@@ -332,7 +332,10 @@ static void pside_swap_alt(pside_t *S)
  * the slab after it fills into (the previous slab's start, whose TD is done
  * by every issue point), and walk_spare this slab's start, for its TD. At the
  * q boundary the same turn leaves walk_cur, which the next q's k_transform
- * writes, on this slab's output, which nothing reads once the q is over. */
+ * writes, on this slab's output, which nothing reads once the q is over --
+ * except side 1 when the next q's slab 0 was already transformed and filled
+ * across the boundary (slab_fill_ahead_next_q, STATUS row 50): that q's
+ * transform wrote walk_x, so pside_rotate_walk_sfa_q below turns them. */
 static void pside_rotate_walk(pside_t *S)
 {
     uint64_t *const started = S->walk_cur;
@@ -343,6 +346,22 @@ static void pside_rotate_walk(pside_t *S)
     } else {
         S->walk_next = S->walk_spare;
     }
+    S->walk_spare = started;
+}
+
+/* --slab-fill-ahead across a q boundary (STATUS row 50): the next q's
+ * side-1 k_transform wrote into walk_x and its slab-0 ahead fill read
+ * walk_x and wrote into walk_next (this q's dead last-slab output).
+ * Moving into the next q keeps this q's last-slab start (walk_cur) in
+ * walk_spare for its TD, promotes walk_x to walk_cur (next q slab 0's
+ * start, for its TD), keeps walk_next as next q slab 0's output, and
+ * recycles the old walk_spare (previous slab's TD, already complete) into
+ * walk_x for next q slab 1's ahead fill. */
+static void pside_rotate_walk_sfa_q(pside_t *S)
+{
+    uint64_t *const started = S->walk_cur;
+    S->walk_cur   = S->walk_x;
+    S->walk_x     = S->walk_spare;
     S->walk_spare = started;
 }
 
@@ -663,6 +682,33 @@ static int g_warned_td_trunc   = 0;
 #define PIPE_SLAB_SKIP_MAX 1000
 #endif
 
+/* One side's k_transform for the q whose lattice is L, on `st`, between the
+ * timing events e0 and e1: the two counters it adds to (it writes them
+ * unconditionally; NULL is an illegal access), the launch, and a check for
+ * launch-configuration failures. It writes plat, rowrt and the first slab's
+ * walk as given: the side's own for a q prepared in order
+ * (pipe_side_prepare_q), or plat_alt, rowrt_alt and walk_x when side 1's
+ * next q runs ahead across the q boundary (slab_fill_ahead_next_q, STATUS
+ * row 50). The one copy of the launch for both, so a change reaches both. */
+template <bool SLABBED>
+static int pipe_side_transform(pside_t *S, const fb_t *fb, const qlat_t *L,
+                               const bench_cfg_t *cfg, int blocks,
+                               plat_t *plat, uint32_t *rowrt, uint64_t *walk,
+                               cudaEvent_t e0, cudaEvent_t e1, cudaStream_t st)
+{
+    if (CUDA_CHECKED(cudaMemsetAsync(S->d_nproj, 0, 4, st)) ||
+        CUDA_CHECKED(cudaMemsetAsync(S->d_nlost, 0, 8, st)) ||
+        CUDA_CHECKED(cudaEventRecord(e0, st)))
+        return -1;
+    k_transform<SLABBED><<<blocks, cfg->threads, 0, st>>>(S->primes, S->roots, plat, fb->n,
+        cfg->logI, cfg->J, L->a0, L->a1, L->b0, L->b1,
+        S->d_nproj, S->d_nlost, walk, rowrt, S->nrow_fill);
+    if (CUDA_CHECKED(cudaEventRecord(e1, st)) ||
+        CUDA_CHECKED(cudaGetLastError()))
+        return -1;
+    return 0;
+}
+
 /* Per-special-q work that is independent of the slab: transform the small
  * line-sieve tables, set up the norm over the FULL J range, and transform the
  * bucketed factor base once.  In SLABBED mode k_transform also seeds the first
@@ -673,7 +719,7 @@ static int pipe_side_prepare_q(const fb_t *fb, const fb_t *fbs,
                                const bench_cfg_t *cfg, int side, double scale,
                                int blocks, pside_t *S, double *t_host,
                                cudaStream_t st = 0, int quiet_skip = 0,
-                               cudaStream_t stx = 0)
+                               cudaStream_t stx = 0, int skip_transform = 0)
 {
     /* --fill-ahead: the transform runs on its own stream (stx), so the next
      * q's fill can start under this q's apply; the uploads stay on `st`,
@@ -802,6 +848,16 @@ static int pipe_side_prepare_q(const fb_t *fb, const fb_t *fbs,
          *                     before they rewrite the staging
          *                     (pipe_read_transform, prepare_after_next).
          *
+         * Across-q --slab-fill-ahead (STATUS row 50) breaks ev[4] for both
+         * sides: side 1 returns at skip_transform below, before any ev[4]
+         * (its transform already ran on st_sfa, timed by sfa_tr0/sfa_tr1),
+         * and side 0's ev[4] is recorded on st_sfa. Neither follows these
+         * copies, so there ev_up, recorded right after them, is the drain:
+         * pipe_read_transform waits on both sides' ev_up even when it skips
+         * side 1's ev[4] (t1 == NULL), and the end-of-q block waits on them
+         * for a next q prepared and not issued. Those two ev_up waits are
+         * load-bearing for this case; keep them if either path is reshaped.
+         *
          * A new early return added between here and that ev[4] synchronise
          * needs the same treatment, or these must go back to synchronous. */
         PERQ_CK(cudaMemcpyAsync(S->sp, hsp, (size_t)k * sizeof(*hsp),
@@ -923,17 +979,15 @@ static int pipe_side_prepare_q(const fb_t *fb, const fb_t *fbs,
 
     *t_host = host_ms() - h0;
     PERQ_CK(cudaEventRecord(S->ev_up, st));
-    /* k_transform writes these unconditionally; NULL is an illegal access */
+    if (skip_transform) {
+        rc = 0;
+        goto done;
+    }
     /* st is 0 (the legacy default stream) unless --q-pipeline was granted,
      * so the single-queued path issues exactly what it always did. */
-    PERQ_CK(cudaMemsetAsync(S->d_nproj, 0, 4, sx));
-    PERQ_CK(cudaMemsetAsync(S->d_nlost, 0, 8, sx));
-
-    PERQ_CK(cudaEventRecord(S->ev[0], sx));
-    k_transform<SLABBED><<<blocks, cfg->threads, 0, sx>>>(S->primes, S->roots, S->plat, fb->n,
-        cfg->logI, cfg->J, L->a0, L->a1, L->b0, L->b1,
-        S->d_nproj, S->d_nlost, S->walk_cur, S->rowrt, S->nrow_fill);
-    PERQ_CK(cudaEventRecord(S->ev[4], sx));
+    if (pipe_side_transform<SLABBED>(S, fb, L, cfg, blocks, S->plat, S->rowrt,
+                                     S->walk_cur, S->ev[0], S->ev[4], sx))
+        goto done;
     /* NO SYNCHRONIZE HERE. This function used to block on the transform purely
      * to read t_transform, and nothing after that read touches device data --
      * it is cudaGetLastError, an elapsed-time read and five host free()s. The
@@ -945,10 +999,10 @@ static int pipe_side_prepare_q(const fb_t *fb, const fb_t *fbs,
      * under --q-pipeline when the next q is prepared -- by
      * pipe_read_transform, which waits on ev[4] itself.
      *
-     * cudaGetLastError still catches launch-configuration failures, which is
-     * what it was for. An error raised DURING execution now surfaces at the
-     * next sync, inside pipe_side_sieve_join -- normal async CUDA practice. */
-    PERQ_CK(cudaGetLastError());
+     * pipe_side_transform's cudaGetLastError still catches launch-
+     * configuration failures, which is what it was for. An error raised
+     * DURING execution now surfaces at the next sync, inside
+     * pipe_side_sieve_join -- normal async CUDA practice. */
     /* The transform time is NOT produced here any more. ev[0] and ev[4] are
      * left for run_pipeline_impl to subtract after the slab loop, which is
      * the only place they are known to be complete. */
@@ -1492,6 +1546,8 @@ typedef struct {
 #define PIPE_RS_COARSE      8192u
 #define PIPE_RS_COARSE_MIN  (1u << 29)
 #define PIPE_RS_THREADS     512
+#define PIPE_RS_CHUNK       4u
+static_assert(PIPE_RS_THREADS == 512, "k_resieve_scatter_coarse launch_bounds");
 
 /* Words of the coarse filter for nsw summary words at 2^cshift summary words
  * per bit. The one definition behind the filter's sizing, its build
@@ -1518,7 +1574,7 @@ typedef struct {
      * at PIPE_RS_THREADS with that much shared memory, 0 when that instance
      * cannot be resident at all (the plain resieve then runs). NULL when no
      * slab reaches PIPE_RS_COARSE_MIN. */
-    uint32_t *d_coarse;
+    uint32_t *d_coarse, *d_rs_next;
     int rs_cshift, rs_blocks[2];
     uint32_t *d_x;  int64_t *d_a, *d_b;
     uint32_t *d_flags;  unsigned long long *d_ovf;
@@ -1594,7 +1650,7 @@ static void pipe_td_free(pipe_td_t *C)
 {
     cudaFree(C->d_cnt); cudaFree(C->d_gbase); cudaFree(C->d_bsum);
     cudaFree(C->d_sum); cudaFree(C->d_x); cudaFree(C->d_a); cudaFree(C->d_b);
-    cudaFree(C->d_coarse);
+    cudaFree(C->d_coarse); cudaFree(C->d_rs_next);
     cudaFree(C->d_ctr);     /* d_flags, d_nacc, d_ovf point into it */
     cudaFree(C->d_aflag); cudaFree(C->d_aoff); cudaFree(C->d_absum);
     cudaFree(C->d_smhit); cudaFree(C->d_smcnt);
@@ -1737,13 +1793,14 @@ static int pipe_td_init(pipe_td_t *C, const fb_t *fbs1, const fb_t *fbs0,
         while (pipe_rs_ncoarse(C->nsumword, C->rs_cshift) > PIPE_RS_COARSE)
             C->rs_cshift++;
         CK(cudaMalloc(&C->d_coarse, (size_t)PIPE_RS_COARSE * 4));
+        CK(cudaMalloc(&C->d_rs_next, 4));
         CK(cudaGetDevice(&dev));
         CK(cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, dev));
         CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nbk,
-               k_resieve_scatter<4, false, true>, PIPE_RS_THREADS, PIPE_RS_COARSE * 4));
+               k_resieve_scatter_coarse<4, false>, PIPE_RS_THREADS, PIPE_RS_COARSE * 4));
         C->rs_blocks[0] = nbk > 0 ? nsm * nbk : 0;
         CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nbk,
-               k_resieve_scatter<4, true, true>, PIPE_RS_THREADS, PIPE_RS_COARSE * 4));
+               k_resieve_scatter_coarse<4, true>, PIPE_RS_THREADS, PIPE_RS_COARSE * 4));
         C->rs_blocks[1] = nbk > 0 ? nsm * nbk : 0;
     }
     CK(cudaMalloc(&C->d_ctr, sizeof(td_ctr_t)));
@@ -2209,16 +2266,17 @@ static int pipe_td_perq(pipe_td_t *C, const qlat_t *L, const bench_cfg_t *cfg,
                 C->d_sum, d_two, C->d_gbase, C->d_plist[side], C->d_pcnt[side],
                 PIPE_K, C->d_ovf, 6, j_base);
         }
-        if (walk && S[side]->nfb > nr && coarse)
-            k_resieve_scatter<4, SLABBED, true><<<C->rs_blocks[SLABBED ? 1 : 0],
-                                                  PIPE_RS_THREADS, (size_t)ncw * 4>>>(
+        if (walk && S[side]->nfb > nr && coarse) {
+            CK(cudaMemsetAsync(C->d_rs_next, 0, 4));
+            k_resieve_scatter_coarse<4, SLABBED><<<C->rs_blocks[SLABBED ? 1 : 0],
+                                                   PIPE_RS_THREADS, (size_t)ncw * 4>>>(
                 S[side]->plat + nr, S[side]->primes + nr, NULL,
                 S[side]->nfb - nr, xmax, cfg->logI,
                 C->d_sum, d_two, C->d_gbase, C->d_plist[side], C->d_pcnt[side],
                 PIPE_K, C->d_ovf, 6,
                 SLABBED ? S[side]->walk_cur + nr : NULL,
-                C->d_coarse, ncw, C->rs_cshift);
-        else if (walk && S[side]->nfb > nr)
+                C->d_coarse, ncw, C->rs_cshift, C->d_rs_next, PIPE_RS_CHUNK);
+        } else if (walk && S[side]->nfb > nr)
             k_resieve_scatter<4, SLABBED><<<blocks, threads>>>(
                 S[side]->plat + nr, S[side]->primes + nr, NULL,
                 S[side]->nfb - nr, xmax, cfg->logI,
@@ -2654,13 +2712,15 @@ static int pipe_read_transform(const pside_t *S1, const pside_t *S0,
                                float *t1, float *t0)
 {
     /* ev_up too: the caller is about to rewrite the pinned staging those
-     * uploads read, and under --fill-ahead ev[4] no longer follows them. */
-    if (CUDA_CHECKED(cudaEventSynchronize(S1->ev[4])) ||
+     * uploads read, and under --fill-ahead (or across-q --slab-fill-ahead)
+     * ev[4] no longer follows them. When t1 is NULL, side 1's transform ran
+     * on st_sfa and was already timed via sfa_tr0/sfa_tr1. */
+    if ((t1 && CUDA_CHECKED(cudaEventSynchronize(S1->ev[4]))) ||
         CUDA_CHECKED(cudaEventSynchronize(S0->ev[4])) ||
         CUDA_CHECKED(cudaEventSynchronize(S1->ev_up)) ||
         CUDA_CHECKED(cudaEventSynchronize(S0->ev_up)))
         return -1;
-    *t1 = time_kernel(S1->ev[0], S1->ev[4]);
+    if (t1) *t1 = time_kernel(S1->ev[0], S1->ev[4]);
     *t0 = time_kernel(S0->ev[0], S0->ev[4]);
     return 0;
 }
@@ -2791,6 +2851,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
     uint32_t *d_cursor_fa = NULL, *d_overflow_fa = NULL;
     pbkt_t ws[2];
     cudaEvent_t fa_t0[2] = { NULL, NULL }, fa_t1[2] = { NULL, NULL };
+    cudaEvent_t sfa_tr0 = NULL, sfa_tr1 = NULL;
     cudaEvent_t ws_free[2] = { NULL, NULL };
     int cur_ws = 1, spec_fa = -1, spec_tset = 0, last_set = 0;
     qlat_t spec_L;
@@ -3564,6 +3625,8 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                 e = cudaEventCreate(&fa_t0[w]);
                 if (e == cudaSuccess) e = cudaEventCreate(&fa_t1[w]);
             }
+            if (e == cudaSuccess) e = cudaEventCreate(&sfa_tr0);
+            if (e == cudaSuccess) e = cudaEventCreate(&sfa_tr1);
             if (e != cudaSuccess) {
                 cudaGetLastError();
                 cudaFree(d_bucket_fa);   d_bucket_fa = NULL;
@@ -3575,6 +3638,8 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                     if (fa_t0[w]) { cudaEventDestroy(fa_t0[w]); fa_t0[w] = NULL; }
                     if (fa_t1[w]) { cudaEventDestroy(fa_t1[w]); fa_t1[w] = NULL; }
                 }
+                if (sfa_tr0) { cudaEventDestroy(sfa_tr0); sfa_tr0 = NULL; }
+                if (sfa_tr1) { cudaEventDestroy(sfa_tr1); sfa_tr1 = NULL; }
                 snprintf(why, sizeof why, "allocating it failed (%s)",
                          cudaGetErrorString(e));
             }
@@ -3591,7 +3656,9 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                          SLAB_FILL_DEFAULT_SMS / 2) / SLAB_FILL_DEFAULT_SMS);
             if (sfa_blocks < 1) sfa_blocks = 1;
             printf("  --slab-fill-ahead: each later slab's side-1 fill beside the"
-                   " previous slab's side-1 apply, %d x %d at the greatest"
+                   " previous slab's side-1 apply, and the next q's side-1"
+                   " transform and slab-0 fill beside this q's last,"
+                   " %d x %d at the greatest"
                    " priority%s; a second bucket array and a fourth side-1"
                    " walk-cursor buffer (%.2f GB)%s\n", sfa_blocks,
                    FILL_THREADS_DEFAULT,
@@ -3889,6 +3956,8 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
      * previous q -- is prepared again by the loop top, which only then warns
      * and counts a skip. */
     int spec_have = 0, spec_issued = 0, spec_qr = 0;
+    int sfa_pre = 0;       /* --slab-fill-ahead: next q pulled + side-1 pre-transformed & slab-0 ahead-filled */
+    int spec_sfa_tr = 0;   /* spec q's side-1 transform was timed on sfa_tr0..sfa_tr1 */
     qsel_t spec_raw = {};
     double spec_th1 = 0, spec_th0 = 0;
     /* Row 53: per-slab-index side-1 survivor density (survivors/row) for
@@ -3940,16 +4009,19 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
      * unfittable is enough to pass over the q, and running side 0 after side
      * 1 failed would launch work against a sticky error and blame side 0. */
     auto prepare_sides = [&](const qlat_t *L, double *h1, double *h0,
-                             int quiet_skip) -> int {
+                             int quiet_skip, int skip_s1_tr = 0,
+                             cudaStream_t stx0 = 0) -> int {
         /* --fill-ahead: the transforms on st_fa, so the fill behind them
          * need not wait for this q's apply on st_sv */
         const int p1 = pipe_side_prepare_q<SLABBED>(fb1, fbs1, L, POLY, cfg, 1,
                                                     cfg->scale, blocks, &S1, h1,
-                                                    st_sv, quiet_skip, st_fa);
+                                                    st_sv, quiet_skip, st_fa,
+                                                    skip_s1_tr);
         if (p1 != 0) return p1;
         return pipe_side_prepare_q<SLABBED>(fb0, fbs0, L, POLY, cfg, 0,
                                             cfg->scale0, blocks, &S0, h0,
-                                            st_sv, quiet_skip, st_fa);
+                                            st_sv, quiet_skip,
+                                            stx0 ? stx0 : st_fa);
     };
     /* One side's sieve issue for one slab. Side 0 is gated on side 1's bitmap
      * when the gate is on, which it never is under --fill-concurrent. `part`
@@ -3988,9 +4060,12 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
      * holds because the workspace's last reader, slab s-1's record scan, is
      * on st_sv ahead of it, which holds because the early side-1 apply that
      * moves the scan to st_rs (early1) needs --fill-ahead, never granted with
-     * this. Building the q boundary means a workspace-free event of its own
-     * (as ws_free is for --fill-ahead), and one helper for both ahead fills
-     * (STATUS row 50; the code review of 2026-11-14). */
+     * this. The q boundary (slab_fill_ahead_next_q below, STATUS row 50)
+     * needs no event of its own for the same reason: its fill goes into
+     * ws[sv_ws ^ 1], slab nslab - 2's, whose last reader, that slab's record
+     * scan, is on st_sv ahead of the S1.ev[2] it waits on (recorded just
+     * before slab nslab - 1's side-1 apply). The two stay separate lambdas
+     * around one issue call: they differ in the q, plattice and cursors. */
     auto slab_fill_ahead = [&](uint32_t sl) -> int {
         const int w = sv_ws ^ 1;
         pbkt_t b = ws[w];
@@ -4004,6 +4079,67 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                 &b, sfa_blocks, FILL_THREADS_DEFAULT, &Sx, NULL, NULL, &p);
         if (!r) { sfa_next = w; sfa_qseq = sv_qseq; sfa_slab = sl; }
         return r;
+    };
+    /* --slab-fill-ahead across the q boundary (STATUS row 50): called at
+     * slab = nslab - 2's issue point, right after issuing slab nslab - 1 on
+     * st_sv (which recorded S1.ev[2] immediately before slab nslab - 1's
+     * side-1 apply and after slab nslab - 2's record scan). Pulls next_qi
+     * once into spec_raw; if valid, waits on S1.ev[2] (so slab nslab - 2's
+     * intersect/rscan are untouched and slab nslab - 1's apply reaches the
+     * card first), runs side-1 k_transform into S1.plat_alt / S1.rowrt_alt /
+     * S1.walk_x on st_sfa, then launches its slab-0 side-1 ahead fill into
+     * workspace sv_ws ^ 1 and S1.walk_next (this q's dead last-slab output).
+     * Zero extra VRAM. */
+    auto slab_fill_ahead_next_q = [&](uint32_t next_qi) -> int {
+        spec_have = 1; spec_issued = 0; spec_sfa_tr = 0;
+        spec_th1 = spec_th0 = 0; spec_fa = -1;
+        sfa_pre = 0;
+        wd_phase("q.select_next");
+        spec_qr = pull_q(next_qi, &spec_raw);
+        if (spec_qr != 1) return 0;
+        qsel_t vq = spec_raw;
+        if (qsel_validate(&vq, POLY, cfg->sq_side) != QSEL_VALID) return 0;
+        qlat_build(&spec_L, vq.q, vq.rho, POLY->skew);
+        /* The watchdog names the q being worked on, as prepare_next_q has
+         * it: the next one while its transform and fill are issued. The
+         * caller names this q again afterwards, on every return. */
+        wd_q((unsigned long long)vq.q, (unsigned long long)vq.rho,
+             (unsigned long long)nqdone);
+        wd_phase("q.fill_ahead_next");
+        /* Two owners, both done by this issue point (the etd wait is belt
+         * and braces). S1.plat_alt and S1.rowrt_alt hold the PREVIOUS q's
+         * transform for any nslab (pside_swap_alt at its boundary), read
+         * last by that q's last-slab TD and resieve. S1.walk_x, after this
+         * issue point's turn, is the start of slab nslab - 3 of this q
+         * (nslab >= 3), read by its TD, or for nslab == 2 the previous q's
+         * last-slab start, read by that q's TD. */
+        if (!pipe_event_done(etd) &&
+            CUDA_CHECKED(cudaStreamWaitEvent(st_sfa, etd, 0)))
+            return -1;
+        if (CUDA_CHECKED(cudaStreamWaitEvent(st_sfa, S1.ev[2], 0)) ||
+            pipe_side_transform<SLABBED>(&S1, fb1, &spec_L, cfg, blocks,
+                                         S1.plat_alt, S1.rowrt_alt, S1.walk_x,
+                                         sfa_tr0, sfa_tr1, st_sfa))
+            return -1;
+        const int w = sv_ws ^ 1;
+        pbkt_t b = ws[w];
+        b.stream = st_sfa;
+        pside_t Sx = S1;
+        Sx.plat      = S1.plat_alt;
+        Sx.rowrt     = S1.rowrt_alt;
+        Sx.walk_cur  = S1.walk_x;
+        Sx.walk_next = S1.walk_next;
+        Sx.ev[4]     = sfa_tr1;
+        const pipe_part_t p = { PIPE_PART_FILL, NULL, fa_t0[w], fa_t1[w] };
+        if (pipe_side_sieve_issue<SLABBED>(fb1, cfg, 1,
+                I * slab_rows_at(slab_plan, cfg->J, 0u), slab_jbase_at(slab_plan, 0u),
+                &b, sfa_blocks, FILL_THREADS_DEFAULT, &Sx, NULL, NULL, &p))
+            return -1;
+        sfa_next = w;
+        sfa_qseq = sv_qseq + 1;
+        sfa_slab = 0u;
+        sfa_pre  = 1;
+        return 0;
     };
     /* Side 1 of slab sl on st_sv. Under --slab-fill-ahead: into the next
      * workspace in turn, only its apply when its fill ran ahead (waiting on
@@ -4149,7 +4285,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         const int want_host = !cfg->cofactor || fc;
 
         wd_phase("q.select");
-        int pre_issued = 0, ts_read = 0, qr;
+        int pre_issued = 0, ts_read = 0, ts1_read = 0, q_sfa_tr = 0, qr;
         /* --fill-ahead: this q's workspace, the one a q issued ahead was
          * issued into; q_fa says its side-1 fill ran ahead there */
         int q_fa = -1, q_tset = 0;
@@ -4168,7 +4304,9 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
             pre_issued = spec_issued;
             if (pre_issued) {
                 th1 = spec_th1; th0 = spec_th0; q_fa = spec_fa; q_tset = spec_tset;
+                q_sfa_tr = spec_sfa_tr;
             }
+            spec_sfa_tr = 0;
             if (spec2.have) {
                 spec2.have = 0;
                 spec_have = 1; spec_issued = 0;
@@ -4522,9 +4660,11 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
              * the loop top. next_ready says it is prepared and may be issued.
              * Shared by both call sites so the two cannot drift. */
             ptd_side_t tdS1 = {}, tdS0 = {};
-            auto prepare_next_q = [&]() -> int {
-                if (pipe_read_transform(&S1, &S0, &ts1[0], &ts0[0])) return -1;
+            auto prepare_next_q = [&](int defer_td_tables = 0) -> int {
+                if (pipe_read_transform(&S1, &S0, ts1_read ? NULL : &ts1[0], &ts0[0])) return -1;
                 ts_read = 1;
+                const int pre = sfa_pre;
+                sfa_pre = 0;
                 /* --fill-ahead: the next set in turn instead of the other of
                  * two */
                 if (fa) {
@@ -4536,35 +4676,57 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                 }
                 /* Slabbed: the next q's k_transform writes walk_cur, which
                  * this last slab's TD still reads; turn the cursors as for a
-                 * next slab. The new walk_cur is this slab's output, which
-                 * nothing needs once the q is over. */
+                 * next slab. Under across-q --slab-fill-ahead (pre), side 1's
+                 * transform already wrote walk_x and its slab-0 ahead fill
+                 * wrote walk_next, so promote walk_x -> walk_cur and preserve
+                 * walk_next while keeping this slab's start in walk_spare. */
                 if (SLABBED) {
-                    pside_rotate_walk(&S1);
+                    if (pre) pside_rotate_walk_sfa_q(&S1);
+                    else     pside_rotate_walk(&S1);
                     pside_rotate_walk(&S0);
                 }
-                spec_have = 1; spec_issued = 0;
+                spec_issued = 0; spec_sfa_tr = 0;
                 spec_th1 = spec_th0 = 0;
                 spec_fa = -1;
-                wd_phase("q.select_next");
-                spec_qr = pull_q(qi + 1, &spec_raw);
+                if (!spec_have) {
+                    spec_have = 1;
+                    wd_phase("q.select_next");
+                    spec_qr = pull_q(qi + 1, &spec_raw);
+                }
                 if (spec_qr == 1) {
                     qsel_t vq = spec_raw;
                     if (qsel_validate(&vq, POLY, cfg->sq_side) == QSEL_VALID) {
                         qlat_t Ln;
-                        qlat_build(&Ln, vq.q, vq.rho, POLY->skew);
-                        spec_L = Ln;
+                        if (pre) {
+                            Ln = spec_L;
+                        } else {
+                            qlat_build(&Ln, vq.q, vq.rho, POLY->skew);
+                            spec_L = Ln;
+                        }
                         next_wq = vq.q; next_wrho = vq.rho;
                         /* The watchdog names the q being worked on: the next
                          * one while it is prepared, this one again after. */
                         wd_q((unsigned long long)vq.q, (unsigned long long)vq.rho,
                              (unsigned long long)nqdone);
                         wd_phase("q.prepare_next");
+                        /* Under across-q --slab-fill-ahead, side 0's k_transform
+                         * runs on st_sfa beside side 1's slab-0 apply instead of
+                         * serialising ahead of it on st_sv. Wait for this slab's
+                         * side-0 fill (S0.ev[2]) first so its dead output cursor
+                         * (now S0.walk_cur) is free. */
+                        cudaStream_t stx0 = 0;
+                        if (pre) {
+                            if (!pipe_event_done(S0.ev[2]) &&
+                                CUDA_CHECKED(cudaStreamWaitEvent(st_sfa, S0.ev[2], 0)))
+                                return -1;
+                            stx0 = st_sfa;
+                        }
                         /* Silent here, and the setup print is left as the
                          * single-queued run leaves it: a q prepared ahead is
                          * not yet a q the band has reached. */
                         const int nv = norm_verbose;
                         norm_verbose = 0;
-                        const int pn = prepare_sides(&Ln, &spec_th1, &spec_th0, 1);
+                        const int pn = prepare_sides(&Ln, &spec_th1, &spec_th0, 1, pre, stx0);
                         norm_verbose = nv;
                         /* Its small-prime TD tables too, so its loop top only
                          * swaps them in (pipe_td_take_next). */
@@ -4574,7 +4736,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                         if (pn == 0 && fa && !pf) spec_fa = cur_ws ^ 1;
                         /* the fill's issue named itself; the tables are not it */
                         wd_phase("q.prepare_next");
-                        const int pt = pn == 0 && !pf
+                        const int pt = (pn == 0 && !pf && !defer_td_tables)
                             ? pipe_td_prepare_next(&C, fbs1, fbs0, &Ln, cfg, &tm, st_sv)
                             : 0;
                         wd_q((unsigned long long)cur->q, (unsigned long long)cur->rho,
@@ -4583,6 +4745,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                         /* A skip is not issued: the loop top prepares the q
                          * again, warns and counts it if it gets that far. */
                         next_ready = pn == 0;
+                        if (next_ready && pre) spec_sfa_tr = 1;
                     }
                     /* An invalid q is not issued; the loop top validates it
                      * again and fails there, exactly as it would have. */
@@ -4719,15 +4882,20 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                 const double h0 = host_ms();
                 int r = 0;
                 if (deferred) {
+                    const int defer_td = sfa;
                     next_prepared = 1;
-                    r = prepare_next_q();
+                    r = prepare_next_q(defer_td);
                     if (!r && next_ready && !g_pipe_stop) {
                         wd_q(next_wq, next_wrho, (unsigned long long)nqdone);
                         wd_phase("q.issue_next");
                         r = issue_ahead(0);
+                        if (!r) { spec_issued = 1; n_ahead_q++; n_ahead_td++; }
+                        if (!r && defer_td) {
+                            wd_phase("q.prepare_next");
+                            r = pipe_td_prepare_next(&C, fbs1, fbs0, &spec_L, cfg, &tm, 0);
+                        }
                         wd_q((unsigned long long)cur->q, (unsigned long long)cur->rho,
                              (unsigned long long)nqdone);
-                        if (!r) { spec_issued = 1; n_ahead_q++; n_ahead_td++; }
                     }
                 }
                 /* --fill-ahead: and the q after next, behind it */
@@ -4769,6 +4937,14 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                 if (sv1 >= 0 && sv_sfa >= 0) {
                     sfa1 = (float)time_kernel(fa_t0[sv_sfa], fa_t1[sv_sfa]);
                     sfa_used = 1;
+                }
+                if (sv1 >= 0 && q_sfa_tr && slab == 0) {
+                    if (CUDA_CHECKED(cudaEventSynchronize(sfa_tr1))) {
+                        cudaStreamSynchronize(st_sv);
+                        rc = -1; break;
+                    }
+                    ts1[0] = time_kernel(sfa_tr0, sfa_tr1);
+                    ts1_read = 1;
                 }
                 /* Side 1 failing hard is not a reason to call into a sticky
                  * error again and have it blamed on side 0. Drain the stream
@@ -4882,6 +5058,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                  * slab's apply, may still be writing a workspace and a cursor
                  * buffer that the next q's preparation and fill reuse, on
                  * other streams. Rare: wait it out. */
+                sfa_pre = 0;
                 if (sfa_next >= 0) {
                     const int w = sfa_next;
                     sfa_next = -1;
@@ -5118,6 +5295,29 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                 if (issue_behind_isect(slab + 1, 3)) { rc = -1; break; }
                 ahead = 1;
                 n_ahead_slab++;
+                if (sfa && slab + 2 == slab_plan->nslab && !g_pipe_stop &&
+                    !count_limit_before(qi + 1, nqdone + 1)) {
+                    const int fr = slab_fill_ahead_next_q(qi + 1);
+                    wd_q((unsigned long long)cur->q, (unsigned long long)cur->rho,
+                         (unsigned long long)nqdone);
+                    if (fr) {
+                        /* As issue_behind_isect reports it: this slab's
+                         * intersection and record scan and the next slab's
+                         * sieve are queued ahead, so a fault in any of them
+                         * can surface in the next q's calls. */
+                        cudaError_t e = cudaStreamSynchronize(st_sv);
+                        const cudaError_t ef = cudaStreamSynchronize(st_sfa);
+                        if (e == cudaSuccess) e = ef;
+                        fprintf(stderr, "  q=%llu slab %u: the error above surfaced"
+                                " while issuing the next q's side-1 transform and"
+                                " slab-0 fill ahead, with this slab's intersection"
+                                " and slab %u's sieve still running (%s); any of"
+                                " them may be its source\n",
+                                (unsigned long long)cur->q, slab, slab + 1,
+                                cudaGetErrorString(e));
+                        rc = -1; break;
+                    }
+                }
             } else if (qpipe && next_prepared) {
                 /* The next q, after this q's last slab, prepared before its
                  * join (views_and_prep). Issued only if the stop flag is still
@@ -5456,6 +5656,15 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
          * wait for it. This is the fourth drain pipe_side_prepare_q's
          * comment lists. (Finding 114's review: the soft-skip case is not
          * reachable by any gate, as degradecheck.sh explains.) */
+        if (sfa_pre) {
+            sfa_pre = 0;
+            if (sfa_next >= 0) {
+                const int w = sfa_next;
+                sfa_next = -1;
+                if (CUDA_CHECKED(cudaEventSynchronize(fa_t1[w])) && !rc)
+                    rc = -1;
+            }
+        }
         if (next_prepared && !spec_issued) {
             /* ev_up for the uploads under --fill-ahead, where ev[4] no longer
              * follows them, and the ahead fill, whose workspace the loop
@@ -5466,6 +5675,11 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
             if (e0 == cudaSuccess) e0 = cudaEventSynchronize(S0.ev_up);
             if (e1 == cudaSuccess && spec_fa >= 0)
                 e1 = cudaEventSynchronize(fa_t1[spec_fa]);
+            if (sfa_next >= 0) {
+                const int w = sfa_next;
+                sfa_next = -1;
+                if (e1 == cudaSuccess) e1 = cudaEventSynchronize(fa_t1[w]);
+            }
             /* --fill-ahead: pside_t may point at another set by now */
             if (fa && e1 == cudaSuccess) e1 = cudaEventSynchronize(S1.xev4[spec_tset]);
             if (fa && e0 == cudaSuccess) e0 = cudaEventSynchronize(S0.xev4[spec_tset]);
@@ -5534,7 +5748,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
             }
             ts1[0] = time_kernel(S1.xev0[q_tset], S1.xev4[q_tset]);
             ts0[0] = time_kernel(S0.xev0[q_tset], S0.xev4[q_tset]);
-        } else if (!ts_read && pipe_read_transform(&S1, &S0, &ts1[0], &ts0[0])) {
+        } else if (!ts_read && pipe_read_transform(&S1, &S0, ts1_read ? NULL : &ts1[0], &ts0[0])) {
             rc = -1; goto done;
         }
         /* This is the original pre-slabbing invariant: an entire special-q
@@ -6571,6 +6785,8 @@ done:
         if (fa_t1[w]) cudaEventDestroy(fa_t1[w]);
         if (ws_free[w]) cudaEventDestroy(ws_free[w]);
     }
+    if (sfa_tr0) cudaEventDestroy(sfa_tr0);
+    if (sfa_tr1) cudaEventDestroy(sfa_tr1);
     cudaFree(d_bucket_c); cudaFree(d_cursor_c); cudaFree(d_overflow_c);
     if (st_side[0]) cudaStreamDestroy(st_side[0]);
     if (st_side[1]) cudaStreamDestroy(st_side[1]);
