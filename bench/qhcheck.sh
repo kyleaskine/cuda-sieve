@@ -102,7 +102,8 @@ done
 # One case: name build least-after drained args... Least-after is how many
 # slabs the pipelined run must have enqueued after the host's count (the
 # first q's, which validation keeps off the pass ahead, is one); drained=1
-# requires the growth branch's line.
+# requires the growth branch's line, drained=2 requires the deferred-E14
+# multi-slab growth recovery branch's line specifically.
 pair() {
     name=$1; B=$QHDIR/$2/bench/bench; ma=$3; dr=$4; shift 4
     ncase=$((ncase+1))
@@ -126,17 +127,19 @@ pair() {
     [ "$paf" -ge "$ma" ] 2>/dev/null ||
         fail "$name: the pipelined run enqueued $paf slab(s) after the count, want >= $ma"
     [ "$sin" = 0 ] || fail "$name: the --no-q-pipeline run enqueued $sin slab(s) in TD"
-    if [ "$dr" = 1 ]; then
-        k=$(grep -c 'tb_cc: speculative record pass drained' "$O/$name.pl.out")
-        if [ "$k" -ge 1 ]; then echo "     drained for growth $k time(s)"
-        else fail "$name: the pass ahead was never drained for growth"; fi
+    if [ "$dr" -ge 1 ]; then
+        pat='tb_cc: speculative record pass drained'
+        [ "$dr" = 2 ] && pat='tb_cc: speculative record pass drained (deferred E14)'
+        k=$(grep -Fc "$pat" "$O/$name.pl.out")
+        if [ "$k" -ge 1 ]; then echo "     drained for growth $k time(s)$( [ "$dr" = 2 ] && echo ' (deferred E14)' )"
+        else fail "$name: expected growth drain ($pat) never fired"; fi
     fi
 }
 skip() { echo "   SKIP $1: $2"; nskip=$((nskip+1)); }
 
 C143="--poly ../oracle/c143.job --region 13 --maxbits 13 --sq-side 1 --lambda0 1.905 --lambda1 1.94 --qrange 2200000: --logI 13 --J 8192"
 C183="--poly ../oracle/input.job --fb1 ../oracle/c183.fb1 --logI 15 --qrange 130000000: --nq 20"
-C194="--poly ../oracle/c194.job --fb1 ../oracle/c194.roots1.m16 --logI 16 --J 32768 --qrange 80000023: --slab-j 4095 --nq 3"
+C194="--poly ../oracle/c194.job --fb1 ../oracle/c194.roots1.m16 --logI 16 --J 32768 --qrange 80000023: --slab-j 4095"
 C135="--poly $C135_JOB --fb1 $C135_FB1 --logI 13 --J 4096 --region 13 --maxbits 13 --sq-side 1 --lambda0 1.89 --lambda1 1.94 --qrange 7000000: --nq 300"
 NFS="--poly $NFS_JOB --fb1 $NFS_FB1 --sq-side 1 --logI 16 --J 32768 --qrange 297000000: --nq 10"
 have_c135=0; [ -f "$C135_JOB" ] && [ -f "$C135_FB1" ] && have_c135=1
@@ -145,7 +148,7 @@ have_nfs=0;  [ -f "$NFS_JOB" ] && [ -f "$NFS_FB1" ] && have_nfs=1
 echo "full-size queue"
 pair c143 qh 1 0 $C143 --nq 100
 pair c183 qh 1 0 $C183
-pair c194 qh 1 0 $C194
+pair c194 qh 1 0 $C194 --nq 3
 if [ $have_c135 = 1 ]; then pair c135 qh 1 0 $C135; else skip c135 "no $C135_JOB / $C135_FB1"; fi
 if [ $have_nfs = 1 ];  then pair nfs qh 1 0 $NFS;   else skip nfs "no $NFS_JOB / $NFS_FB1"; fi
 
@@ -169,6 +172,7 @@ if [ $have_c135 = 1 ]; then pair c135.qf qf 2 0 $C135; else skip c135.qf "no c13
 
 echo "candidate list grown under the pass ahead"
 pair c143.cc cc 1 1 $C143 --nq 100 --no-td-verify
+pair c194.cc cc 1 2 $C194 --nq 3 --no-td-verify
 if [ $have_c135 = 1 ]; then pair c135.cc cc 1 1 $C135 --no-td-verify; else skip c135.cc "no c135 job"; fi
 ncase=$((ncase+1))
 compute-sanitizer --tool memcheck --error-exitcode 9 "$QHDIR/cc/bench/bench" --pipeline --cofactor \
@@ -178,6 +182,15 @@ if grep -q "ERROR SUMMARY: 0 errors" "$O/c143.cc.mc.out" &&
     echo "   c143.cc.mc: 0 errors under memcheck, drained for growth"
 else
     fail "c143.cc.mc: memcheck errors, or the pass ahead was never drained"
+fi
+ncase=$((ncase+1))
+compute-sanitizer --tool memcheck --error-exitcode 9 "$QHDIR/cc/bench/bench" --pipeline --cofactor \
+    $C194 --nq 1 --no-td-verify > "$O/c194.cc.mc.out" 2>&1 || fail "c194.cc.mc: memcheck run exited $?"
+if grep -q "ERROR SUMMARY: 0 errors" "$O/c194.cc.mc.out" &&
+   grep -Fq 'tb_cc: speculative record pass drained (deferred E14)' "$O/c194.cc.mc.out"; then
+    echo "   c194.cc.mc: 0 errors under memcheck, drained for growth (deferred E14)"
+else
+    fail "c194.cc.mc: memcheck errors, or deferred E14 growth recovery never fired"
 fi
 
 echo "enqueue one short (the hash must differ)"

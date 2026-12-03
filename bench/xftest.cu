@@ -202,11 +202,133 @@ static void run_fast()
     }
 }
 
+/* Host 8-way interleaved Montgomery batch transform directly against
+ * pl_transform_enc:
+ *   1a. Sorted affine-only odd moduli 3..255 (primes, odd prime powers and
+ *       composites, so every window-aligned 8-lane group exercises the 8-way
+ *       Montgomery path and per-lane fallback, including coefficients past 2^32).
+ *   1b. Mixed moduli 2..256 (even + odd, affine + projective, tail n % 8 != 0,
+ *       pre_qinv == NULL).
+ *   2.  Large affine-only odd moduli sorted by bit length 3..31 (exercising
+ *       the 8-way loop at every window size) with coefficients clamped to
+ *       pl_transform_enc's int64 domain (q * |c| < 4e18, zero UB). */
+static void run_batch8()
+{
+    uint64_t rng = 0x517cc1b727220a95ull;
+    auto rnd = [&]() -> uint64_t {
+        rng += 0x9e3779b97f4a7c15ull;
+        uint64_t z = rng;
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+        return z ^ (z >> 31);
+    };
+    long nbad = 0, ncase = 0;
+    auto verify_batch = [&](const std::vector<uint32_t> &ps,
+                            const std::vector<uint32_t> &rs,
+                            const uint32_t *qinv,
+                            int64_t a0, int64_t a1, int64_t b0, int64_t b1) {
+        const uint32_t n = (uint32_t)ps.size();
+        std::vector<uint32_t> om(n), ort(n), og(n);
+        pl_transform_batch8(ps.data(), rs.data(), qinv, n,
+                            a0, a1, b0, b1, om.data(), ort.data(), og.data());
+        for (uint32_t i = 0; i < n; i++) {
+            uint32_t ert = 0, eg = 0;
+            const uint32_t em = pl_transform_enc(ps[i], rs[i], a0, a1, b0, b1, &ert, &eg);
+            ncase++;
+            if (om[i] != em || ort[i] != ert || og[i] != eg) nbad++;
+        }
+    };
+
+    /* 1a. Affine-only sorted odd moduli 3..255 (hits 8-way Montgomery on every
+     *     small bit-length window, including odd prime powers 9, 25, 27, ...) */
+    {
+        std::vector<uint32_t> ps, rs, qi;
+        for (uint32_t q = 3u; q <= 255u; q += 2u) {
+            for (int k = 0; k < 5; k++) {
+                uint32_t r = (k == 0) ? 0u : (k == 1) ? q - 1u :
+                             (uint32_t)(rnd() % q);
+                ps.push_back(q);
+                rs.push_back(r);
+                qi.push_back(pl_qinv32(q));
+            }
+        }
+        /* 127 * 5 = 635 entries (635 % 8 == 3) */
+        const int64_t lats[][4] = {
+            { 17, -23, 31, -41 },
+            { -1000003, 999983, -54321, 12345 },
+            { 0, 1, -1, 0 },
+            { (1ll << 32) - 1, -(1ll << 32) + 1, 7, -11 },
+            { (1ll << 32) + 5, -9, 13, -(1ll << 33) }
+        };
+        for (auto &L : lats) {
+            verify_batch(ps, rs, qi.data(), L[0], L[1], L[2], L[3]);
+            verify_batch(ps, rs, nullptr, L[0], L[1], L[2], L[3]);
+        }
+    }
+
+    /* 1b. Mixed moduli 2..256 (even/odd/powers, affine + projective fallback) */
+    {
+        std::vector<uint32_t> ps, rs, qi;
+        for (uint32_t q = 2; q <= 256; q++) {
+            for (int k = 0; k < 5; k++) {
+                uint32_t r = (k == 0) ? 0u : (k == 1) ? q - 1u :
+                             (k == 2) ? q : (k == 3) ? q + (q > 1 ? 1u : 0u) :
+                             (uint32_t)(rnd() % (2u * q));
+                ps.push_back(q);
+                rs.push_back(r);
+                qi.push_back(pl_qinv32(q));
+            }
+        }
+        const int64_t lats[][4] = {
+            { 17, -23, 31, -41 },
+            { (1ll << 32) - 1, -(1ll << 32) + 1, 7, -11 },
+            { (1ll << 32) + 5, -9, 13, -(1ll << 33) }
+        };
+        for (auto &L : lats) {
+            verify_batch(ps, rs, qi.data(), L[0], L[1], L[2], L[3]);
+            verify_batch(ps, rs, nullptr, L[0], L[1], L[2], L[3]);
+        }
+    }
+
+    /* 2. Large odd moduli sorted by bit length (exercises 8-way loop at every
+     *    window size 3..31, with coefficients clamped to q*|c| < 4e18) */
+    {
+        std::vector<uint32_t> ps, rs, qi;
+        for (int bits = 3; bits <= 31; bits++) {
+            const uint32_t lo = 1u << (bits - 1);
+            const uint32_t mask = (bits == 31) ? 0x7fffffffu : ((1u << bits) - 1u);
+            for (int j = 0; j < 64; j++) {
+                uint32_t q = ((uint32_t)rnd() & mask) | lo | 1u;
+                if (q < 3u) q = 3u;
+                /* 6 of every 8 groups are purely affine so 8-way Montgomery
+                 * runs; group 7 carries one projective root for mixed fallback. */
+                uint32_t r = (j == 60) ? q : (uint32_t)(rnd() % q);
+                ps.push_back(q);
+                rs.push_back(r);
+                qi.push_back(pl_qinv32(q));
+            }
+        }
+        /* Drop 3 elements so tail loop also runs */
+        ps.resize(ps.size() - 3); rs.resize(rs.size() - 3); qi.resize(qi.size() - 3);
+        /* Max q < 2^31, so |c| < 2^31 keeps q * |c| < 2^62 < INT64_MAX/2 */
+        for (int t = 0; t < 12; t++) {
+            const uint64_t lim = (t < 6) ? (1ull << 20) : ((1ull << 31) - 1ull);
+            auto rc = [&]() -> int64_t {
+                int64_t v = (int64_t)(rnd() % lim);
+                return (rnd() & 1) ? -v : v;
+            };
+            verify_batch(ps, rs, qi.data(), rc(), rc(), rc(), rc());
+        }
+    }
+    check("pl_transform_batch8, host == pl_transform_enc", nbad, ncase);
+}
+
 int main()
 {
     printf("[xftest] the transform's fast path and its device primitives, device against host\n");
     run_prim();
     run_fast();
+    run_batch8();
     printf("%d of %d checks failed\n", fails, checks);
     return (checks > 0 && fails == 0) ? 0 : 1;
 }

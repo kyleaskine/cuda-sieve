@@ -21608,3 +21608,100 @@ No correctness bugs; all nine nits fixed:
 8. **`tunedtest.c` L2 comments:** corrected RTX 3060 (`3 MB L2`) and RTX 5060 (`32 MB L2`), added a `24 MB` (RTX 4060) case and `logI 17` assertions.
 
 Rebuilt fat **`a5a9abfc`** (`work/s0-port/fat-cr/bench/bench`): `sm_80`, `sm_86`, `sm_89`, `sm_90`, and `sm_120` SASS are **100% identical** to `fa03145a`, and `sm_75` builds with 0 `k_fill_s0_dyn` warnings. Re-gated: `make check` passed (`tunedtest` **102/102**, `tunecheck.sh` **146/146**), `tunedgate.sh` **48/48**, `abcheck.sh` vs `fa03145a` **36/36 `IDENTICAL`**, and all 5 targeted CR checks (`work/s0-port/cr_checks/`) passed. Installed 2026-12-02 09:12, Kyle's call (`work/s0-port/install_cr.sh`, `make -q all` clean; `fa03145a` preserved at `work/s0-port/bench.installed.fa03145a`, `a5a9abfc` archived at `work/s0-port/bench.installed.a5a9abfc`).
+
+## Finding 180 — Side-1 resieve / TD launch-order investigation (negative) and intra-q deferred `E[14]` join (`e14_1`, ported, gated & installed, 2026-12-02/03)
+
+### 1. Pure TD launch reordering and co-residency knobs — falsified (`work/td-order/`)
+
+Motivated by an earlier `nfs` trace where `k_resieve_scatter_coarse` ran ~10 ms/q (~5.3 ms/q solo), we tested starting `summary + resieve(1)` ahead of `k_emit_ranked` on stream 0 (`TD_ORDER=1..3`), plus `RS_BPM` resieve occupancy caps (`1–2` blks/SM), `S0_BPM` side-0 fill confinement, `SCAN2_TH=64`, and `QPREP_EARLY` (`work/td-order/sweep.sh`, `sweep2.sh`, `ab_gpt1.sh`, `nsys/`).
+
+- **Why pure reordering fails:** in `ab_gpt1.sh` (4-round interleaved on `nfs` and `de222`), `m1` (`summary → resieve(1) → emit`), `m2`, and `m3` were neutral-to-worse on `nfs` (`82.60 → 83.16..85.4 ms/q`) and flat on `de222` (`48.68 → 48.43 ms/q`). Moving `resieve(1)` ahead of `emit` only shifted the overlap window by ~0.3 ms without changing the critical path; `RS_BPM=1..2`, `S0_BPM`, `SCAN2_TH=64`, and `QPREP_EARLY` likewise failed to beat baseline consistently.
+
+### 2. Intra-q deferred `E[14]` join (`e14_1`) — universal I16 win (`work/td-order/ab_e14_4r.sh`)
+
+`nsys` traces of the I16 slab loop revealed the actual host-induced gap: under `--q-pipeline --td-ahead --cofactor`, `pipe_td_perq` already queues the speculative record pass and `k_cof_enqueue` ahead of the counter-block wait, but still blocks on `cudaEventSynchronize(E[14])` before returning. On slabs `0..nslab - 2`, while the host waits for `E[14]`, the next slab's sieve on `st_sv` has already finished and sits unjoined until `E[14]` wakes the host.
+
+**Mechanism (`e14_1`):** on slabs `0..nslab - 2` under `--q-pipeline --td-ahead --cofactor` (when `spec_enqueue` queued `k_cof_enqueue` and `!verify && !want_host && !cfg->cofgate`), `pipe_td_perq` leaves `E[14]` pending (`C->e14_pending = 1`) and returns immediately so the host advances straight to the next slab's sieve join, intersection, record scan, and next-slab issue. `pipe_td_e14_join` pays `E[14]` before the next slab's `pipe_td_perq` (or right after the slab loop if a later slab breaks out on a sieve soft-skip). Zero kernel/SASS changes, zero VRAM.
+
+**Lab quiet 4-round interleaved A/B on RTX 5070 (`work/td-order/ab_e14_4r.sh`, `--no-tuned`, 20/20 I16 wins, 24/24 byte-identical):**
+
+| Job | Baseline (ms/q) | `e14_1` (ms/q) | Wall delta (wins) | Rels |
+|---|---:|---:|---:|---|
+| `snfs301` (SNFS I16/J32768) | 86.32 | **85.06** | **−1.46%** (4/4) | 4/4 |
+| `AS276` (GNFS I16/J32768) | 86.41 | **85.47** | **−1.09%** (4/4) | 4/4 |
+| `c194` (GNFS I16/J32768) | 83.49 | **82.60** | **−1.07%** (4/4) | 4/4 |
+| `nfs` (GNFS I16/J32768) | 82.44 | **81.59** | **−1.03%** (4/4) | 4/4 |
+| `de222` (SNFS I16/J16384) | 48.16 | **47.72** | **−0.92%** (4/4) | 4/4 |
+| `c135` (1-slab I13, no-op) | 2.29 | 2.26 | −1.09% (2/4, noise) | 4/4 |
+
+### 3. Combined port, GPU gating & install (`3f4892a3`, 2026-12-02/03)
+
+Ported into `bench/pipeline.cuh` alongside Finding 181:
+- Factored single-copy `pipe_td_queue_record<SLABBED>`, `pipe_td_record_phase2_times`, and `pipe_td_spec_disagrees` shared by `pipe_td_perq` and `pipe_td_e14_join`.
+- `advance_slab` defers `pipe_td_advance_small` (`td_adv_rows`) while `C.e14_pending` is set so `C->d_sm` stays at `e14_j_base` until `pay_e14` finishes; if the rare `nacc > C->ccap` growth path fires (including `PIPE_TD_TEST_CCAP`), `pipe_td_e14_join` drains the no-op speculative pass, grows candidate buffers, re-scatters, and re-records cleanly, and `pay_e14` flushes/enqueues into `Q`.
+- Deferred `hn_s` (`e14_hn`), `slab` (`e14_slab`), and launch-side TD time (`e14_td_ms`) are committed only when `E[14]` confirms no `TDF_LIST_TRUNCATED`, preserving identical soft-skip/rollback/timing accounting and slab-0 checkpointing after a growth flush; `#if COFQ_TEST_HASH` updates `tb_qh_spec` / `tb_qh_host`.
+- `pay_e14()` runs immediately before `td_start = host_ms()` on the next slab (and once after the slab loop on a sieve soft-skip), keeping `pay_e14` as the sole `acc_td` / `tm.cofac` timing owner without double-counting into the enclosing slab's `TD + classify, wall`.
+- Added multi-slab forced candidate-growth coverage (`c194.cc`, `dr=2`, plus `c194.cc.mc` under `compute-sanitizer --tool memcheck`) to `bench/qhcheck.sh`, asserting the `(deferred E14)` growth recovery message fires with 0 memcheck errors and cofactor-queue hashes match `--no-q-pipeline` bit-for-bit.
+- **Verification & install:** gated and installed together with Finding 181 as fat **`3f4892a3`** (`2026-12-03 15:11`, Kyle's call; see Finding 181 §3 for the combined head-to-head fat A/B table and full gate counts).
+
+## Finding 181 — Shared per-q host preparation (`opt4`, ported, gated & installed, 2026-12-02/03)
+
+### 1. Host-prep profile & incremental ablation (`work/host-prep/verify_levels.sh`)
+
+At baseline (`HP_OPT=0`), per-q host work (`pipe_side_prepare_q` + `pipe_td_prepare_next`/`pipe_td_prepare_q`) took `0.39 ms/q` on `c135` (2,241 line-sieved entries/q), `0.66 ms/q` on `c143.i14` (3,995 entries/q), `1.13 ms/q` on `c183` (7,430 entries/q), and `1.93 ms/q` on `nfs`/`de222` (13,459 entries/q). Fine-grained profiling (`HP_PROF=1`) broke `c135` into: sieve `xf=0.123, sort=0.025, mag=0.018, h2d=0.067` (10 separate `cudaMemcpyAsync` calls for ~40 KB) + TD `fill=0.122, h2d=0.029` (4 calls).
+
+Four incremental levels (`21/21` byte-identical across `c135`, `c135 --no-q-pipeline`, `c143.i14`, `c183`, `nfs`, and `--no-smallsieve`; **100% cache hit rate** across `--fill-ahead`, `--no-q-pipeline`, and across-q `--slab-fill-ahead`):
+1. **`opt1` (minimal shared transform + scratch reuse):** 2-slot `(q, rho)`-keyed raw transform cache on `pside_t` reused by `td_fill_small` (preserving `FB_ISPOW` prime-power exclusion; 2 slots are necessary under `--fill-ahead` because `prepare_after_next()` prepares `q+2`'s sieve before `q+1`'s TD tables) + band-persistent sort scratch and direct scatter into pinned staging (0 per-q `malloc`/`free`/`memcpy`). Cuts TD table prep **70–86%** (`0.151 → 0.044 ms` on `c135`, `0.904 → 0.135 ms` on `nfs`), total host prep **−25% to −39%**.
+2. **`opt2` (+ O(k) stable sort & band-invariant precompute):** `ss_stable_order` exploits the fact that `fbs->primes` is sorted and >99% of entries have `g == 1` (only 32–48 inversions/q), matching `std::stable_sort(ss_order_before)` bit-for-bit; precomputes `pre_smag[0/1]` (for `g == 1`) and `td_pre_t` (`bn_recip_u32`, `Ihalf % p`, Lemire magic, `td_inv_odd32`, `qmax`) once per band.
+3. **`opt3` (+ packed contiguous H2D):** 256-B aligned contiguous pinned/device buffers for sieve (`hss_buf`/`dss_buf`) and TD (`h_sm_all`/`d_sm_all`, `*_next`), collapsing per-q H2D driver calls from **14 → 3** (`10 → 2` sieve, `4 → 1` TD).
+4. **`opt4` (+ 8-way interleaved Montgomery transform):** `pl_transform_batch8` (portable C99/C++17 `uint32`/`uint64` in `bench/plattice.cuh`, precomputed `pl_qinv32`, exact `D·D⁻¹ == 1` check with fallback to `pl_transform_fast` / `pl_transform_enc`) hides 64-bit multiply latency across 8 independent exponentiation chains (2.56× in microbenchmark, ~2× end-to-end inside `pipe_side_prepare_q`).
+
+### 2. Lab quiet 4-round interleaved A/B on RTX 5070 (`work/host-prep/ab_4r.sh`, 32/32 byte-identical)
+
+Medians across 4 rotated rounds (`--no-tuned`; `host` = `host per-q + host: small-prime tables` in ms/q; `wall` = `wall clock per q, COMPLETE` in ms/q):
+
+| Job | Mode | `host0` | `host1` | `host4` | Host speedup | `wall0` | `wall1` (`Δ%`, wins) | `wall4` (`Δ%`, wins) | Rels |
+|---|---|---:|---:|---:|---:|---:|---|---|---|
+| `c135` (I13, 800 q) | pipe | 0.399 | 0.298 | **0.132** | **3.02×** | 2.26 | 2.29 (`+0.88%`, 2/4) | **2.21** (**−2.21%**, 4/4) | 4/4 |
+| `c135` (I13, 400 q) | no-qp | 0.393 | 0.285 | **0.128** | **3.08×** | 3.65 | 3.56 (`−2.19%`, 3/4) | **3.53** (**−3.16%**, 3/4 + 1 tie) | 4/4 |
+| `c143.i13` (600 q) | pipe | 0.382 | 0.272 | **0.123** | **3.09×** | 3.51 | 3.52 (`+0.14%`, 2/4) | **3.49** (**−0.85%**, 4/4) | 4/4 |
+| `c143.i14` (400 q) | pipe | 0.656 | 0.439 | **0.202** | **3.25×** | 3.50 | 3.46 (`−1.14%`, 2/4) | **3.43** (**−1.86%**, 4/4) | 4/4 |
+| `c143.i14` (300 q) | no-qp | 0.595 | 0.418 | **0.183** | **3.25×** | 5.11 | 5.04 (`−1.18%`, 3/4) | **4.89** (**−4.21%**, 4/4) | 4/4 |
+| `c183` (I15, 100 q) | pipe | 1.126 | 0.683 | **0.335** | **3.35×** | 13.79 | 13.79 (`−0.04%`, 2/4) | **13.73** (**−0.44%**, 3/4 + 1 tie) | 4/4 |
+| `nfs` (I16, 40 q) | pipe | 1.925 | 1.180 | **0.561** | **3.43×** | 82.46 | 82.48 (`+0.03%`, 3/4) | 82.54 (`+0.10%`, 2/4) | 4/4 |
+| `de222` (I16, 60 q) | pipe | 1.923 | 1.214 | **0.567** | **3.39×** | 48.22 | 48.25 (`+0.05%`, 2/4) | 48.20 (`−0.04%`, 2/4) | 4/4 |
+
+**Why `opt4` moves pipelined wall time while `opt1` alone does not:** under `--fill-ahead`, `prepare_after_next()` runs `prepare_sides(&spec2.L)` *before* launching `q+2`'s `k_transform + fill_ahead` on `st_fa`, and runs `pipe_td_prepare_next(&spec_L)` *after* it. `opt1` accelerates only the TD half (already hidden in `q`'s TD), leaving `prepare_sides` unchanged — so pipelined wall is flat and only `--no-q-pipeline` benefits. `opt4` also cuts `prepare_sides` by **2.2–2.4×**, launching `q+2`'s transforms & ahead-fill earlier. Confirmed via `nsys` (`work/host-prep/nsys/c143_i14_opt0.sqlite` vs `c143_i14_opt4.sqlite`, 59 steady-state q): GPU idle drops nearly in half (`6.05% → 3.53%`, `0.207 → 0.114 ms/q`) as the 300+ µs `k_cof_enqueue → k_transform` and `k_transform → k_transform` host-prep stalls vanish, and GPU concurrency rises from `1.37× → 1.46×`. On I16 (`nfs`, `de222`), wall is neutral while host CPU time drops **3.4×** (`~1.36 ms/q` saved).
+
+### 3. Combined port (Findings 180 + 181), GPU gates, fat A/B & install (`3f4892a3`, 2026-12-03)
+
+Ported into `bench/plattice.cuh`, `bench/bench_kernels.cu`, `bench/pipeline.cuh`, `bench/verify_cpu.c`, `bench/xftest.cu`, and `bench/qhcheck.sh` (zero extra VRAM, < 1 MB host RAM):
+
+- **Device SASS identity:** **822 / 822** arch × function SASS bodies across all 6 architectures (`sm_75`, `sm_80`, `sm_86`, `sm_89`, `sm_90`, `sm_120`) are bit-for-bit identical to installed `a5a9abfc`.
+- **Full GPU + CPU gate suite (all passed):**
+  - `make check`: passed (`ckpttest`, `stoptest`, `tunedtest` **102/102**, `tunecheck.sh` **146/146**, `multest` **34/34**, `xftest` **5/5** incl. `pl_transform_batch8` 0 of 36,236 differ, `cofcheck.sh`, `chunksimcheck.sh`, `fbgencheck.sh`, `sqgentest`, `walkcheck`, `slabtest`, `fbtest --fb1 ../oracle/c183.fb1` incl. `pl_transform_batch8` against `pl_transform_enc` on sorted affine odd `3..255`, sorted `pool[]` to `2^32`, and 11.56M real `c183` ideals).
+  - `abcheck.sh` (`a5a9abfc` vs `3f4892a3`): **36 / 36 `IDENTICAL`** (0 failed, 0 skipped, 0 overflow warnings).
+  - `tunedgate.sh`: **48 / 48 PASS**.
+  - `fillcheck.sh`: **125 / 125 PASS** (all 5 geometries × 25 arms byte-identical).
+  - `qhcheck.sh` (`GPU_ARCH=120`, `work/port-hp-e14/qhcheck`): **16 / 16 PASS** (0 skipped, 0 failed), including multi-slab **`c194.cc`** (1 flush identical across 15,823 candidates, `drained for growth 1 time(s) (deferred E14)`) and **`c194.cc.mc`** (**0 errors** under `compute-sanitizer --tool memcheck`, `drained for growth (deferred E14)`).
+  - Targeted checks: `--no-smallsieve` byte-identical vs `a5a9abfc`; 5-slab `c183 --slab-fill-ahead` mid-band `SIGINT` stop (`57/80 q`) + automatic resume byte-identical across all 3,751 relations; standalone `ss_stable_order` fuzz 220/220 bit-identical.
+
+**Combined 4-round interleaved fat head-to-head A/B on RTX 5070 (`work/port-hp-e14/ab_fat.sh`, `--no-tuned`, `a5a9abfc` → `3f4892a3`, 36/36 rounds byte-identical; host CPU load 4.5–8.4 during run):**
+
+| Job | `host` old → new (speedup) | `TD wall` old → new | `a5a9abfc` (ms/q) | `3f4892a3` (ms/q) | Wall delta (wins) | Rels |
+|---|---:|---:|---:|---:|---:|---|
+| `c135` (I13, 800 q) | 0.453 → **0.162** (2.80×) | 1.33 → 1.56 | 2.46 | **2.33** | **−5.27%** (3/4) | 4/4 |
+| `c135` (I13, 400 q, no-qp) | 0.438 → **0.144** (3.04×) | 0.91 → 0.96 | 4.11 | **3.97** | **−3.29%** (3/4) | 4/4 |
+| `c143.i14` (400 q) | 0.716 → **0.218** (3.27×) | 2.17 → 2.54 | 4.30 | **3.84** | **−10.70%** (3/4) | 4/4 |
+| `c183` (I15, 100 q) | 1.210 → **0.395** (3.06×) | 10.74 → 11.52 | 13.84 | **13.79** | **−0.40%** (2/4) | 4/4 |
+| `de222` (SNFS I16/J16384) | 2.287 → **0.656** (3.48×) | 35.12 → 32.11 | 48.70 | **47.85** | **−1.75%** (4/4) | 4/4 |
+| `snfs301` (SNFS I16/J32768)* | 1.946 → **0.560** (3.48×) | — | 86.28 | **85.27** | **−1.17%** (4/4) | 4/4 |
+| `c194` (GNFS I16/J32768) | 1.963 → **0.597** (3.29×) | 71.59 → 56.67 | 83.66 | **82.84** | **−0.99%** (4/4) | 4/4 |
+| `AS276` (GNFS I16/J32768) | 2.032 → **0.656** (3.10×) | 70.35 → 59.20 | 86.31 | **85.41** | **−1.04%** (4/4) | 4/4 |
+| `nfs` (GNFS I16/J32768) | 2.249 → **0.592** (3.80×) | 69.97 → 57.69 | 83.62 | **81.79** | **−2.19%** (4/4) | 4/4 |
+
+*\*`snfs301` hit a transient CPU spike in `ab_fat.sh` (`load 8.06`, r2 `host=4.206 ms`, `87.09→88.63`, 4/4 `IDENTICAL`); a 4-round re-check immediately after (`load 4.6–5.4`) gave `86.28 → 85.27` (**−1.17%**, 4/4), matching the quiet lab −1.46%. Note also that under moderate CPU load (4.5–8.4), cutting host prep 3×–3.8× amplified the small-job wall gains (`c135 −5.27%`, `c143.i14 −10.70%`) over the quiet-box lab figures (`−2.21%`, `−1.86%`).*
+
+Installed **2026-12-03 15:11**, Kyle's call (`work/port-hp-e14/install.sh`): fat **`3f4892a3`** (`7d95c4a6-dirty`, all 6 archs `sm_75..sm_120`, `make -q all` clean; prior installed `a5a9abfc` preserved at `work/port-hp-e14/bench_base`, new binary archived at `work/port-hp-e14/bench.installed.3f4892a3`).
+
+

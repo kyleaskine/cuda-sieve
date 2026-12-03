@@ -317,9 +317,35 @@ int verify_transform_fast(const fb_t *fb, const qlat_t *L, uint64_t *nfast)
     *nfast = 0;
     /* 1. the real factor base, and nothing else when one is given */
     if (fb) {
+        uint32_t *qinv, *bm, *brt, *bg;
         for (k = 0; k < fb->n; k++, n++)
             if (fast_cmp(fb->primes[k], fb->roots[k], L->a0, L->a1, L->b0, L->b1, nfast))
                 return -1;
+        qinv = (uint32_t *)malloc((size_t)fb->n * 4u);
+        bm   = (uint32_t *)malloc((size_t)fb->n * 4u);
+        brt  = (uint32_t *)malloc((size_t)fb->n * 4u);
+        bg   = (uint32_t *)malloc((size_t)fb->n * 4u);
+        if (!qinv || !bm || !brt || !bg) {
+            free(qinv); free(bm); free(brt); free(bg);
+            return -1;
+        }
+        for (k = 0; k < fb->n; k++) qinv[k] = pl_qinv32(fb->primes[k]);
+        pl_transform_batch8(fb->primes, fb->roots, qinv, fb->n,
+                            L->a0, L->a1, L->b0, L->b1, bm, brt, bg);
+        for (k = 0; k < fb->n; k++) {
+            uint32_t ert = 0, eg = 0;
+            const uint32_t em = pl_transform_enc(fb->primes[k], fb->roots[k],
+                                                 L->a0, L->a1, L->b0, L->b1, &ert, &eg);
+            if (bm[k] != em || brt[k] != ert || bg[k] != eg) {
+                fprintf(stderr, "verify_transform_fast: batch8 mismatch at %u"
+                        " (q=%u r=%u): got (%u,%u,%u) want (%u,%u,%u)\n",
+                        k, fb->primes[k], fb->roots[k],
+                        bm[k], brt[k], bg[k], em, ert, eg);
+                free(qinv); free(bm); free(brt); free(bg);
+                return -1;
+            }
+        }
+        free(qinv); free(bm); free(brt); free(bg);
         return n;
     }
 
@@ -398,6 +424,113 @@ int verify_transform_fast(const fb_t *fb, const qlat_t *L, uint64_t *nfast)
         }
         n++;
         if (fast_cmp(q, r, c[0], c[1], c[2], c[3], nfast)) return -1;
+    }
+
+    /* 4. host 8-way interleaved batch path directly against pl_transform_enc:
+     *    (a) sorted affine-only odd moduli 3..255 (primes, odd prime powers
+     *        and odd composites, so consecutive 8-lane groups share a window
+     *        and exercise the 8-way Montgomery loop and per-lane fallback,
+     *        including coefficients near and past 2^32 while q*|c| << 2^63);
+     *    (b) pool[] sorted ascending (so 17..32-bit primes share 8-lane
+     *        windows), with coefficients bounded so q*|c| < 4e18 (zero signed
+     *        int64 overflow in pl_transform_enc), plus mixed projective roots,
+     *        tail n % 8 != 0, and pre_qinv == NULL. */
+    {
+        uint32_t qs[4096], rs[4096], qi[4096], bm[4096], brt[4096], bg[4096];
+        int li, pass;
+        /* (a) sorted affine-only odd moduli 3..255 (5 affine roots each -> 635, % 8 == 3) */
+        {
+            static const int64_t small_lats[4][4] = {
+                { 17, -23, 31, -41 },
+                { -1000003, 999983, -54321, 12345 },
+                { 0xFFFFFFFFll, -0xFFFFFFFFll, 0x7FFFFFFFll, -0x7FFFFFFFll },
+                { 0x100000005ll, -9, 13, -0x200000000ll }
+            };
+            uint32_t sn = 0, q;
+            for (q = 3u; q <= 255u; q += 2u) {
+                int j;
+                for (j = 0; j < 5; j++) {
+                    qs[sn] = q;
+                    rs[sn] = (j == 0) ? 0u : (j == 1) ? (q - 1u) :
+                             (uint32_t)(vtf_rng(&s) % (uint64_t)q);
+                    qi[sn] = pl_qinv32(q);
+                    sn++;
+                }
+            }
+            for (li = 0; li < 4; li++) {
+                for (pass = 0; pass < 2; pass++) {
+                    pl_transform_batch8(qs, rs, pass ? NULL : qi, sn,
+                                        small_lats[li][0], small_lats[li][1],
+                                        small_lats[li][2], small_lats[li][3],
+                                        bm, brt, bg);
+                    for (k = 0; k < sn; k++) {
+                        uint32_t ert = 0, eg = 0;
+                        const uint32_t em = pl_transform_enc(qs[k], rs[k],
+                                                             small_lats[li][0], small_lats[li][1],
+                                                             small_lats[li][2], small_lats[li][3],
+                                                             &ert, &eg);
+                        if (bm[k] != em || brt[k] != ert || bg[k] != eg) {
+                            fprintf(stderr, "verify_transform_fast: batch8 small mismatch"
+                                    " at %u (q=%u r=%u): got (%u,%u,%u) want (%u,%u,%u)\n",
+                                    k, qs[k], rs[k], bm[k], brt[k], bg[k], em, ert, eg);
+                            return -1;
+                        }
+                    }
+                }
+            }
+        }
+        /* (b) pool[] sorted ascending so 17..32-bit odd moduli hit 8-way windows */
+        {
+            static const int64_t pool_lats[3][4] = {
+                { 17, -23, 31, -41 },
+                { -1000003, 999983, -54321, 12345 },
+                { 0x3FFFFFFFll, -0x3FFFFFFFll, 0x1FFFFFFFll, -0x1FFFFFFFll }
+            };
+            const uint32_t bn = (uint32_t)(npool - (npool % 8 == 0 ? 3 : 0));
+            uint32_t gap;
+            memcpy(qs, pool, (size_t)bn * sizeof(uint32_t));
+            for (gap = bn >> 1; gap > 0; gap >>= 1) {
+                for (k = gap; k < bn; k++) {
+                    const uint32_t v = qs[k];
+                    uint32_t j = k;
+                    while (j >= gap && qs[j - gap] > v) {
+                        qs[j] = qs[j - gap];
+                        j -= gap;
+                    }
+                    qs[j] = v;
+                }
+            }
+            /* Keep most 8-lane groups purely affine (so 8-way Montgomery runs)
+             * while placing occasional projective roots past index 128 to hit
+             * the mixed-group fallback too. */
+            for (k = 0; k < bn; k++) {
+                const uint32_t q = qs[k];
+                rs[k] = (k >= 128u && (k % 97u == 0u))
+                        ? q : (uint32_t)(vtf_rng(&s) % (uint64_t)q);
+                qi[k] = pl_qinv32(q);
+            }
+            for (li = 0; li < 3; li++) {
+                for (pass = 0; pass < 2; pass++) {
+                    pl_transform_batch8(qs, rs, pass ? NULL : qi, bn,
+                                        pool_lats[li][0], pool_lats[li][1],
+                                        pool_lats[li][2], pool_lats[li][3],
+                                        bm, brt, bg);
+                    for (k = 0; k < bn; k++) {
+                        uint32_t ert = 0, eg = 0;
+                        const uint32_t em = pl_transform_enc(qs[k], rs[k],
+                                                             pool_lats[li][0], pool_lats[li][1],
+                                                             pool_lats[li][2], pool_lats[li][3],
+                                                             &ert, &eg);
+                        if (bm[k] != em || brt[k] != ert || bg[k] != eg) {
+                            fprintf(stderr, "verify_transform_fast: batch8 pool mismatch"
+                                    " at %u (q=%u r=%u): got (%u,%u,%u) want (%u,%u,%u)\n",
+                                    k, qs[k], rs[k], bm[k], brt[k], bg[k], em, ert, eg);
+                            return -1;
+                        }
+                    }
+                }
+            }
+        }
     }
     return n;
 }

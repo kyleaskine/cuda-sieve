@@ -3231,42 +3231,114 @@ static int td_build_poly(tdpoly_t *T, const poly_t *P, int side)
  * For a PRIME modulus the transform's row divisor g can only be 1 or p (it is
  * gcd(D, p)), so p == m*g always holds and the prime never has to be carried
  * separately. */
+/* Band-invariant per-entry constants for td_fill_small: depend only on
+ * fbs->primes[i] and logI, never on the special-q. Built once per band in
+ * pipe_td_init so td_fill_small avoids recomputing 128-bit reciprocals,
+ * Lemire magics and 32-bit odd inverses for every special-q. */
+typedef struct {
+    uint64_t recip;
+    uint32_t cst;
+    uint32_t nc;
+    uint32_t magic;
+    uint32_t sh;
+    uint32_t inv_odd;
+    uint32_t qmax;
+    uint8_t  is_fast;
+} td_pre_t;
+
+static td_pre_t *td_pre_build(const fb_t *fbs, int logI)
+{
+    if (!fbs || !fbs->n) return NULL;
+    td_pre_t *pre = (td_pre_t *)calloc((size_t)fbs->n, sizeof(*pre));
+    if (!pre) return NULL;
+    const uint32_t Ihalf = 1u << (logI - 1);
+    for (uint32_t i = 0; i < fbs->n; i++) {
+        if (FB_ISPOW(fbs, i)) continue;
+        const uint32_t p = fbs->primes[i];
+        pre[i].recip = bn_recip_u32(p);
+        pre[i].cst = Ihalf % p;
+        pre[i].nc = (pre[i].cst == 0u) ? 0u : (p - pre[i].cst);
+        td_magic_build(p, &pre[i].magic, &pre[i].sh);
+        if ((p & 1u) != 0u && p >= 3u && p <= (1u << 30)) {
+            pre[i].is_fast = 1u;
+            pre[i].inv_odd = td_inv_odd32(p);
+            pre[i].qmax = 0xFFFFFFFFu / p;
+        }
+    }
+    return pre;
+}
+
 /* Fills a caller-provided table of at least fbs->n entries. Split out from
  * td_build_small so the pipeline can refill ONE pinned buffer per special-q
- * instead of malloc/free-ing 85 KB on every q of a band. Returns the entry
- * count, or 0 with a message if the m*g invariant fails. */
+ * instead of malloc/free-ing 85 KB on every q of a band. When xf_m/xf_rt/xf_g
+ * are supplied (from pipe_side_prepare_q's raw transform cache), reuses those
+ * transforms instead of recomputing pl_transform_fast; FB_ISPOW prime-power
+ * exclusion is preserved identically. When pre is supplied, reuses the
+ * band-invariant reciprocals and divisibility magics for g == 1 entries.
+ * Returns the entry count, or 0 with a message if the m*g invariant fails. */
 static uint32_t td_fill_small(const fb_t *fbs, const qlat_t *L, int logI,
                               tdsmall_t *t, uint4 *t_fast = NULL,
-                              uint32_t *nfast_out = NULL)
+                              uint32_t *nfast_out = NULL,
+                              const uint32_t *xf_m = NULL,
+                              const uint32_t *xf_rt = NULL,
+                              const uint32_t *xf_g = NULL,
+                              const td_pre_t *pre = NULL)
 {
     const uint32_t Ihalf = 1u << (logI - 1);
     uint32_t nf = 0, ns = 0;
     const uint32_t cap = fbs->n;
+    static int dump_small = -1;
+    if (dump_small < 0) dump_small = getenv("TD_DUMP_SMALL") ? 1 : 0;
     for (uint32_t i = 0; i < cap; i++) {
         uint32_t rt, g, m;
         if (FB_ISPOW(fbs, i)) continue;
-        m = pl_transform_fast(fbs->primes[i], fbs->roots[i],
-                              L->a0, L->a1, L->b0, L->b1, &rt, &g);
+        if (xf_m) {
+            m = xf_m[i];
+            rt = xf_rt[i];
+            g = xf_g[i];
+        } else {
+            m = pl_transform_fast(fbs->primes[i], fbs->roots[i],
+                                  L->a0, L->a1, L->b0, L->b1, &rt, &g);
+        }
         if (m * g != fbs->primes[i]) {          /* the invariant above */
             fprintf(stderr, "td_build_small: m*g != p at entry %u"
                             " (p=%u m=%u g=%u)\n", i, fbs->primes[i], m, g);
             return 0;
         }
         tdsmall_t e;
-        e.m = m; e.rt = rt; e.g = g;
-        e.cst = Ihalf % m;
-        e.recip = bn_recip_u32(fbs->primes[i]);
-        td_magic_build(m, &e.magic, &e.sh);
-        if (t_fast && g == 1u && (m & 1u) != 0u && m >= 3u && m <= (1u << 30)) {
-            t[nf] = e;
-            const uint32_t nc = (e.cst == 0u) ? 0u : (m - e.cst);
-            t_fast[nf] = make_uint4(rt, nc, td_inv_odd32(m), 0xFFFFFFFFu / m);
-            nf++;
-        } else if (t_fast) {
-            t[cap - 1u - ns] = e;
-            ns++;
+        if (pre && g == 1u) {
+            const td_pre_t *pe = &pre[i];
+            e.m = m; e.rt = rt; e.g = 1u;
+            e.cst = pe->cst;
+            e.recip = pe->recip;
+            e.magic = pe->magic;
+            e.sh = pe->sh;
+            if (t_fast && pe->is_fast) {
+                t[nf] = e;
+                t_fast[nf] = make_uint4(rt, pe->nc, pe->inv_odd, pe->qmax);
+                nf++;
+            } else if (t_fast) {
+                t[cap - 1u - ns] = e;
+                ns++;
+            } else {
+                t[nf++] = e;
+            }
         } else {
-            t[nf++] = e;
+            e.m = m; e.rt = rt; e.g = g;
+            e.cst = Ihalf % m;
+            e.recip = pre ? pre[i].recip : bn_recip_u32(fbs->primes[i]);
+            td_magic_build(m, &e.magic, &e.sh);
+            if (t_fast && g == 1u && (m & 1u) != 0u && m >= 3u && m <= (1u << 30)) {
+                t[nf] = e;
+                const uint32_t nc = (e.cst == 0u) ? 0u : (m - e.cst);
+                t_fast[nf] = make_uint4(rt, nc, td_inv_odd32(m), 0xFFFFFFFFu / m);
+                nf++;
+            } else if (t_fast) {
+                t[cap - 1u - ns] = e;
+                ns++;
+            } else {
+                t[nf++] = e;
+            }
         }
     }
     if (t_fast && ns) {
@@ -3281,7 +3353,7 @@ static uint32_t td_fill_small(const fb_t *fbs, const qlat_t *L, int logI,
     }
     if (nfast_out) *nfast_out = t_fast ? nf : 0u;
     const uint32_t n = nf + ns;
-    if (getenv("TD_DUMP_SMALL")) {
+    if (dump_small) {
         uint32_t c2 = 0;
         fprintf(stderr, "td_fill_small: %u entries (%u fast, %u slow) from %u fb rows; first 6:",
                 n, t_fast ? nf : 0u, ns, fbs->n);

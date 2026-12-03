@@ -574,6 +574,132 @@ PL_FN uint32_t pl_transform_fast(uint32_t q, uint32_t r_enc,
     return pl_transform_enc(q, r_enc, a0, a1, b0, b1, rt_out, g_out);
 }
 
+/* q^-1 mod 2^32 for odd q > 1 (0 otherwise), precomputed once per band for
+ * pl_transform_batch8. Four Newton steps double 3 -> 48 accurate bits. */
+static inline uint32_t pl_qinv32(uint32_t q)
+{
+    uint32_t qinv;
+    if (!(q & 1u) || q <= 1u) return 0u;
+    qinv = q;
+    qinv *= 2u - q * qinv;
+    qinv *= 2u - q * qinv;
+    qinv *= 2u - q * qinv;
+    qinv *= 2u - q * qinv;
+    return qinv;
+}
+
+/* Host 8-way interleaved Montgomery transform: exact bit-for-bit equivalent of
+ * calling pl_transform_fast on i = 0..n-1. Uses precomputed qinv[i] = pl_qinv32(primes[i])
+ * and interleaves 8 independent exponentiation chains to hide 64-bit multiply
+ * latency on the host CPU. Falls back to pl_transform_fast / pl_transform_enc
+ * on any even modulus, projective root, window-bit boundary, lattice coefficient
+ * >= 2^32, or failed d*d^-1 == 1 check. */
+static inline void pl_transform_batch8(const uint32_t *primes,
+                                       const uint32_t *roots,
+                                       const uint32_t *pre_qinv, uint32_t n,
+                                       int64_t a0, int64_t a1,
+                                       int64_t b0, int64_t b1,
+                                       uint32_t *out_m, uint32_t *out_rt,
+                                       uint32_t *out_g)
+{
+    const int64_t LIM = (int64_t)1 << 32;
+    const int ok_lat = (a0 > -LIM && a0 < LIM && a1 > -LIM && a1 < LIM &&
+                        b0 > -LIM && b0 < LIM && b1 > -LIM && b1 < LIM);
+    uint32_t i = 0;
+    if (!ok_lat || !pre_qinv) {
+        for (i = 0; i < n; i++) {
+            uint32_t rt, g;
+            out_m[i] = pl_transform_fast(primes[i], roots[i], a0, a1, b0, b1, &rt, &g);
+            out_rt[i] = rt;
+            out_g[i] = g;
+        }
+        return;
+    }
+    {
+        const uint32_t ua0 = (uint32_t)(a0 < 0 ? -a0 : a0);
+        const uint32_t ua1 = (uint32_t)(a1 < 0 ? -a1 : a1);
+        const uint32_t ub0 = (uint32_t)(b0 < 0 ? -b0 : b0);
+        const uint32_t ub1 = (uint32_t)(b1 < 0 ? -b1 : b1);
+        const int sa0 = a0 < 0, sa1 = a1 < 0, sb0 = b0 < 0, sb1 = b1 < 0;
+        for (i = 0; i + 8u <= n; i += 8u) {
+            uint32_t q[8], rr[8], qinv[8], e[8];
+            uint32_t d[8], num[8], d2[8], d3[8], acc[8];
+            int same_win = 1, bit0 = -1, k, bit;
+            for (k = 0; k < 8; k++) {
+                int bk;
+                q[k] = primes[i + (uint32_t)k];
+                rr[k] = roots[i + (uint32_t)k];
+                qinv[k] = pre_qinv[i + (uint32_t)k];
+                if (!(q[k] & 1u) || q[k] <= 1u || rr[k] >= q[k]) {
+                    same_win = 0;
+                    break;
+                }
+                e[k] = q[k] - 2u;
+                bk = (31 - (int)PL_CLZ32(e[k])) & ~1;
+                if (k == 0) bit0 = bk;
+                else if (bk != bit0) { same_win = 0; break; }
+            }
+            if (!same_win) {
+                for (k = 0; k < 8; k++) {
+                    uint32_t rt, g;
+                    out_m[i + (uint32_t)k] = pl_transform_fast(
+                        primes[i + (uint32_t)k], roots[i + (uint32_t)k],
+                        a0, a1, b0, b1, &rt, &g);
+                    out_rt[i + (uint32_t)k] = rt;
+                    out_g[i + (uint32_t)k] = g;
+                }
+                continue;
+            }
+            for (k = 0; k < 8; k++) {
+                uint32_t va0 = pl_redc((uint64_t)ua0, q[k], qinv[k]);
+                uint32_t va1 = pl_redc((uint64_t)rr[k] * ua1, q[k], qinv[k]);
+                uint32_t vb1 = pl_redc((uint64_t)rr[k] * ub1, q[k], qinv[k]);
+                uint32_t vb0 = pl_redc((uint64_t)ub0, q[k], qinv[k]);
+                if (sa0 && va0) va0 = q[k] - va0;
+                if (sa1 && va1) va1 = q[k] - va1;
+                if (sb1 && vb1) vb1 = q[k] - vb1;
+                if (sb0 && vb0) vb0 = q[k] - vb0;
+                d[k] = pl_subq(va0, va1, q[k]);
+                num[k] = pl_subq(vb1, vb0, q[k]);
+                d2[k] = pl_montmul(d[k], d[k], q[k], qinv[k]);
+                d3[k] = pl_montmul(d2[k], d[k], q[k], qinv[k]);
+                acc[k] = pl_sel3(e[k] >> bit0, d[k], d2[k], d3[k]);
+            }
+            for (bit = bit0 - 2; bit >= 0; bit -= 2) {
+                for (k = 0; k < 8; k++) acc[k] = pl_montmul(acc[k], acc[k], q[k], qinv[k]);
+                for (k = 0; k < 8; k++) acc[k] = pl_montmul(acc[k], acc[k], q[k], qinv[k]);
+                for (k = 0; k < 8; k++) {
+                    const uint32_t w = (e[k] >> bit) & 3u;
+                    const uint32_t t = pl_montmul(acc[k], pl_sel3(w, d[k], d2[k], d3[k]),
+                                                  q[k], qinv[k]);
+                    acc[k] = w ? t : acc[k];
+                }
+            }
+            for (k = 0; k < 8; k++) {
+                if (d[k] && pl_redc(pl_montmul(d[k], acc[k], q[k], qinv[k]),
+                                    q[k], qinv[k]) == 1u) {
+                    out_m[i + (uint32_t)k] = q[k];
+                    out_rt[i + (uint32_t)k] = pl_redc(pl_montmul(num[k], acc[k], q[k], qinv[k]),
+                                                      q[k], qinv[k]);
+                    out_g[i + (uint32_t)k] = 1u;
+                } else {
+                    uint32_t rt, g;
+                    out_m[i + (uint32_t)k] = pl_transform_enc(q[k], rr[k],
+                                                              a0, a1, b0, b1, &rt, &g);
+                    out_rt[i + (uint32_t)k] = rt;
+                    out_g[i + (uint32_t)k] = g;
+                }
+            }
+        }
+        for (; i < n; i++) {
+            uint32_t rt, g;
+            out_m[i] = pl_transform_fast(primes[i], roots[i], a0, a1, b0, b1, &rt, &g);
+            out_rt[i] = rt;
+            out_g[i] = g;
+        }
+    }
+}
+
 /* Projective factor-base root (GGNFS and CADO both encode it as root >= p):
  * the condition is b == 0 (mod p) rather than a == r*b. Kept for the
  * prime-modulus paths; pl_transform_gen handles it uniformly. */
