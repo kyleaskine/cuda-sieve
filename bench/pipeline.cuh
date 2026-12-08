@@ -3908,8 +3908,9 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
      * a region did. Like --q-pipeline, OFF rather than refused when it does
      * not fit: side 0 is then walked, as it always was.
      *
-     * On slabbed gated side-0 fills with --fill-s0-dyn, no row tier and
-     * unbounded index, free VRAM also upgrades the index allocation to 2x
+     * On slabbed gated side-0 fills with --fill-s0-dyn and --fill-u2 (both
+     * default), no row tier and unbounded index, free VRAM also upgrades the
+     * index allocation to 2x
      * (interleaved uint2 {rec, fbi}, one 8-byte store per hit instead of two
      * 4-byte stores). As an optional claim it always requires 2*PIPE_VRAM_MARGIN
      * (matching --slab-fill-ahead below), plus --slab-fill-ahead's footprint
@@ -3921,7 +3922,8 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         rs_pcap = cfg->resieve_scan_pairs ? cfg->resieve_scan_pairs : PIPE_RS_PAIRS_INIT;
         size_t ineed = need;
         const size_t pneed = (size_t)rs_pcap * 8 + 8;
-        const int can_s0_u2 = SLABBED && cfg->fill_s0_dyn && rs_icap == UINT32_MAX &&
+        const int can_s0_u2 = SLABBED && cfg->fill_s0_dyn && cfg->fill_u2 &&
+                              rs_icap == UINT32_MAX &&
                               S0.nrow_fill == 0 && s0_grid != 0 && d_s0_next != NULL;
         const size_t u2_slack = 16u * 1024u * 1024u;
         const size_t u2_reserve = (SLABBED && cfg->slab_fill_ahead > 0 && qpipe && !fa)
@@ -4168,10 +4170,14 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
             printf("  --fill-s0-dyn: slabbed gated side-0 fill runs k_fill_s0_dyn"
                    " (%u x %d, ignoring --fill-blocks/--fill-threads%s)\n",
                    s0_grid, FILL_S0_THREADS,
-                   rs_u2 ? ", interleaved uint2 records" : "");
+                   rs_u2 ? ", interleaved uint2 records"
+                   : (rs_on && !cfg->fill_u2) ? ", separate record and index arrays (--no-fill-u2)"
+                   : "");
             runlog_note("fill-s0", "k_fill_s0_dyn %u x %d%s",
                         s0_grid, FILL_S0_THREADS,
-                        rs_u2 ? ", uint2" : "");
+                        rs_u2 ? ", uint2"
+                        : (rs_on && !cfg->fill_u2) ? ", no uint2 (--no-fill-u2)"
+                        : "");
         } else if (cfg->fill_gate && !concurrent) {
             const char *why_s0 = !cfg->fill_s0_dyn ? "--no-fill-s0-dyn"
                                : (rs_on && rs_icap != UINT32_MAX) ? "--resieve-scan-cap"

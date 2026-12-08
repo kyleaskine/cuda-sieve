@@ -21609,6 +21609,78 @@ No correctness bugs; all nine nits fixed:
 
 Rebuilt fat **`a5a9abfc`** (`work/s0-port/fat-cr/bench/bench`): `sm_80`, `sm_86`, `sm_89`, `sm_90`, and `sm_120` SASS are **100% identical** to `fa03145a`, and `sm_75` builds with 0 `k_fill_s0_dyn` warnings. Re-gated: `make check` passed (`tunedtest` **102/102**, `tunecheck.sh` **146/146**), `tunedgate.sh` **48/48**, `abcheck.sh` vs `fa03145a` **36/36 `IDENTICAL`**, and all 5 targeted CR checks (`work/s0-port/cr_checks/`) passed. Installed 2026-12-02 09:12, Kyle's call (`work/s0-port/install_cr.sh`, `make -q all` clean; `fa03145a` preserved at `work/s0-port/bench.installed.fa03145a`, `a5a9abfc` archived at `work/s0-port/bench.installed.a5a9abfc`).
 
+### 6. Ada confirmed (rented RTX 4070 SUPER, `bench/ab_r64.sh`, 2026-12-08)
+
+The open question: on `sm_86`/`sm_89` at logI 16, side 0's fill used to run on the card's built-in `--fill-blocks 589824` (findings 161 and 178, worth 4-23% there), and `k_fill_s0_dyn` ignores it (56 × 8 × 128 on the 4070 SUPER). So the 5070's win might not carry to Ada or Ampere. `bench/ab_r64.sh` ran four arms interleaved, 4 rounds, `--pipeline --cofactor --no-tuned`:
+- OLD: `cec862e`, row 64's parent.
+- NEW: `c7f737b`.
+- NODYN: NEW `--no-fill-s0-dyn`, which puts side 0 back on `k_fill_atomic` at the card's 589824 and turns `U2` off with it.
+- G3: NEW `--fill-gate-shift 3`. The card's default is 2, since it has 48 MB of L2.
+
+Medians, ms/q. In every comparison NEW was faster in 4 of 4 rounds. Relations were identical across the arms in all 4 rounds of all 4 jobs, and 0 runs failed:
+
+| job | OLD | NEW | NODYN | G3 | NEW vs OLD | NEW vs NODYN | NEW vs G3 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `de222b73` (SNFS I16, J 16384, side-0 q) | 81.50 | **73.43** | 75.27 | 76.40 | −9.90% | **−2.44%** | **−3.89%** |
+| `c194` (I16, J 32768, 60 q) | 139.20 | **132.51** | 133.68 | 133.79 | −4.80% | **−0.87%** | **−0.95%** |
+| `AS276` (I16, J 32768, 150 q) | 142.29 | **135.37** | 136.43 | 136.52 | −4.87% | **−0.77%** | **−0.84%** |
+| `c135` (I13, one slab) | 2.55 | **2.46** | not run (no `k_fill_s0_dyn` on one slab) | 2.50 | −3.53% | — | **−1.60%** |
+
+- **Row 64 holds on Ada.** The confined `k_fill_s0_dyn` grid beats `k_fill_atomic` at 589824 on all three I16 jobs, so ignoring the card's grid on side 0 costs nothing.
+  - On `de222b73`, side 0's fill kernel accounts for the whole gain: 11.64 against 13.37 ms/q in the `nsys` run below, −1.74 ms/q, against a wall gain of 1.84 ms/q. The band's fill stage agrees (38.70 against 40.25).
+  - On `c194` and `AS276`, the fill stage moves only 0.14 and 0.36 ms/q (71.97 against 72.11, 71.92 against 72.28), against wall gains of 1.17 and 1.06 ms/q.
+  - There TD's wall is 8.40 and 4.32 ms/q lower under NEW (86.36 against 94.76, 92.35 against 96.67). That fits the dyn grid leaving SM room for stream 0's TD; finding 178 saw the 589824 grid starve TD on the 3060. The profile covered `de222b73` only, so this part is not confirmed.
+  - The rank scan is 0.7-2.1 ms/q higher under NEW.
+- **The shift-2 gate default holds on Ada.** Shift 3 is 0.84-3.89% slower on all four jobs, c135 at logI 13 included. That puts `TUNED_CARD_GATE2_L2_MIN` (48 MiB) on a second card family.
+- **`nsys` on `de222b73`** (`work/ab_r64/nsys.4070S.de222b73.20261208.txt`). It ran 6 q with no `--cofactor`, one run per arm, 2 slabs per q. Side 0's fill kernel, in ms/q:
+
+  | arm | kernel | gate shift | side-0 fill |
+  |---|---|---:|---:|
+  | OLD | `k_fill_atomic` | 3 | 16.90 |
+  | NODYN | `k_fill_atomic` | 2 | 13.37 |
+  | G3 | `k_fill_s0_dyn` | 3 | 13.63 |
+  | NEW | `k_fill_s0_dyn` | 2 | 11.64 |
+
+  - At the same shift, the dyn kernel is 13.0% faster than `k_fill_atomic` at 589824. Shift 2 makes it a further 14.6% faster than shift 3. OLD to NEW is −31%.
+  - Shift 3 also costs the apply. `k_apply`'s median is 8.82 ms per slab under G3 against 8.43 under NEW, +0.77 ms/q. This is presumably side 0's apply, since the gate sets side 0's record count, and shift 3 passes about 1.8 times as many false positives (§1). Together with the fill's 1.99 ms/q, that is 2.8 of G3's 2.97 ms/q wall loss.
+  - Side 1's fill (`k_fill_atomic<4,1,0>`) takes 12.63-12.72 ms per slab in all four arms; row 64 didn't touch it.
+  - `k_resieve_scatter_coarse` runs longer under NEW: a median of 3.12 ms against 2.84 under NODYN, with one outlier at 7.26 ms. It co-runs with side 0's fill on stream 0 by design (§2), so that time overlaps.
+  - Row 68's rank emission shows here too. OLD's `k_build_summary_g`, `k_emit_ranked` and `k_group_counts` took 1.51 ms/q; NEW's `k_build_summary_g` and `k_emit_ranked_sum` took 0.08 ms/q.
+- **OLD vs NEW is rows 64-69 together** (`7d95c4a`, `8bba396`, `c7f737b`), not row 64 alone. Most of it is in the stages rows 68 and 69 changed:
+  - TD wall: −9.71, −22.64 and −12.17 ms/q.
+  - Rank scan: −0.59, −8.12 and −10.08 ms/q.
+  - Fill: −4.47, −1.10 and −1.76 ms/q.
+- **`c135` gained less, and its TD wall rose.** Wall fell 3.53%, but TD wall rose from 1.48 to 1.88 ms/q and apply from 0.90 to 1.01. On the 5070, row 68 alone gave c135 −11.73% (finding 184). One-slab plans are STATUS row 70's subject, so price row 70 on Ada as well as the 5070.
+
+The summary and the `nsys` table are in `work/ab_r64/`. The full log and the `.nsys-rep` files stayed on the rental, in `/workspace/cuda-sieve/work/ab_r64/`.
+
+### 7. Ampere is mixed (rented RTX 3060, `bench/ab_r64.sh`, 2026-12-08): `de222b73` gains, the two GNFS I16 jobs lose
+
+This used the same script, binaries and arms as §6, minus G3. The 3060 has 28 SMs and 3 MB of L2, so shift 3 is its default in both OLD and NEW, and OLD vs NEW here carries no gate change. `nsys` was not installed on the rental. Medians, ms/q; relations were identical across the arms in all 4 rounds of all 4 jobs, and 0 runs failed (`work/ab_r64/summary.3060.20261208-204531.txt`):
+
+| job | OLD | NEW | NODYN | NEW vs OLD | NEW vs NODYN |
+|---|---:|---:|---:|---:|---:|
+| `de222b73` (SNFS I16, J 16384, side-0 q) | 269.81 | **251.76** | 263.27 | −6.69% (4/4) | **−4.37%** (4/4) |
+| `c194` (I16, J 32768, 60 q) | 423.56 | 415.48 | **411.79** | −1.91% (4/4) | **+0.90%** (NEW faster in 0/4) |
+| `AS276` (I16, J 32768, 150 q) | 431.48 | 424.26 | **420.48** | −1.67% (4/4) | **+0.90%** (NEW faster in 0/4) |
+| `c135` (I13, one slab) | 5.26 | **5.24** | not run | −0.47% (2/4, noise) | — |
+
+NEW minus NODYN by stage, ms/q (the stages overlap, so they don't sum to the wall):
+
+| job | wall | fill | apply | TD wall | rank scan |
+|---|---:|---:|---:|---:|---:|
+| `de222b73` | −11.51 | −7.43 | +3.61 | −10.72 | −1.16 |
+| `c194` | +3.69 | +9.38 | +6.50 | +29.26 | +3.10 |
+| `AS276` | +3.78 | +9.94 | +3.38 | +17.88 | +0.46 |
+
+- **The worry behind the script was real on Ampere, but only for the two GNFS jobs.** On `c194` and `AS276`, side 0's `k_fill_s0_dyn` is slower than `k_fill_atomic` at the card's 589824. The fill stage is up 9.4-9.9 ms/q, and NODYN is faster in every round. On `de222b73` the dyn fill wins as it does on Ada, and by more (−7.43 ms/q in the fill, −4.37% wall).
+- **The apply costs more under NEW on all three jobs** (+3.4 to +6.5 ms/q). On the 4070 SUPER it moved −0.7 to +0.7. NODYN also turns `U2` off. Under `U2`, `k_apply` reads the 4-byte record at an 8-byte stride (`rec[i << rec_shift]`, `bench_kernels.cu`), so it touches twice the sectors. A 48 MB L2 absorbs that and 3 MB doesn't. That is the likely cause, but it isn't measured: there is no switch that turns `U2` off alone.
+- **What separates the jobs is open.** `de222b73` differs from `c194` and `AS276` in two ways at once: special-q side (0 against 1) and J (16384 against 32768). One card can't split them, nor the dyn grid's share from `U2`'s.
+- **The 3060 is fill-bound.** The fill stage is 304 of 415 ms/q on `c194`. So OLD to NEW gains only 1.7-1.9% on the GNFS jobs, although the later rows cut TD's wall by 100-111 ms/q and the rank scan by 109-110 ms/q there; those gains hide behind the fill.
+- **`c135` again gained nothing, and its TD wall rose** (4.09 to 4.49 ms/q; on the 4070 SUPER 1.48 to 1.88). Both rentals show the same pattern on a one-slab job: about 0.5-3.5% wall against the 5070's −11.73% from row 68 alone. STATUS row 70 should be priced on Ada and Ampere.
+
+Row 64's default stays as it is. On the one NFS@Home job measured it gains 4.37% on Ampere and 2.44% on Ada, and the GNFS loss is 0.90%. Splitting the Ampere loss needs a `U2`-off switch and an Ampere rental with `nsys`, timing NEW, NEW without `U2`, and NODYN. If NEW without `U2` wins on all three jobs, the fix is a card rule: `U2` only above some L2 size. Kyle approved the follow-up the same day. `--no-fill-u2` is added (the default stays on), and `bench/ab_r64.sh -u` runs NEW, NOU2 and NODYN with no OLD arm.
+
 ## Finding 180 — Side-1 resieve / TD launch-order investigation (negative) and intra-q deferred `E[14]` join (`e14_1`, ported, gated & installed, 2026-12-02/03)
 
 ### 1. Pure TD launch reordering and co-residency knobs — falsified (`work/td-order/`)

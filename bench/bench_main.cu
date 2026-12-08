@@ -323,6 +323,10 @@ static void usage(void)
 "                   1-wave grid (ignoring --fill-blocks/--fill-threads) so\n"
 "                   stream-0 TD co-resides inside it [on; --no-fill-s0-dyn\n"
 "                   restores k_fill_atomic]\n"
+"  --fill-u2 / --no-fill-u2  --pipeline only; under --fill-s0-dyn, store side\n"
+"                   0's records and resieve index interleaved (uint2, 2x the\n"
+"                   index VRAM) when free VRAM allows [on; --no-fill-u2 keeps\n"
+"                   them in separate arrays]\n"
 "  --norm interp|horner  side 1's apply log-norm method\n"
 "                   [interp on sm_86/89/120 when shape fits, else horner]\n"
 "                   interp uses guarded 128-cell quadratic interpolation with\n"
@@ -1334,7 +1338,7 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
     cfg.fill_rows = -1; cfg.fill_row_bands = 0; cfg.resieve_rows = -1;
     cfg.fill_merge = -1; cfg.fill_merge_cut = 0; cfg.fill_skip57 = -1;
     cfg.fill_gate = -1; cfg.fill_gate_shift = FILL_GATE_SHIFT_DEFAULT;
-    cfg.fill_gate_shift_default = 0; cfg.fill_s0_dyn = 1;
+    cfg.fill_gate_shift_default = 0; cfg.fill_s0_dyn = 1; cfg.fill_u2 = 1;
     cfg.resieve_scan = -1; cfg.resieve_scan_cap = 0; cfg.resieve_scan_pairs = 0;
     cfg.norm_gate = -1;
     cfg.sparse_apply = -1; cfg.sparse_apply_default = 0; cfg.sparse_apply_rows = 0;
@@ -1559,6 +1563,8 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
         }
         else if (!strcmp(argv[i], "--fill-s0-dyn")) { cfg.fill_s0_dyn = 1; }
         else if (!strcmp(argv[i], "--no-fill-s0-dyn")) { cfg.fill_s0_dyn = 0; }
+        else if (!strcmp(argv[i], "--fill-u2")) { cfg.fill_u2 = 1; }
+        else if (!strcmp(argv[i], "--no-fill-u2")) { cfg.fill_u2 = 0; }
         else if (!strcmp(argv[i], "--resieve-scan")) { cfg.resieve_scan = 1; }
         else if (!strcmp(argv[i], "--no-resieve-scan")) { cfg.resieve_scan = 0; }
         else if (!strcmp(argv[i], "--norm-gate")) { cfg.norm_gate = 1; }
@@ -2931,6 +2937,7 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
             "--slab-fill-ahead", "--no-slab-fill-ahead", "--slab-fill-blocks",
             "--td-ahead", "--no-td-ahead",
             "--fill-gate-shift", "--fill-s0-dyn", "--no-fill-s0-dyn",
+            "--fill-u2", "--no-fill-u2",
             "--resieve-scan", "--no-resieve-scan",
             "--resieve-scan-cap", "--resieve-scan-pairs", "--no-row-cap",
             "--norm-gate", "--no-norm-gate",

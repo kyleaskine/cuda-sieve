@@ -6,7 +6,10 @@
 # --pipeline. It runs its own one-wave grid (SMs x 8 blocks of 128 threads)
 # and ignores --fill-blocks, so on sm_86/sm_89 at logI 16 side 0 no longer
 # gets those cards' built-in 589824 grid (TUNED_CARD_FILL_BLOCKS: -22 to -24%
-# wall on the 3060, findings 161 and 178). Only the RTX 5070 has timed it.
+# wall on the 3060, findings 161 and 178). Finding 179: the 4070 SUPER gained
+# on every job (section 6); the 3060 gained 4.37% on de222b73 but lost 0.90%
+# on c194 and AS276, with the apply up on all three (section 7). -u splits
+# that: is it the dyn grid or the interleaved uint2 records?
 #
 # Builds the arms for THIS card (GPU_ARCH=native) in throwaway git worktrees
 # under $AB_DIR (default work/ab_r64 in the repo; cached by commit), so
@@ -16,14 +19,18 @@
 #   OLD    the commit before row 64 (auto: parent of the commit that
 #          introduced k_fill_s0_dyn, cec862e), or -b REV, or -o BINARY.
 #          -b 27f433a (finding 178's NEW) also folds in rows 63 and 50 part 2.
-#   NEW    HEAD (rows 64-66), or -n BINARY
+#   NEW    HEAD, or -n BINARY
 #   NODYN  NEW --no-fill-s0-dyn: side 0 back on k_fill_atomic at this card's
 #          grid. Also drops row 64's interleaved uint2 records, which need
 #          k_fill_s0_dyn. Run only on jobs where NEW runs k_fill_s0_dyn.
+#   NOU2   NEW --no-fill-u2: k_fill_s0_dyn with separate record and index
+#          arrays. Run only where NEW runs k_fill_s0_dyn with uint2 records
+#          (free VRAM decides) and NEW knows --no-fill-u2.
 #   G3     NEW --fill-gate-shift 3: row 64's shift-2 gate undone. Run only
 #          where NEW takes shift 2 as this card's default (>= 48 MB L2: the
 #          4080 SUPER yes, the 3060 no).
-#   NEW vs NODYN is the question; OLD vs NEW is rows 64-66 together.
+#   NEW vs NODYN is row 64's question. NOU2 vs NODYN is the dyn grid alone,
+#   NEW vs NOU2 the uint2 records alone. OLD vs NEW is everything since row 64.
 #
 # Jobs (-j, default "de222b73 c194 AS276 c135"):
 #   de222b73  /tmp/ggnfs-client/files/de222b73... (skipped if absent),
@@ -31,13 +38,16 @@
 #   c194      oracle/c194.job,  I16, 60 q
 #   AS276     oracle/AS276.job, I16, 150 q
 #   c135      oracle/c135.job,  I13 one slab: k_fill_s0_dyn never runs there,
-#             so OLD vs NEW only (rows 65-66 on a small job)
+#             so OLD vs NEW only (rows 65 onward on a small job)
+# -u, the uint2 follow-up: no OLD arm, jobs default to "de222b73 c194 AS276",
+#   and NEW must know --no-fill-u2 (commit it first: NEW is built from HEAD).
 # Arm order rotates every round. Roughly 1 to 1.5 h on a 3060 with the
 # default 4 rounds, plus two builds; a third of that on a 4080 SUPER.
 #
-# Usage: bash bench/ab_r64.sh [-r ROUNDS] [-b BASE_REV] [-o OLD_BIN]
+# Usage: bash bench/ab_r64.sh [-u] [-r ROUNDS] [-b BASE_REV] [-o OLD_BIN]
 #                             [-n NEW_BIN] [-j "JOBS"]
 # Env: AB_DIR, RUN_TIMEOUT (1800 s per run), FORCE=1, SKIP_PROF=1 (no nsys).
+# nsys: from PATH, else /usr/local/cuda/bin or /opt/nvidia/nsight-systems/*/bin.
 # Refuses with a CUDA NFS@Home client running (FORCE=1 overrides).
 # CUDA_DEVICE_ORDER=PCI_BUS_ID. Everything printed also goes to
 # $AB_DIR/ab_r64.<host>.<time>.log. Exits nonzero on any failed build or run,
@@ -45,15 +55,22 @@
 # mismatch (a missing or failing nsys is not counted).
 set -u -o pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd) || exit 1
-ROUNDS=4; BASE=; OLDBIN=; NEWBIN=
-JOBS="de222b73 c194 AS276 c135"
-while getopts r:b:o:n:j:h opt; do
+ROUNDS=4; BASE=; OLDBIN=; NEWBIN=; U2RUN=0
+JOBS=
+while getopts ur:b:o:n:j:h opt; do
   case $opt in
+    u) U2RUN=1 ;;
     r) ROUNDS=$OPTARG ;; b) BASE=$OPTARG ;; o) OLDBIN=$OPTARG ;;
     n) NEWBIN=$OPTARG ;; j) JOBS=$OPTARG ;;
-    *) sed -n '2,45p' "$0"; exit 2 ;;
+    *) sed -n '2,55p' "$0"; exit 2 ;;
   esac
 done
+if [ -z "$JOBS" ]; then
+  if [ "$U2RUN" -eq 1 ]; then JOBS="de222b73 c194 AS276"; else JOBS="de222b73 c194 AS276 c135"; fi
+fi
+if [ "$U2RUN" -eq 1 ] && { [ -n "$BASE" ] || [ -n "$OLDBIN" ]; }; then
+  echo "bad: -u runs no OLD arm, so -b and -o do not apply"; exit 2
+fi
 case $ROUNDS in ''|*[!0-9]*|0) echo "bad -r: $ROUNDS (want a positive integer)"; exit 2 ;; esac
 SKIP_PROF=${SKIP_PROF:-0}
 
@@ -78,6 +95,13 @@ if cuda_client && [ -z "${FORCE:-}" ]; then
 fi
 others=$(nvidia-smi --query-compute-apps=pid,process_name --format=csv,noheader 2>/dev/null)
 [ -n "$others" ] && echo "WARNING: other compute processes on the card: $others"
+NSYS=$(command -v nsys 2>/dev/null ||
+       ls -1 /usr/local/cuda/bin/nsys /opt/nvidia/nsight-systems/*/bin/nsys 2>/dev/null | tail -1)
+if [ "$SKIP_PROF" != 1 ] && { [ -z "$NSYS" ] || ! "$NSYS" --version >/dev/null 2>&1; }; then
+  echo "NOTE: no usable nsys, so the profile step will be skipped. Install Nsight Systems"
+  echo "      (e.g. apt install nsight-systems-cli) and rerun, or set SKIP_PROF=1 to silence this."
+  NSYS=
+fi
 
 # Build REV's bench (and fbgen_gpu when $2 is "fb") for this card; prints the
 # directory holding the binaries. Cached in $W by commit.
@@ -107,7 +131,7 @@ if [ -n "$(git -C "$REPO" status --porcelain -- bench 2>/dev/null | grep -v 'ab_
 fi
 
 has_dyn() { git -C "$REPO" grep -q 'k_fill_s0_dyn' "$1" -- bench/pipeline.cuh; }
-if [ -z "$OLDBIN" ] && [ -z "$BASE" ]; then
+if [ "$U2RUN" -eq 0 ] && [ -z "$OLDBIN" ] && [ -z "$BASE" ]; then
   BASE=$(git -C "$REPO" log -S 'k_fill_s0_dyn' --reverse --format='%P' -- bench/pipeline.cuh 2>/dev/null |
          head -1 | awk '{print $1}')
   [ -n "$BASE" ] || { echo "REFUSE: cannot find the commit that introduced k_fill_s0_dyn; pass -b or -o"; exit 2; }
@@ -122,8 +146,16 @@ else
   NEWREV="given"; FBGEN=$(dirname "$NEWBIN")/fbgen_gpu
 fi
 [ -x "$FBGEN" ] || { echo "FAIL: no fbgen_gpu next to NEW ($FBGEN)"; exit 1; }
+# Does NEW know --no-fill-u2? (bench --help may exit nonzero.)
+HAS_NOU2=0
+{ "$NEWBIN" --help 2>&1 || true; } | grep -q -- '--no-fill-u2' && HAS_NOU2=1
+if [ "$U2RUN" -eq 1 ] && [ "$HAS_NOU2" -eq 0 ]; then
+  echo "REFUSE: -u needs a NEW that knows --no-fill-u2 ($NEWBIN, $NEWREV); commit it or pass -n"; exit 2
+fi
 
-if [ -z "$OLDBIN" ]; then
+if [ "$U2RUN" -eq 1 ]; then
+  OLDREV="none (-u)"
+elif [ -z "$OLDBIN" ]; then
   OLDREV=$(git -C "$REPO" rev-parse --short "$BASE^{commit}") || { echo "REFUSE: bad -b $BASE"; exit 2; }
   if has_dyn "$OLDREV"; then
     echo "REFUSE: OLD ($OLDREV) already contains k_fill_s0_dyn; pass -b with a commit before row 64"; exit 2
@@ -133,7 +165,7 @@ if [ -z "$OLDBIN" ]; then
 else
   OLDREV="given"
 fi
-echo "OLD: $OLDBIN ($OLDREV, sha256 $(sha256sum "$OLDBIN" | cut -c1-8))"
+[ "$U2RUN" -eq 1 ] || echo "OLD: $OLDBIN ($OLDREV, sha256 $(sha256sum "$OLDBIN" | cut -c1-8))"
 echo "NEW: $NEWBIN ($NEWREV, sha256 $(sha256sum "$NEWBIN" | cut -c1-8))"
 echo "rounds: $ROUNDS, --no-tuned, arm order rotated each round"
 
@@ -166,7 +198,8 @@ job() {
 }
 
 arm_bin()   { case $1 in OLD) echo "$OLDBIN" ;; *) echo "$NEWBIN" ;; esac; }
-arm_flags() { case $1 in NODYN) echo "--no-fill-s0-dyn" ;; G3) echo "--fill-gate-shift 3" ;; esac; }
+arm_flags() { case $1 in NODYN) echo "--no-fill-s0-dyn" ;; NOU2) echo "--no-fill-u2" ;;
+                         G3) echo "--fill-gate-shift 3" ;; esac; }
 
 # run JOB ARM ROUND: prints "wall fill apply tdwall rankscan" (ms/q);
 # relations -> $W/rel.JOB.ARM, output -> $W/out.JOB.ARM.ROUND.
@@ -182,7 +215,11 @@ run() {
   case $arm in
     OLD)   ! grep -q 'k_fill_s0_dyn' "$out" || { echo "(OLD ran k_fill_s0_dyn)"; return 1; } ;;
     NEW)   if [ "$DYN" -eq 1 ] && ! grep -q 'runs k_fill_s0_dyn' "$out"; then
-             echo "(NEW did not run k_fill_s0_dyn)"; return 1; fi ;;
+             echo "(NEW did not run k_fill_s0_dyn)"; return 1; fi
+           if [ "$U2" -eq 1 ] && ! grep -q 'runs k_fill_s0_dyn.*interleaved uint2 records' "$out"; then
+             echo "(NEW did not get uint2 records this time)"; return 1; fi ;;
+    NOU2)  grep -q 'runs k_fill_s0_dyn.*separate record and index arrays (--no-fill-u2)' "$out" ||
+             { echo "(NOU2 did not run k_fill_s0_dyn with separate arrays)"; return 1; } ;;
     NODYN) grep -q -- '--fill-s0-dyn: off (--no-fill-s0-dyn)' "$out" || { echo "(NODYN still ran k_fill_s0_dyn)"; return 1; } ;;
     G3)    grep -qE -- '--fill-gate: .*1 gate bit per 8 positions' "$out" || { echo "(G3 did not run gate shift 3)"; return 1; } ;;
   esac
@@ -206,7 +243,7 @@ for j in $JOBS; do
   if [ $jr -eq 1 ]; then echo "  skipped: files not found"; skipped="$skipped $j"; continue; fi
   [ $jr -eq 0 ] || { fail=$((fail+1)); continue; }
   # Warm-up on NEW: what this card does on this job decides the arms.
-  DYN=0
+  DYN=0; U2=0
   v=$(run "$j" NEW 0) || { echo "  FAIL: warm-up $v ($W/out.$j.NEW.0)"; fail=$((fail+1)); continue; }
   wo=$W/out.$j.NEW.0
   dl=$(grep -m1 -oE 'dev 0: [^,)]+' "$wo"); [ -n "$dl" ] && GPUNAME=${dl#dev 0: }
@@ -215,9 +252,17 @@ for j in $JOBS; do
   grep -m1 -E -- '^  --fill-gate: ' "$wo"
   grep -m1 -E -- '^  --fill-s0-dyn: ' "$wo"
   grep -q 'runs k_fill_s0_dyn' "$wo" && DYN=1
-  arms="OLD NEW"
+  grep -q 'runs k_fill_s0_dyn.*interleaved uint2 records' "$wo" && U2=1
+  if [ "$U2RUN" -eq 1 ]; then arms="NEW"; else arms="OLD NEW"; fi
   [ "$DYN" -eq 1 ] && arms="$arms NODYN"
-  grep -qE -- "--fill-gate: .*1 gate bit per 4 positions, this card's default" "$wo" && arms="$arms G3"
+  if [ "$U2" -eq 1 ] && [ "$HAS_NOU2" -eq 1 ]; then arms="$arms NOU2"
+  elif [ "$DYN" -eq 1 ] && [ "$U2" -eq 0 ]; then echo "  no uint2 records on this job here (free VRAM): no NOU2 arm"
+  elif [ "$DYN" -eq 1 ]; then echo "  NEW does not know --no-fill-u2: no NOU2 arm"; fi
+  [ "$U2RUN" -eq 1 ] || ! grep -qE -- "--fill-gate: .*1 gate bit per 4 positions, this card's default" "$wo" ||
+    arms="$arms G3"
+  if [ "$DYN" -eq 0 ] && [ "$U2RUN" -eq 1 ]; then
+    echo "  k_fill_s0_dyn does not run on this job here: nothing to compare without OLD"; continue
+  fi
   [ "$DYN" -eq 1 ] || echo "  k_fill_s0_dyn does not run on this job here: OLD vs NEW only"
   [ "$DYN" -eq 1 ] && [ -z "$prof_job" ] && { prof_job=$j; prof_arms=$arms; }
   read -r -a A <<< "$arms"; n=${#A[@]}
@@ -257,11 +302,17 @@ for j in $JOBS; do
             OLD)   note="$(pct "$wa" "$wn") NEW vs OLD, NEW faster in $(beats NEW OLD)" ;;
             NEW)   note="" ;;
             NODYN) note="$(pct "$wa" "$wn") NEW vs NODYN, NEW faster in $(beats NEW NODYN)" ;;
+            NOU2)  note="$(pct "$wa" "$wn") NEW vs NOU2, NEW faster in $(beats NEW NOU2)" ;;
             G3)    note="$(pct "$wa" "$wn") NEW vs G3, NEW faster in $(beats NEW G3)" ;;
           esac
           printf '  %-6s %9.2f  %-40s %8.2f %8.2f %8.2f %9.2f\n' "$a" "$wa" "$note" \
             "$(med "$a" 4)" "$(med "$a" 5)" "$(med "$a" 6)" "$(med "$a" 7)"
-        done)
+        done
+        # the dyn grid alone: k_fill_s0_dyn without uint2 against k_fill_atomic
+        if [[ " ${A[*]} " == *" NOU2 "* && " ${A[*]} " == *" NODYN "* ]]; then
+          printf '  NOU2 vs NODYN (dyn grid alone): %s, NOU2 faster in %s\n' \
+            "$(pct "$(med NODYN 3)" "$(med NOU2 3)")" "$(beats NOU2 NODYN)"
+        fi)
   printf '%s\n' "$blk" | sed 's/^/==> /'
   summary="$summary$blk"$'\n'
 done
@@ -271,19 +322,19 @@ done
 # 589824 grid starve TD on the 3060). 6 q, no --cofactor. Not counted in fail.
 if [ "$SKIP_PROF" != 1 ] && [ -n "$prof_job" ] && job "$prof_job"; then
   echo; echo "=== nsys ($prof_job, 6 q, optional)"
-  if command -v nsys >/dev/null 2>&1 && nsys --version >/dev/null 2>&1; then
+  if [ -n "$NSYS" ]; then
     for a in $prof_arms; do
       rep=$W/nsys.$prof_job.$a
       rm -f "$rep.nsys-rep" "$rep.sqlite"
       # shellcheck disable=SC2046
-      if (cd "$W" && timeout -k 10 300 nsys profile --trace=cuda --sample=none --cpuctxsw=none -f true -o "$rep" \
+      if (cd "$W" && timeout -k 10 300 "$NSYS" profile --trace=cuda --sample=none --cpuctxsw=none -f true -o "$rep" \
           "$(arm_bin "$a")" --pipeline --no-tuned --device 0 --poly "$POLY" --fb1 "$FB" $ARGS --nq 6 \
           $(arm_flags "$a")) > "$W/nsys.$prof_job.$a.log" 2>&1; then
         echo "  [$a]"
-        st=$(nsys stats --report cuda_gpu_kern_sum "$rep.nsys-rep" 2>/dev/null ||
-             nsys stats --report gpukernsum "$rep.nsys-rep" 2>/dev/null || true)
+        st=$("$NSYS" stats --report cuda_gpu_kern_sum "$rep.nsys-rep" 2>/dev/null ||
+             "$NSYS" stats --report gpukernsum "$rep.nsys-rep" 2>/dev/null || true)
         printf '%s\n' "$st" |
-          grep -E 'Time ?\(%\)|k_fill_s0_dyn|k_fill_atomic|k_apply[^_]|k_apply$|k_group_counts|k_emit_ranked|k_build_summary_g|k_resieve' |
+          grep -E 'Time ?\(%\)|k_fill_s0_dyn|k_fill_atomic|k_apply|k_record_scan|k_group_counts|k_emit_ranked|k_build_summary_g|k_resieve' |
           cut -c1-180 | sed 's/^/    /'
       else
         echo "  [$a] nsys failed (skipped; see $W/nsys.$prof_job.$a.log)"
