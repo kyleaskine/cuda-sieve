@@ -1562,21 +1562,24 @@ typedef struct {
 /* One launch, bracketed, so the valve above has something real to read. An
  * event record forces ordering, so this measures the FIRST slice of the first
  * round and nothing else; the rest of the flush is untouched. */
-typedef struct { cudaEvent_t a, b; int armed, fired; } cof_peak_t;
+typedef struct { cudaEvent_t a, b; int armed, fired; uint32_t slice; int width; } cof_peak_t;
 static cof_peak_t *g_cof_peak;
 
 template <int L>
-static void cf_run_rounds(const mz<L> *d_n, mz<L> lim2, uint32_t lpb, uint32_t n,
-                          uint8_t *d_status, uint64_t *d_fac, uint8_t *d_nfac,
-                          const cf_sched_t *S, const cf_work_t *W,
-                          unsigned long long *d_iters, int blocks, int threads)
+static void cf_run_rounds_stream(const mz<L> *d_n, mz<L> lim2, uint32_t lpb, uint32_t n,
+                                 uint8_t *d_status, uint64_t *d_fac, uint8_t *d_nfac,
+                                 const cf_sched_t *S, const cf_work_t *W,
+                                 unsigned long long *d_iters, int blocks, int threads,
+                                 cudaStream_t stream, cof_peak_t *peak,
+                                 uint32_t max_live = 0u)
 {
     const uint32_t nb = (n + TD_SCAN_BLK - 1) / TD_SCAN_BLK;
+    const uint32_t live_bound = (max_live && max_live < n) ? max_live : n;
     if (!n) return;
     /* Zeroed per side per batch, on the stream every launch here uses. NULL
      * -- nothing written -- unless the rule can actually fire. */
     uint8_t *part = (S->abort_after && S->abort_after < S->rounds) ? W->d_part : NULL;
-    if (part) cudaMemsetAsync(part, 0, n, 0);
+    if (part) cudaMemsetAsync(part, 0, n, stream);
     /* Clamped, not passed through: k_cofac's __launch_bounds__ makes
      * COFAC_THREADS_MAX a hard ceiling, and --threads may be wider for the
      * other kernels. The stride loop covers [ibeg, iend) at any width. */
@@ -1610,54 +1613,64 @@ static void cf_run_rounds(const mz<L> *d_n, mz<L> lim2, uint32_t lpb, uint32_t n
          * function of the status array alone and the output stays reproducible
          * byte for byte. Three small kernels over the batch -- microseconds
          * against a stage that runs for tens of milliseconds. */
-        k_cof_selflags<<<blocks, threads>>>(n, d_status, W->d_flag, part,
-                                            part && r >= S->abort_after);
-        k_scan_pass1<<<nb, TD_SCAN_BLK>>>(W->d_flag, n, W->d_off, W->d_bsum);
-        k_scan_pass2<<<1, 1024>>>(W->d_bsum, nb);
-        k_scan_pass3<<<nb, TD_SCAN_BLK>>>(W->d_off, n, W->d_bsum);
-        k_cof_selscatter<<<blocks, threads>>>(n, W->d_flag, W->d_off,
-                                              W->d_sel, W->d_nsel);
+        k_cof_selflags<<<blocks, threads, 0, stream>>>(n, d_status, W->d_flag, part,
+                                                       part && r >= S->abort_after);
+        k_scan_pass1<<<nb, TD_SCAN_BLK, 0, stream>>>(W->d_flag, n, W->d_off, W->d_bsum);
+        k_scan_pass2<<<1, 1024, 0, stream>>>(W->d_bsum, nb);
+        k_scan_pass3<<<nb, TD_SCAN_BLK, 0, stream>>>(W->d_off, n, W->d_bsum);
+        k_cof_selscatter<<<blocks, threads, 0, stream>>>(n, W->d_flag, W->d_off,
+                                                         W->d_sel, W->d_nsel);
         /* One launch per record slice. chunk 0 (or any value covering the
-         * batch) gives exactly one launch over [0, n) -- the original single
-         * launch, same grid, same arguments -- so the default path is
-         * unchanged. Slices are cut against n rather than the live count
-         * because the count lives on the device; see k_cofac. */
-        uint32_t step = (S->chunk < n) ? S->chunk : n;
-        if (!step) step = n;   /* b += 0 would never terminate */
-        for (uint32_t b = 0; b < n; b += step) {
-            const uint32_t e = (n - b > step) ? b + step : n;
+         * batch) gives exactly one launch over [0, live_bound) -- the original
+         * single launch, same grid, same arguments -- so the default path is
+         * unchanged. Slices are cut against live_bound rather than the device
+         * live count because the count lives on the device; see k_cofac. */
+        uint32_t step = (S->chunk < live_bound) ? S->chunk : live_bound;
+        if (!step) step = live_bound;   /* b += 0 would never terminate */
+        for (uint32_t b = 0; b < live_bound; b += step) {
+            const uint32_t e = (live_bound - b > step) ? b + step : live_bound;
             /* The flush's worst-case launch; see the safety valve above. */
-            const int _peak = (r == 0 && b == 0 && g_cof_peak
-                               && g_cof_peak->armed);
+            const int _peak = (r == 0 && b == 0 && peak && peak->armed);
             /* k_cofac_ecm hands out [b, e) from this counter, so every launch
              * starts it from zero. Same stream as the launch. */
-            if (S->method) cudaMemsetAsync(W->d_next, 0, sizeof(uint32_t), 0);
-            if (_peak) cudaEventRecord(g_cof_peak->a);
+            if (S->method) cudaMemsetAsync(W->d_next, 0, sizeof(uint32_t), stream);
+            if (_peak) cudaEventRecord(peak->a, stream);
             if (S->method) {
                 if (S->ecm->s2nv)
-                    k_cofac_ecm<L, 1><<<blocks, kth>>>(
+                    k_cofac_ecm<L, 1><<<blocks, kth, 0, stream>>>(
                         d_n, lim2, lpb, (uint32_t)(r + 1), S->curves,
                         W->d_sel, W->d_nsel, W->d_next, d_status, d_fac, d_nfac,
                         d_iters, S->ecm->d_prac, S->ecm->nprac, S->ecm->d_s2mask,
                         S->ecm->s2vmin, S->ecm->s2nv, b, e, part, rlanes);
                 else
-                    k_cofac_ecm<L, 0><<<blocks, kth>>>(
+                    k_cofac_ecm<L, 0><<<blocks, kth, 0, stream>>>(
                         d_n, lim2, lpb, (uint32_t)(r + 1), S->curves,
                         W->d_sel, W->d_nsel, W->d_next, d_status, d_fac, d_nfac,
                         d_iters, S->ecm->d_prac, S->ecm->nprac, NULL, 0, 0,
                         b, e, part, rlanes);
             } else {
-                k_cofac<L, 0, 0><<<blocks, kth>>>(
+                k_cofac<L, 0, 0><<<blocks, kth, 0, stream>>>(
                     d_n, lim2, lpb, (uint32_t)(r + 1), S->budget << r,
                     W->d_sel, W->d_nsel, d_status, d_fac, d_nfac, d_iters,
                     NULL, 0, NULL, 0, 0, b, e, part);
             }
             if (_peak) {
-                cudaEventRecord(g_cof_peak->b);
-                g_cof_peak->armed = 0; g_cof_peak->fired = 1;
+                cudaEventRecord(peak->b, stream);
+                peak->armed = 0; peak->fired = 1;
+                peak->slice = e; peak->width = L;
             }
         }
     }
+}
+
+template <int L>
+static void cf_run_rounds(const mz<L> *d_n, mz<L> lim2, uint32_t lpb, uint32_t n,
+                          uint8_t *d_status, uint64_t *d_fac, uint8_t *d_nfac,
+                          const cf_sched_t *S, const cf_work_t *W,
+                          unsigned long long *d_iters, int blocks, int threads)
+{
+    cf_run_rounds_stream<L>(d_n, lim2, lpb, n, d_status, d_fac, d_nfac,
+                            S, W, d_iters, blocks, threads, 0, g_cof_peak);
 }
 
 /* lim^2 at a given width, or -1 if it does not fit.
@@ -1721,6 +1734,332 @@ static int cf_run_rounds_dyn(int L, const uint32_t *d_n, uint64_t lim,
             " (CF_LMAX = %d)\n", L, CF_LMAX);
     return -1;
 }
+
+#if CF_LMAX >= 4
+/* ---- mixed-width 3/4-limb co-resident ECM (row 69) ---------------------- *
+ *
+ * A 4-limb algebraic side (mfba > 96, e.g. snfs301 mfba=98 or AS276 mfba=101)
+ * carries 54-79% of its surviving cofactors below 2^96. mz_mul<3> accepts any
+ * odd n < 2^96 (v[3] == 0) with zero local-memory spills vs L=4's spills (~1.43x
+ * faster per work unit), and gives bit-identical split factors and work counts.
+ *
+ * Running L=3 and L=4 sequentially on one stream regresses (+3% to +13%): it
+ * drops sub-batches into k_cofac_ecm's 0.5*rlanes < live < rlanes dead zone
+ * (G = 1 on an underfilled wave) and doubles late-round tails. Running both
+ * concurrently on two non-blocking streams with SM-matched block budgets lets
+ * a zero-spill L=3 block (24 KB SMEM) share every SM with an L=4 block (32 KB
+ * SMEM), hitting -23% to -27% algebraic ECM on snfs301 and -5% to -12% on AS276
+ * with 0 diffs across status, abort flags, factors, iters and relation bytes.
+ * When co-residency is unavailable (blocks < 2*nsm or occupancy < 2 blk/SM),
+ * we skip partitioning altogether and run uniform 4-limb ECM.
+ */
+static constexpr uint8_t CF_MASKED_L3 = 0xFEu;
+
+enum {
+    CF_MIX_NONE = 0,
+    CF_MIX_CORES = 1,     /* 2-stream co-resident L=3 + L=4 */
+    CF_MIX_SINGLE3 = 2,   /* single-width 3-limb (all live cofactors <= 96 bits) */
+    CF_MIX_SINGLE4 = 3,   /* single-width 4-limb (all live cofactors > 96 bits) */
+    CF_MIX_UNIFORM4 = 4   /* uniform 4-limb fallback (co-residency unavailable) */
+};
+
+static void cf_mix_report_once(uint8_t *seen_mask, const char *who, int mode)
+{
+    if (!seen_mask || mode <= CF_MIX_NONE || mode > CF_MIX_UNIFORM4) return;
+    const uint8_t bit = (uint8_t)(1u << mode);
+    if (*seen_mask & bit) return;
+    *seen_mask |= bit;
+    static const char *const nm[5] = {
+        "none",
+        "2-stream co-resident (3+4 limbs)",
+        "single-width 3-limb (all live <=96 bits)",
+        "single-width 4-limb (all live >96 bits)",
+        "uniform 4-limb fallback (co-residency unavailable)"
+    };
+    printf("  cofactor mixed-width: %s schedule: %s\n", who, nm[mode]);
+}
+
+__global__ void k_cof_part_flags3(uint32_t n, const uint8_t *__restrict st,
+                                  const mz<4> *__restrict c4,
+                                  uint32_t *__restrict flag3,
+                                  uint32_t *__restrict d_n4)
+{
+    uint32_t loc4 = 0;
+    const uint64_t stride = bench_grid_stride_x();
+    for (uint64_t tt = bench_grid_thread_x(); tt < n; tt += stride) {
+        const uint32_t t = (uint32_t)tt;
+        const int live = (st[t] == CF_INCOMPLETE);
+        const int fit3 = live && (c4[t].v[3] == 0u);
+        flag3[t] = fit3 ? 1u : 0u;
+        if (live && !fit3) loc4++;
+    }
+    if (d_n4 && loc4) atomicAdd(d_n4, loc4);
+}
+
+__global__ void k_cof_part_pack3(uint32_t n, uint8_t *__restrict st,
+                                 const mz<4> *__restrict c4,
+                                 const uint32_t *__restrict flag3,
+                                 const uint32_t *__restrict off3,
+                                 mz<3> *__restrict c3, uint32_t *__restrict map3,
+                                 uint8_t *__restrict st3, uint8_t *__restrict nsp3,
+                                 uint32_t *__restrict d_n3)
+{
+    const uint64_t stride = bench_grid_stride_x();
+    for (uint64_t tt = bench_grid_thread_x(); tt < n; tt += stride) {
+        const uint32_t t = (uint32_t)tt;
+        if (flag3[t]) {
+            const uint32_t p = off3[t];
+            mz<3> v;
+            v.v[0] = c4[t].v[0];
+            v.v[1] = c4[t].v[1];
+            v.v[2] = c4[t].v[2];
+            c3[p] = v;
+            map3[p] = t;
+            st3[p] = CF_INCOMPLETE;
+            nsp3[p] = 0u;
+            st[t] = CF_MASKED_L3;
+        }
+        if (t == n - 1u) *d_n3 = off3[t] + flag3[t];
+    }
+}
+
+__global__ void k_cof_part_unpack3(uint32_t n3, const uint32_t *__restrict map3,
+                                   const uint8_t *__restrict st3,
+                                   const uint64_t *__restrict sp3,
+                                   const uint8_t *__restrict nsp3,
+                                   const uint8_t *__restrict part3,
+                                   const unsigned long long *__restrict iters3,
+                                   uint8_t *__restrict st,
+                                   uint64_t *__restrict sp,
+                                   uint8_t *__restrict nsp,
+                                   uint8_t *__restrict part,
+                                   unsigned long long *__restrict iters)
+{
+    const uint64_t stride = bench_grid_stride_x();
+    for (uint64_t pp = bench_grid_thread_x(); pp < n3; pp += stride) {
+        const uint32_t p = (uint32_t)pp;
+        const uint32_t t = map3[p];
+        const uint8_t s = st3[p];
+        st[t] = s;
+        if (part && part3) part[t] = part3[p];
+        if (iters && iters3) iters[t] = iters3[p];
+        if (s == CF_OK) {
+            const uint8_t k = nsp3[p];
+            nsp[t] = k;
+            for (uint32_t i = 0; i < k; i++)
+                sp[(size_t)t * CF_MAXFAC + i] = sp3[(size_t)p * CF_MAXFAC + i];
+        }
+    }
+}
+
+typedef struct {
+    int ready;
+    uint32_t cap;
+    int nsm;
+    mz<3> *d_c3;
+    uint32_t *d_map3;
+    uint8_t *d_st3, *d_nsp3;
+    uint64_t *d_sp3;
+    cf_work_t W3;
+    uint32_t *d_counts, *h_counts;   /* [0]=n3, [1]=n4 */
+    unsigned long long *d_iters3;    /* optional: standalone --cofac only */
+    cudaStream_t s3, s4;
+    cudaEvent_t ev_fork, ev_j3, ev_j4;
+} cf_mix_t;
+
+static void cf_mix_free(cf_mix_t *M)
+{
+    if (!M) return;
+    cudaFree(M->d_c3); cudaFree(M->d_map3);
+    cudaFree(M->d_st3); cudaFree(M->d_nsp3); cudaFree(M->d_sp3);
+    cudaFree(M->W3.d_flag); cudaFree(M->W3.d_off); cudaFree(M->W3.d_bsum);
+    cudaFree(M->W3.d_sel); cudaFree(M->W3.d_nsel); cudaFree(M->W3.d_part);
+    cudaFree(M->d_counts);
+    if (M->h_counts) cudaFreeHost(M->h_counts);
+    cudaFree(M->d_iters3);
+    if (M->s3) cudaStreamDestroy(M->s3);
+    if (M->s4) cudaStreamDestroy(M->s4);
+    if (M->ev_fork) cudaEventDestroy(M->ev_fork);
+    if (M->ev_j3) cudaEventDestroy(M->ev_j3);
+    if (M->ev_j4) cudaEventDestroy(M->ev_j4);
+    memset(M, 0, sizeof(*M));
+}
+
+static int cf_mix_init(cf_mix_t *M, uint32_t cap, int need_iters)
+{
+    const uint32_t nb = (cap + TD_SCAN_BLK - 1u) / TD_SCAN_BLK;
+    int dev = 0;
+    memset(M, 0, sizeof(*M));
+    if (!cap) return 0;
+    M->cap = cap;
+#define CF_MIX_CK(x) do {                                                     \
+        cudaError_t _e = (x);                                                 \
+        if (_e != cudaSuccess) {                                              \
+            (void)cudaGetLastError();                                         \
+            fprintf(stderr, "  cofac: mixed-width scratch alloc failed (%s);" \
+                    " falling back to uniform 4-limb\n",                      \
+                    cudaGetErrorString(_e));                                  \
+            cf_mix_free(M);                                                   \
+            (void)cudaGetLastError();                                         \
+            return -1;                                                        \
+        }                                                                     \
+    } while (0)
+    CF_MIX_CK(cudaGetDevice(&dev));
+    CF_MIX_CK(cudaDeviceGetAttribute(&M->nsm, cudaDevAttrMultiProcessorCount, dev));
+    CF_MIX_CK(cudaMalloc(&M->d_c3, (size_t)cap * sizeof(mz<3>)));
+    CF_MIX_CK(cudaMalloc(&M->d_map3, (size_t)cap * 4));
+    CF_MIX_CK(cudaMalloc(&M->d_st3, cap));
+    CF_MIX_CK(cudaMalloc(&M->d_nsp3, cap));
+    CF_MIX_CK(cudaMalloc(&M->d_sp3, (size_t)cap * CF_MAXFAC * 8));
+    CF_MIX_CK(cudaMalloc(&M->W3.d_flag, (size_t)cap * 4));
+    CF_MIX_CK(cudaMalloc(&M->W3.d_off, (size_t)cap * 4));
+    CF_MIX_CK(cudaMalloc(&M->W3.d_bsum, (size_t)nb * 4));
+    CF_MIX_CK(cudaMalloc(&M->W3.d_sel, (size_t)cap * 4));
+    CF_MIX_CK(cudaMalloc(&M->W3.d_nsel, 8));
+    CF_MIX_CK(cudaMalloc(&M->W3.d_part, cap));
+    M->W3.d_next = M->W3.d_nsel + 1;
+    CF_MIX_CK(cudaMalloc(&M->d_counts, 8));
+    CF_MIX_CK(cudaHostAlloc((void **)&M->h_counts, 8, cudaHostAllocDefault));
+    if (need_iters) CF_MIX_CK(cudaMalloc(&M->d_iters3, (size_t)cap * 8));
+    CF_MIX_CK(cudaStreamCreateWithFlags(&M->s3, cudaStreamNonBlocking));
+    CF_MIX_CK(cudaStreamCreateWithFlags(&M->s4, cudaStreamNonBlocking));
+    CF_MIX_CK(cudaEventCreateWithFlags(&M->ev_fork, cudaEventDisableTiming));
+    CF_MIX_CK(cudaEventCreateWithFlags(&M->ev_j3, cudaEventDisableTiming));
+    CF_MIX_CK(cudaEventCreateWithFlags(&M->ev_j4, cudaEventDisableTiming));
+#undef CF_MIX_CK
+    M->ready = 1;
+    return 0;
+}
+
+static int cf_run_rounds_mixed(const mz<4> *d_n, uint64_t lim, uint32_t lpb, uint32_t n,
+                               uint8_t *d_status, uint64_t *d_fac, uint8_t *d_nfac,
+                               const cf_sched_t *S, const cf_work_t *W,
+                               cf_mix_t *M, unsigned long long *d_iters,
+                               int blocks, int threads,
+                               cof_peak_t *pk4, cof_peak_t *pk3,
+                               int *mode_out = NULL)
+{
+    if (mode_out) *mode_out = CF_MIX_NONE;
+    if (!n) return 0;
+    mz<4> lim2_4;
+    if (cf_lim2<4>(&lim2_4, lim)) return -1;
+
+    const int kth = (threads < COFAC_THREADS_MAX) ? threads : COFAC_THREADS_MAX;
+    /* Decide co-residency BEFORE partitioning: running L=3 then L=4
+     * sequentially on one stream regresses (+3% to +13% on AS276), so when
+     * co-residency is unavailable (e.g. blocks < 2*nsm or occupancy < 2 blk/SM)
+     * run uniform 4-limb ECM over the whole batch without scanning/packing. */
+    int nbk3 = 0, nbk4 = 0;
+    {
+        cudaError_t q3 = S->ecm->s2nv
+            ? cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nbk3, k_cofac_ecm<3, 1>, kth, 0)
+            : cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nbk3, k_cofac_ecm<3, 0>, kth, 0);
+        cudaError_t q4 = S->ecm->s2nv
+            ? cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nbk4, k_cofac_ecm<4, 1>, kth, 0)
+            : cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nbk4, k_cofac_ecm<4, 0>, kth, 0);
+        if (q3 != cudaSuccess || q4 != cudaSuccess) { (void)cudaGetLastError(); nbk3 = nbk4 = 0; }
+    }
+    const int can_cores = (M->nsm > 0 && nbk3 >= 2 && nbk4 >= 2 && blocks >= M->nsm * 2);
+    if (!can_cores) {
+        if (mode_out) *mode_out = CF_MIX_UNIFORM4;
+        cf_run_rounds_stream<4>(d_n, lim2_4, lpb, n, d_status, d_fac, d_nfac,
+                                S, W, d_iters, blocks, threads, 0, pk4);
+        return CUDA_CHECKED(cudaGetLastError()) ? -1 : 0;
+    }
+
+    mz<3> lim2_3;
+    if (cf_lim2<3>(&lim2_3, lim)) return -1;
+
+    const uint32_t nb4 = (n + 1023u) >> 10;
+    const int use_part = (S->abort_after && S->abort_after < S->rounds && W->d_part);
+
+    if (CUDA_CHECKED(cudaMemsetAsync(M->d_counts, 0, 8, 0))) return -1;
+    k_cof_part_flags3<<<blocks, threads, 0, 0>>>(n, d_status, d_n, M->W3.d_flag,
+                                                 M->d_counts + 1);
+    k_scan_pass1_v4<<<nb4, TD_SCAN_BLK, 0, 0>>>(M->W3.d_flag, n, M->W3.d_off, M->W3.d_bsum);
+    k_scan_pass2<<<1, 1024, 0, 0>>>(M->W3.d_bsum, nb4);
+    k_scan_pass3_v4<<<nb4, TD_SCAN_BLK, 0, 0>>>(M->W3.d_off, n, M->W3.d_bsum);
+    k_cof_part_pack3<<<blocks, threads, 0, 0>>>(n, d_status, d_n, M->W3.d_flag,
+                                                M->W3.d_off, M->d_c3, M->d_map3,
+                                                M->d_st3, M->d_nsp3, M->d_counts);
+    if (CUDA_CHECKED(cudaMemcpyAsync(M->h_counts, M->d_counts, 8,
+                                     cudaMemcpyDeviceToHost, 0)) ||
+        CUDA_CHECKED(cudaStreamSynchronize(0)))
+        return -1;
+
+    const uint32_t hn3 = M->h_counts[0];
+    const uint32_t hn4 = M->h_counts[1];
+    unsigned long long *it3 = (d_iters && M->d_iters3) ? M->d_iters3 : NULL;
+
+    if (!hn3 && !hn4) {
+        if (use_part && CUDA_CHECKED(cudaMemsetAsync(W->d_part, 0, n, 0))) return -1;
+        return 0;
+    }
+    if (hn3 && !hn4) {
+        if (mode_out) *mode_out = CF_MIX_SINGLE3;
+        if (use_part && CUDA_CHECKED(cudaMemsetAsync(W->d_part, 0, n, 0))) return -1;
+        if (it3 && CUDA_CHECKED(cudaMemsetAsync(it3, 0, (size_t)hn3 * 8, 0))) return -1;
+        cf_run_rounds_stream<3>(M->d_c3, lim2_3, lpb, hn3, M->d_st3, M->d_sp3, M->d_nsp3,
+                                S, &M->W3, it3, blocks, threads, 0, pk3);
+        k_cof_part_unpack3<<<blocks, threads, 0, 0>>>(
+            hn3, M->d_map3, M->d_st3, M->d_sp3, M->d_nsp3,
+            use_part ? M->W3.d_part : NULL, it3,
+            d_status, d_fac, d_nfac, use_part ? W->d_part : NULL, d_iters);
+        return CUDA_CHECKED(cudaGetLastError()) ? -1 : 0;
+    }
+    if (!hn3 && hn4) {
+        if (mode_out) *mode_out = CF_MIX_SINGLE4;
+        cf_run_rounds_stream<4>(d_n, lim2_4, lpb, n, d_status, d_fac, d_nfac,
+                                S, W, d_iters, blocks, threads, 0, pk4, hn4);
+        return CUDA_CHECKED(cudaGetLastError()) ? -1 : 0;
+    }
+
+    /* Both widths live and co-residency confirmed above: 2-stream co-resident. */
+    if (mode_out) *mode_out = CF_MIX_CORES;
+    {
+        const int b1 = M->nsm;
+        const int b2 = M->nsm * 2;
+        int b3 = b1, b4 = b1, s4_first = 0;
+        if ((uint64_t)hn3 * 100ull > (uint64_t)hn4 * 200ull) {
+            /* L=3 dominates (e.g. snfs301 ~79% L=3): 1 blk/SM L=4 first, 2 blk/SM L=3 second */
+            b3 = b2; b4 = b1; s4_first = 1;
+        } else if ((uint64_t)hn4 * 145ull > (uint64_t)hn3 * 250ull) {
+            /* L=4 dominates: 1 blk/SM L=3 first, 2 blk/SM L=4 second */
+            b3 = b1; b4 = b2; s4_first = 0;
+        } else {
+            /* Balanced ~40-65% L=3 (e.g. AS276): 1 blk/SM each avoids 2x L=4 spill contention */
+            b3 = b1; b4 = b1; s4_first = 0;
+        }
+        if (CUDA_CHECKED(cudaEventRecord(M->ev_fork, 0)) ||
+            CUDA_CHECKED(cudaStreamWaitEvent(M->s3, M->ev_fork, 0)) ||
+            CUDA_CHECKED(cudaStreamWaitEvent(M->s4, M->ev_fork, 0)))
+            return -1;
+        if (it3 && CUDA_CHECKED(cudaMemsetAsync(it3, 0, (size_t)hn3 * 8, M->s3))) return -1;
+        if (s4_first) {
+            cf_run_rounds_stream<4>(d_n, lim2_4, lpb, n, d_status, d_fac, d_nfac,
+                                    S, W, d_iters, b4, threads, M->s4, pk4, hn4);
+            cf_run_rounds_stream<3>(M->d_c3, lim2_3, lpb, hn3, M->d_st3, M->d_sp3, M->d_nsp3,
+                                    S, &M->W3, it3, b3, threads, M->s3, pk3);
+        } else {
+            cf_run_rounds_stream<3>(M->d_c3, lim2_3, lpb, hn3, M->d_st3, M->d_sp3, M->d_nsp3,
+                                    S, &M->W3, it3, b3, threads, M->s3, pk3);
+            cf_run_rounds_stream<4>(d_n, lim2_4, lpb, n, d_status, d_fac, d_nfac,
+                                    S, W, d_iters, b4, threads, M->s4, pk4, hn4);
+        }
+        if (CUDA_CHECKED(cudaEventRecord(M->ev_j3, M->s3)) ||
+            CUDA_CHECKED(cudaEventRecord(M->ev_j4, M->s4)) ||
+            CUDA_CHECKED(cudaStreamWaitEvent(0, M->ev_j3, 0)) ||
+            CUDA_CHECKED(cudaStreamWaitEvent(0, M->ev_j4, 0)))
+            return -1;
+    }
+
+    k_cof_part_unpack3<<<blocks, threads, 0, 0>>>(
+        hn3, M->d_map3, M->d_st3, M->d_sp3, M->d_nsp3,
+        use_part ? M->W3.d_part : NULL, it3,
+        d_status, d_fac, d_nfac, use_part ? W->d_part : NULL, d_iters);
+    return CUDA_CHECKED(cudaGetLastError()) ? -1 : 0;
+}
+#endif /* CF_LMAX >= 4 */
 
 /* ---- the cross-q device queue ------------------------------------------ *
  *
@@ -2031,6 +2370,7 @@ typedef struct {
      * serial floor is ITSELF over the bound -- which is the actual question. */
     uint32_t eff_prev_valve;
     float    ms_prev_valve;
+    int      width_prev_valve;            /* (side << 4) | limbs of prev peak */
     int      valve_parked;
     cf_ecm_dev_t ecm[2];                  /* per side; empty on a rho side */
     uint32_t ecm_curves;
@@ -2043,6 +2383,11 @@ typedef struct {
      * 125) and the default is ECM on both sides, but --cof-rho and A/B runs
      * still need the two to be independent. */
     int meth[2];
+    int mixed[2];                         /* 1 = mixed 3/4-limb ECM (row 69) */
+#if CF_LMAX >= 4
+    cf_mix_t mix;
+    uint8_t  mix_seen[2];                 /* bitmask of reported schedules */
+#endif
     double ms_rat, ms_alg, ms_host;
     unsigned long long nseen, nrel;
     /* Per side, per CF_* status, accumulated over flushes. `ndead`/`nstuck`
@@ -2339,6 +2684,9 @@ static void cofq_free(cofq_t *Q, cofq_out_t *O)
     cudaFree(Q->d_part[0]); cudaFree(Q->d_part[1]);
     cf_ecm_dev_free(&Q->ecm[0]);
     cf_ecm_dev_free(&Q->ecm[1]);
+#if CF_LMAX >= 4
+    cf_mix_free(&Q->mix);
+#endif
     cudaFree(O->d_a); cudaFree(O->d_b); cudaFree(O->d_f0); cudaFree(O->d_f1);
     cudaFree(O->d_fn0); cudaFree(O->d_fn1); cudaFree(O->d_sp0); cudaFree(O->d_sp1);
     cudaFree(O->d_nsp0); cudaFree(O->d_nsp1);
@@ -2363,7 +2711,8 @@ static void cofq_free(cofq_t *Q, cofq_out_t *O)
 static int cofq_init(cofq_t *Q, cofq_out_t *O, uint32_t cap,
                      int meth0, int meth1, const uint32_t b1[2],
                      const uint32_t b2[2], uint32_t ecm_curves,
-                     const int abort_after[2], int limbs0, int limbs1)
+                     const int abort_after[2], int limbs0, int limbs1,
+                     const int mixed[2])
 {
     const uint32_t nb = (cap + TD_SCAN_BLK - 1) / TD_SCAN_BLK;
     int rc = -1;
@@ -2375,6 +2724,8 @@ static int cofq_init(cofq_t *Q, cofq_out_t *O, uint32_t cap,
     Q->abort_after[0] = abort_after[0];   /* resolved upstream: 0 where it */
     Q->abort_after[1] = abort_after[1];   /* does not apply                */
     Q->L0 = limbs0; Q->L1 = limbs1;
+    Q->mixed[0] = mixed ? mixed[0] : 0;
+    Q->mixed[1] = mixed ? mixed[1] : 0;
     /* Refused here rather than clamped: every caller derives these from mfb,
      * so a width outside the build is a configuration the run cannot honour,
      * and honouring it approximately means truncating a cofactor. */
@@ -2482,6 +2833,21 @@ static int cofq_init(cofq_t *Q, cofq_out_t *O, uint32_t cap,
                               cudaHostAllocDefault));
     COF_INIT_CK(cudaHostAlloc((void **)&O->nsp1, Q->rcap,
                               cudaHostAllocDefault));
+#if CF_LMAX >= 4
+    /* Optional mixed-width scratch: allocate AFTER all mandatory queue buffers
+     * so tight VRAM never blocks pipeline startup; on OOM cf_mix_init clears
+     * the error, logs the fallback, and leaves Q->mix.ready = 0. */
+    if ((Q->L0 == 4 && Q->mixed[0] && Q->meth[0]) ||
+        (Q->L1 == 4 && Q->mixed[1] && Q->meth[1])) {
+        if (cf_mix_init(&Q->mix, cap, 0) == 0) {
+            for (int sd = 0; sd < 2; sd++)
+                if ((sd ? Q->L1 : Q->L0) == 4 && Q->mixed[sd] && Q->meth[sd])
+                    printf("  cofactor mixed-width: side %d splits <=96-bit"
+                           " cofactors on 3 limbs when co-residency is"
+                           " available\n", sd);
+        }
+    }
+#endif
     rc = 0;
 
 done:
@@ -2786,7 +3152,11 @@ static int cofq_flush(cofq_t *Q, cofq_out_t *O, uint64_t lim0, uint32_t lpb0,
     const uint32_t nb = (n + TD_SCAN_BLK - 1) / TD_SCAN_BLK;
     uint32_t nr = 0, novf = 0;
     cudaEvent_t e0 = NULL, e1 = NULL, e2 = NULL;
-    cof_peak_t pk0 = {NULL, NULL, 0, 0}, pk1 = {NULL, NULL, 0, 0};
+    cof_peak_t pk0 = {NULL, NULL, 0, 0, 0u, 0}, pk1 = {NULL, NULL, 0, 0, 0u, 0};
+    cof_peak_t pk0_3 = {NULL, NULL, 0, 0, 0u, 0}, pk1_3 = {NULL, NULL, 0, 0, 0u, 0};
+#if CF_LMAX >= 4
+    int mix_mode0 = CF_MIX_NONE, mix_mode1 = CF_MIX_NONE;
+#endif
     int valve_acted = 0;   /* declared here: COF_FLUSH_CK hides a goto done */
     float t0 = 0, t1 = 0;
     double h0;
@@ -2852,8 +3222,19 @@ static int cofq_flush(cofq_t *Q, cofq_out_t *O, uint64_t lim0, uint32_t lpb0,
     COF_FLUSH_CK(cudaEventCreate(&e2));
     COF_FLUSH_CK(cudaEventCreate(&pk0.a)); COF_FLUSH_CK(cudaEventCreate(&pk0.b));
     COF_FLUSH_CK(cudaEventCreate(&pk1.a)); COF_FLUSH_CK(cudaEventCreate(&pk1.b));
+    COF_FLUSH_CK(cudaEventCreate(&pk0_3.a)); COF_FLUSH_CK(cudaEventCreate(&pk0_3.b));
+    COF_FLUSH_CK(cudaEventCreate(&pk1_3.a)); COF_FLUSH_CK(cudaEventCreate(&pk1_3.b));
     COF_FLUSH_CK(cudaEventRecord(e0));
-    pk0.armed = 1; g_cof_peak = &pk0;
+    pk0.armed = 1; pk0_3.armed = 1; g_cof_peak = &pk0;
+#if CF_LMAX >= 4
+    if (Q->L0 == 4 && Q->mixed[0] && Q->mix.ready && S.method) {
+        g_cof_peak = NULL;
+        if (cf_run_rounds_mixed((const mz<4> *)Q->d_c0, lim0, lpb0, n, Q->d_st0,
+                                Q->d_sp0, Q->d_nsp0, &S, &W, &Q->mix, NULL,
+                                blocks, threads, &pk0, &pk0_3, &mix_mode0))
+            goto done;
+    } else
+#endif
     if (cf_run_rounds_dyn(Q->L0, Q->d_c0, lim0, lpb0, n, Q->d_st0,
                           Q->d_sp0, Q->d_nsp0, &S, &W, NULL, blocks, threads))
         goto done;
@@ -2862,8 +3243,17 @@ static int cofq_flush(cofq_t *Q, cofq_out_t *O, uint64_t lim0, uint32_t lpb0,
     g_cof_peak = NULL;
     k_cof_gate<<<blocks, threads>>>(n, Q->d_st0, Q->d_st1);
     COF_FLUSH_CK(cudaEventRecord(e1));
-    pk1.armed = 1; g_cof_peak = &pk1;
+    pk1.armed = 1; pk1_3.armed = 1; g_cof_peak = &pk1;
     W.d_part = Q->d_part[1];      /* side 0's flags stay for the count below */
+#if CF_LMAX >= 4
+    if (Q->L1 == 4 && Q->mixed[1] && Q->mix.ready && S1.method) {
+        g_cof_peak = NULL;
+        if (cf_run_rounds_mixed((const mz<4> *)Q->d_c1, lim1, lpb1, n, Q->d_st1,
+                                Q->d_sp1, Q->d_nsp1, &S1, &W, &Q->mix, NULL,
+                                blocks, threads, &pk1, &pk1_3, &mix_mode1))
+            goto done;
+    } else
+#endif
     if (cf_run_rounds_dyn(Q->L1, Q->d_c1, lim1, lpb1, n, Q->d_st1,
                           Q->d_sp1, Q->d_nsp1, &S1, &W, NULL, blocks, threads))
         goto done;
@@ -2892,6 +3282,27 @@ static int cofq_flush(cofq_t *Q, cofq_out_t *O, uint64_t lim0, uint32_t lpb0,
     COF_FLUSH_CK(cudaEventElapsedTime(&t0, e0, e1));
     COF_FLUSH_CK(cudaEventElapsedTime(&t1, e1, e2));
     Q->ms_rat += t0; Q->ms_alg += t1;
+#if CF_LMAX >= 4
+    cf_mix_report_once(&Q->mix_seen[0], "side 0", mix_mode0);
+    cf_mix_report_once(&Q->mix_seen[1], "side 1", mix_mode1);
+#endif
+
+    /* Fold mixed-width partner launch peaks into pk0/pk1 ahead of the safety
+     * valve block so gen_chunksim.py's verbatim valve extraction stays intact. */
+    if (!chunk && !Q->valve_parked) {
+        if (pk0_3.fired) {
+            float a = 0.0f, b = 0.0f;
+            if (pk0.fired) COF_FLUSH_CK(cudaEventElapsedTime(&a, pk0.a, pk0.b));
+            COF_FLUSH_CK(cudaEventElapsedTime(&b, pk0_3.a, pk0_3.b));
+            if (!pk0.fired || b > a) { cof_peak_t t = pk0; pk0 = pk0_3; pk0_3 = t; }
+        }
+        if (pk1_3.fired) {
+            float a = 0.0f, b = 0.0f;
+            if (pk1.fired) COF_FLUSH_CK(cudaEventElapsedTime(&a, pk1.a, pk1.b));
+            COF_FLUSH_CK(cudaEventElapsedTime(&b, pk1_3.a, pk1_3.b));
+            if (!pk1.fired || b > a) { cof_peak_t t = pk1; pk1 = pk1_3; pk1_3 = t; }
+        }
+    }
 
     /* ---- the safety valve: an over-bound LAUNCH may descend past the floor -
      *
@@ -2904,10 +3315,18 @@ static int cofq_flush(cofq_t *Q, cofq_out_t *O, uint64_t lim0, uint32_t lpb0,
         float pm0 = 0.0f, pm1 = 0.0f;
         if (pk0.fired) COF_FLUSH_CK(cudaEventElapsedTime(&pm0, pk0.a, pk0.b));
         if (pk1.fired) COF_FLUSH_CK(cudaEventElapsedTime(&pm1, pk1.a, pk1.b));
-        const float launch_ms = pm0 > pm1 ? pm0 : pm1;
+        const int use0 = pk0.fired && (!pk1.fired || pm0 > pm1);
+        const float launch_ms = use0 ? pm0 : pm1;
+        const uint32_t peak_slice = use0 ? pk0.slice : pk1.slice;
+        const int peak_w = use0 ? pk0.width : pk1.width;
+        const int peak_width = peak_w ? ((use0 ? 0 : 16) | peak_w) : 0;
         if (launch_ms > COF_LAUNCH_TARGET_MS) {
-            /* The slice this launch actually ran; see both uses below. */
-            const uint32_t eff = Q->chunk_cur < n ? Q->chunk_cur : n;
+            /* The slice this launch actually ran; see both uses below. Under
+             * mixed-width ECM each stream slices against hn3 or hn4 rather
+             * than n, so peak_slice carries the true slice that produced
+             * launch_ms. */
+            uint32_t eff = Q->chunk_cur < n ? Q->chunk_cur : n;
+            if (peak_slice && peak_slice < eff) eff = peak_slice;
             /* Proportional, at 0.8x the bound: from a large overshoot this
              * lands in one flush where halving needs several, and every flush
              * spent descending is a flush run at a size already known to be
@@ -2952,7 +3371,9 @@ static int cofq_flush(cofq_t *Q, cofq_out_t *O, uint64_t lim0, uint32_t lpb0,
              * watchdog for one that may not. That also makes a park triggered
              * by a noisy measurement conservative rather than dangerous. */
             int unreachable = 0;
-            if (Q->eff_prev_valve > eff && Q->ms_prev_valve > 0.0f) {
+            if (Q->eff_prev_valve > eff && Q->ms_prev_valve > 0.0f &&
+                (!Q->width_prev_valve || !peak_width ||
+                 Q->width_prev_valve == peak_width)) {
                 if (launch_ms >= Q->ms_prev_valve) {
                     unreachable = 1;      /* smaller slice, no faster at all */
                 } else {
@@ -2984,6 +3405,7 @@ static int cofq_flush(cofq_t *Q, cofq_out_t *O, uint64_t lim0, uint32_t lpb0,
                  * as the SLICE that ran rather than the chunk that named it. */
                 Q->eff_prev_valve = eff;
                 Q->ms_prev_valve = launch_ms;
+                Q->width_prev_valve = peak_width;
                 Q->chunk_cur = next;
                 S.chunk = Q->chunk_cur;
                 /* Sticky, so the steering's floor cannot pull it back up. */
@@ -3031,6 +3453,7 @@ static int cofq_flush(cofq_t *Q, cofq_out_t *O, uint64_t lim0, uint32_t lpb0,
              * ever compares consecutive over-bound flushes. */
             Q->eff_prev_valve = 0;
             Q->ms_prev_valve = 0.0f;
+            Q->width_prev_valve = 0;
         }
     }
 
@@ -3179,6 +3602,10 @@ done:
     if (pk0.b) cudaEventDestroy(pk0.b);
     if (pk1.a) cudaEventDestroy(pk1.a);
     if (pk1.b) cudaEventDestroy(pk1.b);
+    if (pk0_3.a) cudaEventDestroy(pk0_3.a);
+    if (pk0_3.b) cudaEventDestroy(pk0_3.b);
+    if (pk1_3.a) cudaEventDestroy(pk1_3.a);
+    if (pk1_3.b) cudaEventDestroy(pk1_3.b);
     g_cof_peak = NULL;
     if (e0 && CUDA_CHECKED(cudaEventDestroy(e0)) && rc == 0) rc = -1;
     if (e1 && CUDA_CHECKED(cudaEventDestroy(e1)) && rc == 0) rc = -1;
@@ -3249,7 +3676,7 @@ template <int L>
 static int cf_run_side(mz<L> *h_n, uint32_t nj, uint64_t lim, uint32_t lpb,
                        uint8_t *h_status, uint64_t *h_fac, uint8_t *h_nfac,
                        int blocks, int threads, int verbose, double *ms_out,
-                       const cf_sched_t *S, const char *side_name)
+                       const cf_sched_t *S, const char *side_name, int mixed = 0)
 {
     mz<L> *d_n = NULL; uint8_t *d_status = NULL, *d_nfac = NULL;
     uint64_t *d_fac = NULL;
@@ -3259,6 +3686,11 @@ static int cf_run_side(mz<L> *h_n, uint32_t nj, uint64_t lim, uint32_t lpb,
     mz<L> lim2;
     cudaEvent_t e0, e1;
     float ms = 0;
+#if CF_LMAX >= 4
+    cf_mix_t mix;
+    memset(&mix, 0, sizeof(mix));
+#endif
+    (void)mixed;
     if (!nj) { *ms_out = 0; return 0; }
     memset(&W, 0, sizeof(W));
 
@@ -3282,18 +3714,45 @@ static int cf_run_side(mz<L> *h_n, uint32_t nj, uint64_t lim, uint32_t lpb,
     CK(cudaMemset(d_status, CF_INCOMPLETE, nj));
     CK(cudaMemset(d_nfac, 0, nj));
     CK(cudaMemset(d_iters, 0, (size_t)nj * 8));
+#if CF_LMAX >= 4
+    int mix_mode = CF_MIX_NONE;
+    if constexpr (L == 4) {
+        if (mixed && S->method) {
+            /* Optional acceleration: on OOM cf_mix_init clears the CUDA error,
+             * logs the fallback, and leaves mix.ready = 0 for uniform 4-limb. */
+            (void)cf_mix_init(&mix, nj, 1);
+        }
+    }
+#endif
     cudaEventCreate(&e0); cudaEventCreate(&e1);
 
     cudaEventRecord(e0);
-    cf_run_rounds<L>(d_n, lim2, lpb, nj, d_status, d_fac, d_nfac,
-                     S, &W, d_iters, blocks, threads);
+    int run_rc = 0;
+#if CF_LMAX >= 4
+    if constexpr (L == 4) {
+        if (mix.ready)
+            run_rc = cf_run_rounds_mixed(d_n, lim, lpb, nj, d_status, d_fac, d_nfac,
+                                         S, &W, &mix, d_iters, blocks, threads,
+                                         NULL, NULL, &mix_mode);
+        else
+            cf_run_rounds<L>(d_n, lim2, lpb, nj, d_status, d_fac, d_nfac,
+                             S, &W, d_iters, blocks, threads);
+    } else
+#endif
+    {
+        cf_run_rounds<L>(d_n, lim2, lpb, nj, d_status, d_fac, d_nfac,
+                         S, &W, d_iters, blocks, threads);
+    }
     /* Release before returning. run_cofac calls this twice -- once per side,
      * possibly at different widths -- on the same device, so a bare `return -1`
      * here left the second call short by everything the first had allocated: on
      * the 1.96M-record corpus, hundreds of MB, and the second side then fails
      * for a reason that has nothing to do with itself. */
-    if (cudaGetLastError() != cudaSuccess) {
+    if (run_rc || cudaGetLastError() != cudaSuccess) {
         fprintf(stderr, "  cofac: launch failed\n");
+#if CF_LMAX >= 4
+        cf_mix_free(&mix);
+#endif
         cudaFree(d_n); cudaFree(d_status); cudaFree(d_nfac); cudaFree(d_fac);
         cudaFree(d_iters);
         cudaFree(W.d_flag); cudaFree(W.d_off); cudaFree(W.d_bsum);
@@ -3303,8 +3762,17 @@ static int cf_run_side(mz<L> *h_n, uint32_t nj, uint64_t lim, uint32_t lpb,
     }
     cudaEventRecord(e1);
     CK(cudaEventSynchronize(e1));
+#if CF_LMAX >= 4
+    cf_mix_free(&mix);
+#endif
     cudaEventElapsedTime(&ms, e0, e1);
     *ms_out = ms;
+#if CF_LMAX >= 4
+    if (verbose && mix_mode != CF_MIX_NONE) {
+        uint8_t seen = 0;
+        cf_mix_report_once(&seen, side_name ? side_name : "cofactor", mix_mode);
+    }
+#endif
     /* Named by SIDE, not keyed on L. Keyed on L it said "side 3-limb queue"
      * twice as soon as both sides became 3 limbs -- the same information loss
      * the summary block below was fixed for, and it would come straight back
@@ -3382,7 +3850,7 @@ static int cf_run_side_at(const mz<CF_LMAX> *h_n, uint32_t nj, uint64_t lim,
                           uint32_t lpb, uint8_t *h_status, uint64_t *h_fac,
                           uint8_t *h_nfac, int blocks, int threads, int verbose,
                           double *ms_out, const cf_sched_t *S,
-                          const char *side_name)
+                          const char *side_name, int mixed = 0)
 {
     mz<L> *nn = (mz<L> *)malloc((size_t)(nj ? nj : 1) * sizeof(mz<L>));
     int r;
@@ -3404,7 +3872,7 @@ static int cf_run_side_at(const mz<CF_LMAX> *h_n, uint32_t nj, uint64_t lim,
         for (int i = 0; i < L; i++) nn[k].v[i] = h_n[k].v[i];
     }
     r = cf_run_side<L>(nn, nj, lim, lpb, h_status, h_fac, h_nfac,
-                       blocks, threads, verbose, ms_out, S, side_name);
+                       blocks, threads, verbose, ms_out, S, side_name, mixed);
     free(nn);
     return r;
 }
@@ -3413,16 +3881,17 @@ static int cf_run_side_dyn(int L, const mz<CF_LMAX> *h_n, uint32_t nj,
                            uint64_t lim, uint32_t lpb, uint8_t *h_status,
                            uint64_t *h_fac, uint8_t *h_nfac, int blocks,
                            int threads, int verbose, double *ms_out,
-                           const cf_sched_t *S, const char *side_name)
+                           const cf_sched_t *S, const char *side_name,
+                           int mixed = 0)
 {
     switch (L) {
     case 3: return cf_run_side_at<3>(h_n, nj, lim, lpb, h_status, h_fac,
                                      h_nfac, blocks, threads, verbose, ms_out,
-                                     S, side_name);
+                                     S, side_name, 0);
 #if CF_LMAX >= 4
     case 4: return cf_run_side_at<4>(h_n, nj, lim, lpb, h_status, h_fac,
                                      h_nfac, blocks, threads, verbose, ms_out,
-                                     S, side_name);
+                                     S, side_name, mixed);
 #endif
     default: break;
     }
@@ -3888,7 +4357,7 @@ extern "C" int run_cofac(const char *path, const char *out, uint32_t lim0,
                          int meth0, int meth1, const uint32_t ecm_b1[2],
                          const uint32_t ecm_b2[2], uint32_t ecm_curves,
                          const int abort_after[2], int limbs0, int limbs1,
-                         uint32_t chunk)
+                         const int mixed[2], uint32_t chunk)
 {
     FILE *f = fopen(path, "rb");
     cf_ecm_dev_t ecm[2];
@@ -4039,7 +4508,8 @@ extern "C" int run_cofac(const char *path, const char *out, uint32_t lim0,
      * worth honouring rather than ignoring. */
     sched.chunk = chunk ? chunk : 0xffffffffu;
     if (cf_run_side_dyn(limbs0, j0, n0, lim0, lpb0, st0, fac0, nf0,
-                        blocks, threads, 1, &ms0, &sched, "rational")) return -1;
+                        blocks, threads, 1, &ms0, &sched, "rational",
+                        mixed ? mixed[0] : 0)) return -1;
     for (uint32_t k = 0; k < n0; k++) {
         if (st0[k] == CF_OK) continue;
         side0ok[i0[k]] = 0;
@@ -4063,7 +4533,8 @@ extern "C" int run_cofac(const char *path, const char *out, uint32_t lim0,
     sched.method = meth1;                 /* per side; see cofq_t.meth */
     sched.ecm = &ecm[1]; sched.abort_after = abort_after[1];
     if (cf_run_side_dyn(limbs1, j1, n1, lim1, lpb1, st1, fac1, nf1,
-                        blocks, threads, 1, &ms1, &sched, "algebraic")) return -1;
+                        blocks, threads, 1, &ms1, &sched, "algebraic",
+                        mixed ? mixed[1] : 0)) return -1;
     for (uint32_t k = 0; k < n1; k++) {
         if (st1[k] == CF_DEAD) dead1++;
         else if (st1[k] == CF_INCOMPLETE) stuck1++;

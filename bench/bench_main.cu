@@ -555,6 +555,8 @@ static int resolve_and_check_cofactor_config(bench_cfg_t *cfg, uint32_t alim,
      * that has seen the .job file's mfb as well as the command line, and
      * because the width has to be refusable rather than clamped. */
     {
+        const int forced0 = (cfg->cof_limbs0 != 0);
+        const int forced1 = (cfg->cof_limbs  != 0);
         const int w1 = cf_limbs_for_mfb(mfb1);
         const int w0 = cf_limbs_for_mfb(cfg->mfb0);
         if (!w1) { cf_refuse_mfb("side-1", mfb1); bad = 1; }
@@ -571,6 +573,14 @@ static int resolve_and_check_cofactor_config(bench_cfg_t *cfg, uint32_t alim,
         }
         if (!cfg->cof_limbs)  cfg->cof_limbs  = w1;
         if (!cfg->cof_limbs0) cfg->cof_limbs0 = w0;
+        /* Mixed-width 3/4-limb ECM (row 69): active on auto-derived 4-limb ECM
+         * sides so <=96-bit cofactors run on the zero-spill 3-limb kernel.
+         * Explicit --cof-limbs0/--cof-limbs keeps uniform width so 3-vs-4-limb
+         * parity tests and pure-4-limb A/B controls remain exact. */
+        const int m0 = (cfg->cof_ecm == COF_METHOD_AUTO) ? COF_METHOD_ECM : cfg->cof_ecm;
+        const int m1 = (cfg->cof_ecm == COF_METHOD_AUTO) ? COF_METHOD_ECM : cfg->cof_ecm;
+        cfg->cof_mixed[0] = (CF_LMAX >= 4 && cfg->cof_limbs0 == 4 && !forced0 && m0 == COF_METHOD_ECM);
+        cfg->cof_mixed[1] = (CF_LMAX >= 4 && cfg->cof_limbs  == 4 && !forced1 && m1 == COF_METHOD_ECM);
     }
     /* THE METHOD, per side. Same shape as the width resolution above and for
      * the same reason: this is the one function that has seen both the .job
@@ -2894,7 +2904,7 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
                          cfg.blocks ? cfg.blocks : 48 * 6, cfg.threads,
                          cfg.cof_meth0, cfg.cof_meth1, cfg.ecm_b1,
                          cfg.ecm_b2, cfg.ecm_curves, cfg.cof_abort_side,
-                         cfg.cof_limbs0, cfg.cof_limbs,
+                         cfg.cof_limbs0, cfg.cof_limbs, cfg.cof_mixed,
                          cfg.cof_chunk) ? 1 : 0;
     }
 

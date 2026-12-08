@@ -870,6 +870,10 @@ typedef struct {
      * -- otherwise the only jobs that exercise 4 limbs are the ones no 3-limb
      * run can be measured against. See CF_LMAX above. */
     int      cof_limbs0, cof_limbs;
+    /* Mixed-width 3/4-limb ECM per side (row 69): enabled automatically when
+     * width 4 is derived from mfb > 96 and the side runs ECM; disabled when
+     * --cof-limbs0/--cof-limbs explicitly forces uniform 4-limb width. */
+    int      cof_mixed[2];
     /* Resolved cofactorisation method per side, 0 = rho, 1 = ECM. Filled in by
      * resolve_and_check_cofactor_config from cof_ecm above; see COF_METHOD_AUTO. */
     int      cof_meth0, cof_meth1;
@@ -1337,7 +1341,7 @@ int run_cofac(const char *path, const char *out, uint32_t lim0, uint32_t lpb0,
               int blocks, int threads, int meth0, int meth1,
               const uint32_t ecm_b1[2], const uint32_t ecm_b2[2],
               uint32_t ecm_curves, const int abort_after[2], int limbs0,
-              int limbs1, uint32_t chunk);
+              int limbs1, const int mixed[2], uint32_t chunk);
 
 int run_bench(const fb_t *fb, const fb_t *small, const qlat_t *L,
               const poly_t *P, const bench_cfg_t *cfg);

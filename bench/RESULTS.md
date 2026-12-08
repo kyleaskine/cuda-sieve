@@ -21704,4 +21704,161 @@ Ported into `bench/plattice.cuh`, `bench/bench_kernels.cu`, `bench/pipeline.cuh`
 
 Installed **2026-12-03 15:11**, Kyle's call (`work/port-hp-e14/install.sh`): fat **`3f4892a3`** (`7d95c4a6-dirty`, all 6 archs `sm_75..sm_120`, `make -q all` clean; prior installed `a5a9abfc` preserved at `work/port-hp-e14/bench_base`, new binary archived at `work/port-hp-e14/bench.installed.3f4892a3`).
 
+## Finding 182 — Post-Row-66 full `nsys` + `ncu` profile on installed `3f4892a3` (`8bba396`, RTX 5070, 2026-12-03)
 
+Eight major rows landed since finding 169 (`77e73886`, 2026-11-28) — Rows 60 (`k_td`), 61 (`k_apply_sparse`), 62 (`k_cofac_ecm`), 63 (`k_resieve_scatter_coarse`), 50 part 2 (across-q `--slab-fill-ahead`), 64 (`k_fill_s0_dyn` + `U2` + `G2`), 65 (deferred `E[14]`), and 66 (`opt4` shared host prep) — cutting I16 walls by **16–31%** (`de222` `69.3 → 49.2`, `AS276` `111.2 → 86.4`, `snfs301` `116.4 → 85.6`, `nfs` `96.9 → 83.0 ms/q`). Fresh `nsys` (7 jobs) and `ncu --set full` (17 captures) live in `work/profile-20261203/` (`nsys_summary.txt`, `ncu_summary.txt`, `--no-tuned`, host load 5.7–7.7).
+
+### 1. Steady-band `nsys` breakdown (post-validation band, share of summed kernel time, `ms/q` in parentheses)
+
+| Kernel / Stage | `c135` (`2.41`) | `c183` (`14.29`) | `de222` (`49.22`) | `c194` (`84.21`) | `nfs` (`82.96`) | `snfs301` (`85.55`) | `AS276` (`86.35`) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `k_fill_atomic` (s1 ahead `g614`) | — | — | **31.4%** (29.86) | **34.5%** (57.10) | **35.9%** (58.81) | **33.8%** (58.21) | **35.0%** (58.70) |
+| `k_fill_merged` (both sides) | **42.2%** (1.25) | **37.7%** (6.90) | — | — | — | — | — |
+| `k_apply` (s1 `NORM_INTERP`) | 16.2% (0.48) | 17.5% (3.20) | 19.5% (18.55) | 26.0% (43.08) | 27.5% (45.05) | 21.4% (36.94) | 27.0% (45.39) |
+| `k_fill_s0_dyn` (s0 `384×128`) | — | — | 13.2% (12.52) | 11.2% (18.61) | 10.7% (17.57) | 13.2% (22.72) | 10.8% (18.11) |
+| `k_resieve_scatter*` *(solo)* | 14.2% (0.42) | 14.2% (2.60) | 9.4% (8.99; *1.98*) | 7.9% (13.09; *3.87*) | 7.1% (11.64; *5.08*) | 9.2% (15.87; *2.89*) | 7.4% (12.46; *4.32*) |
+| TD bitmap prep (`group+scan+emit+sum`) | 1.7% (0.05) | 1.9% (0.34) | 6.2% (5.89) | 6.5% (10.74) | 7.2% (11.75) | 7.0% (11.99) | 6.4% (10.75) |
+| `k_apply_sparse` + ovf *(solo)* | 6.1% (0.18) | 5.3% (0.97) | 5.2% (4.99; *3.02*) | 3.5% (5.80; *2.32*) | 3.4% (5.55; *2.70*) | 5.3% (9.12; *5.37*) | 3.4% (5.78; *2.52*) |
+| `k_cofac_ecm` (100% solo)* | 1.7% (0.05) | 5.6% (1.02) | 4.3% (4.06) | 2.9% (4.73) | 1.9% (3.09) | 3.1% (5.34) | 3.6% (5.98) |
+| `k_td_scan` + `norm` + `rec` + `cls` | 8.4% (0.25) | 7.2% (1.32) | 4.8% (4.53) | 3.5% (5.84) | 2.4% (3.99) | 2.4% (4.13) | 2.5% (4.24) |
+| `k_transform` | 4.7% (0.14) | 7.8% (1.43) | 3.3% (3.17) | 1.5% (2.47) | 1.8% (3.00) | 1.7% (2.98) | 1.6% (2.71) |
+| `k_intersect_compact` *(solo)* | 1.0% (0.03) | 1.2% (0.22) | 1.2% (1.10; *0.28*) | 1.3% (2.11; *0.48*) | 1.0% (1.71; *0.75*) | 1.1% (1.86; *0.64*) | 1.1% (1.78; *0.64*) |
+| **Summed kernel / Concurrency** | `2.96` (`1.45×`) | `18.29` (`1.30×`) | `95.20` (`1.95×`) | `165.61` (`1.97×`) | `163.89` (`1.98×`) | `172.33` (`2.02×`) | `167.91` (`1.94×`) |
+| **Steady-mid GPU idle** | 14.9% *(load 7.7 + CUPTI)* | 2.31% | **0.42%** | **0.34%** | **0.25%** | **0.29%** | **0.28%** |
+
+*\*`k_cofac_ecm` normalized over post-val `nq` (37 on `de222`, 28 on 4-slab I16); full-band `bench` `rational + algebraic` queue sums are `3.65` (`de222`), `3.98` (`c194`), `2.94` (`nfs`), `5.63` (`snfs301`), `5.62 ms/q` (`AS276`).*
+
+### 2. Solo kernel roofline (`ncu --set full`, RTX 5070, slab 1 / full AS276 chunk under `CUDA_MODULE_LOADING=EAGER`)
+
+| Kernel | Grid × Blk | Solo dur | `act/el` | SM% | Mem% | L2% | DRAM% | Occ% | IPC | Active/32 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `k_fill_atomic` (s1, `nfs`) | `614×32` / `4608×32` | 11.01 / 8.41 ms | 94.7 / 98.8% | 20.6 / 25.8 | 61.2 / 77.4 | 61.2 / 77.4 | 25.0 / 30.6 | 23.5 / 47.7 | 0.73 / 0.88 | 18.1 |
+| `k_fill_atomic` (s1, `de222`) | `614×32` | 10.18 ms | 95.1% | 20.7 | 62.3 | 62.3 | 23.6 | 23.3 | 0.73 | 18.3 |
+| `k_fill_s0_dyn` (s0, `nfs` / `de222`) | `384×128` | 4.46 / 4.70 ms | 85.6* / 99.4% | 35.5 / 43.7 | 79.5 / 90.8 | 79.5 / 90.8 | 17.3 / 25.5 | 66.2 / 66.5 | 1.65 / 1.75 | 20.1 / 16.6 |
+| `k_apply` (s1 `interp`, `nfs` / `de222`) | `32768×512` | 7.26 / 5.21 ms | 99.8% | 78.8 / 80.4 | 46.3 / 45.9 | 21.1 / 28.5 | 17.0 / 24.2 | 99.3 / 99.1 | 3.11 / 3.20 | 29.0 / 28.2 |
+| `k_apply_sparse` (`nfs` 2r / `de222` 1r) | `4K/8K×512` | 1.35 / 2.24 ms | 99.2% | 81.8 / 82.9 | 46.2 / 53.4 | 15.5 / 17.6 | 15.5 / 22.2 | 98.4 / 98.9 | 3.23 / 3.30 | 24.8 / 20.9 |
+| `k_resieve_scatter_coarse` (`nfs` / `de222`) | `144×512` | 2.07 / 2.31 ms | 94.7 / 84.9% | 67.7 / 59.4 | 39.1 / 57.7 | 33.3 / 57.7 | 39.1 / 29.9 | 95.9 / 95.0 | 2.83 / 2.78 | 23.2 / 23.0 |
+| `k_intersect_compact` (`nfs`) | `288×256` | 330.1 µs | 90.0% | 28.0 | 82.4 | 23.3 | 82.4 | 93.9 | 1.23 | 27.4 |
+| `k_group_counts` (`nfs`) | `288×256` | 108.5 µs | 97.1% | 8.8 | 95.5 | 35.5 | 95.5 | 78.3 | 0.16 | 32.0 |
+| `k_emit_ranked` (`nfs`) | `288×256` | 125.6 µs | 89.5% | 16.9 | 83.0 | 31.1 | 83.0 | 95.5 | 0.75 | 24.4 |
+| `k_build_summary_g` (`nfs`, sum / coarse) | `288/32×256` | 307.8 / 6.5 µs | 94.1% | 6.3 | 91.1 | 91.1 | 33.5 | 96.6 | 0.27 | 32.0 |
+| `k_cofac_ecm<3,1>` / `<4,1>` (`AS276` chunk) | `288×256` | 14.69 / 70.42 ms | 88.5 / 88.8% | 64.6 / 68.0 | 13.0 / 11.6 | 13.0 / 11.6 | 0.5 / 0.6 | 29.1 / 30.0 | 2.05 / 1.71 | 17.0 / 24.2 |
+
+*\*On `nfs_fill_s0_dyn`, one SM finished +14.23% above the mean (`min = −0.66%`), a 0.64 ms single-SM straggler tail absent on `de222` (`99.4%`).*
+
+### 3. Bottlenecks and leads exposed
+1. **TD bitmap prep + `k_intersect_compact` + `k_resieve_scatter_coarse` → `k_apply_sparse` lock-out (Row 68):**
+   - `ncu` source sampling on `k_intersect_compact` (`330 µs` solo, `1.7–2.1 ms/q` in `nsys`) shows **22.4% of samples / 38.2% of instructions** are in the dead warp prefix scan + `atomicAdd(nout, total)` that runs even though `--pipeline` passes `out_x = out_a = out_b = NULL, cap = 0`.
+   - The three stream-0 bitmap-prep kernels (`k_group_counts` `109 µs`, `k_emit_ranked` `126 µs` with **87.2% of samples** on `if (!m) continue;`, `k_build_summary_g` `308 µs`) saturate **83–96% DRAM / 91% L2** solo by re-reading the 64 MB `d_two` bitmap three more times (`192 MB/slab = 768 MB/q`), and balloon **5×–8×** to **`10.7–12.0 ms/q`** (`5.9 ms/q` `de222`, **99% overlapping fill**) in `nsys`. That pushes `k_resieve_scatter_coarse` (`144×512`, 3 blk/SM × 32 KB SMEM) late, where it runs **`2.0–5.1 ms/q` solo** and locks `k_apply_sparse` (`31 KB` SMEM) off the SMs for `~1.45 ms/slab`. Since `st_sv` already waits on `etd` before `k_intersect_compact`, `C.d_cnt` and `C.d_sum` can be emitted directly from `k_intersect_compact`'s registers, and `k_emit_ranked` can scan `1 MB` `d_sum` instead of `64 MB` `d_two`.
+2. **`k_cofac_ecm` is now compute-healthy (Row 69):** full-chunk `L=4` hits **68.0% SM, 24.2/32 active lanes, 99.3% L2 hit** with all top 12 lines inside `mz_mul<4>`'s PTX carry chain. `L=3` runs at `IPC 2.05` vs `1.71` (`L=4`), supporting an offline mixed-width 3/4-limb replay on `snfs301` / `AS276` (5.2–5.9% of wall in 4-limb algebraic ECM).
+3. **1-slab `c183` (`14.29 ms/q`):** `k_fill_merged` (`6.90 ms/q`) and `k_apply[s1]` (`3.20 ms/q`, only **5.5% overlap**) run serially (`1.30×` concurrency vs `1.94–2.02×` on I16).
+
+## Finding 183 — Row 67: side-1 slabbed fill redesign (`k_fill_s1_lab`) and ahead-fill phase-shift / grid sweeps — tested and closed negative (`work/s1-fill/`, 2026-12-07)
+
+In finding 182's traces, side-1 ahead `k_fill_atomic` (`614×32`) ran `57.1–58.8 ms/q` (`14.5 ms/slab`), overrunning `k_apply` (`9.2–11.3 ms/slab`) by `+3.2 to +5.4 ms/slab` into `k_fill_s0_dyn` and spending 45–46% of solo stall samples waiting on `atomicAdd(&cursor[b], 1u)` and 23.4% of instructions on `% 3/% 5/% 7`. We built an isolated lab (`work/s1-fill/src`, `GPU_ARCH=120 CF_LMAX=3`, zero edits to `bench/`) testing `k_fill_s1_lab<UNROLL, CACHE_MODE, DYN>` — Row 64's toolkit (short-circuit GM `3/5/7` skip, `atomicAdd` before single-`/6` `bklay_base_fast`, early `walk_cur >= xmax` exit, `UNROLL=1|2|4` back-to-back atomic MLP, round-robin + dynamic warp work-stealing on a dedicated `d_s1_next`, `__ldcs`/`__stcg`/`__stcs` cache hints, SMEM confinement, plus `k_sfa_delay` `globaltimer` holds and `S1_AFTER_APPLY` waiting on `S1.ev[3]`). All instantiations compiled at **33–38 regs / 0 B stack / 0 B spills**, and all **~150 sweep arms** across `snfs301` (`--mfb 96`) and `nfs` were **100% byte-identical**.
+
+### 1. Summary of sweeps (`sweep1.sh`, `sweep2.sh`, `sweep3.sh`, solo control, RTX 5070, `--no-tuned`)
+
+| Arm (`snfs301` / `nfs`, ms/q) | `s1_ah` | `apply` | `fill0` | Wall (`snfs301` / `nfs`) | vs `ctl_614` |
+|---|---:|---:|---:|---:|---|
+| **Baseline `ctl_614`** (`k_fill_atomic`, `614×32`) | `56.4–58.3` | `48.9–50.3` / `55.4–56.1` | `23.6` / `18.9` | **`83.4–85.6`** / **`84.2–85.5`** | **best** |
+| `stat_u1` (`614×32` static, GM + atomic-first) | `55.0` / `55.8` | `50.1` / `55.5` | `23.6` / `19.0` | `85.1` / `85.5` | +0.6–0.9% |
+| `stat_u2` / `stat_u4` (`614×32` static, `UNROLL=2/4`) | `51.6–51.9` / `51.2–51.3` | `53.8–54.6` / `59.7–60.6` | `22.4` / `19.0` | `86.3–88.4` / `89.5–89.7` | +2.5–5.6% |
+| `dyn_u4_614x32` (`614×32` dyn, `UNROLL=4`) | **`37.2` / `38.8`** *(−33–35%)* | `55.5` / `60.6` | `21.7` / `18.6` | `88.9` / `90.6` | +5.6–6.6% |
+| `dyn_u4_48x512s` (`34 KB` SMEM confined) | **`33.5` / `34.2`** *(−41%)* | `60.0` / `64.1` | `21.7` / `18.6` | `93.3` / `94.5` | +11% |
+| Smaller-grid Pareto best `u2_480x32` (`sweep2`: `96..480×32`, `48×64..256`) | `51.7` / `47.9` | `50.5` / `56.0` | `25.4` / `19.5` | `87.0` / `86.5` | +1.5% |
+| Delayed release `ctl_d1..5ms` / `u4_614_d2..6ms` (`sweep3`) | `38–64` | `40.4–60.0` | `24.9–43.8` | `85.0–101.6` | monotonic loss |
+| After `k_apply` (`aft1_u4_384x128`, `S1.ev[3]`) | `38.7` / `39.0` | **`35.5` / `40.8`** *(−14 ms)* | `48.2` / `43.8` *(+25 ms)* | `97.4` / `97.9` | +16% |
+| Pure solo `nfs` (`--no-q-pipeline --no-slab-fill-ahead`): `ctl_4608` vs `stat_u4_4608` | — | `32.4` / `31.3` | `s1` solo `30.8 → 30.5` *(−1.1%)* | `114.6 → 113.5` | L2-bound |
+
+Cache hints (`__ldcs`, `__stcg`, `__stcs`) were flat-to-worse (`87.7–92.9 ms/q`).
+
+### 2. Mechanism (co-residency conservation law) and diagnostic bonus for Row 68
+1. **Solo full-grid (`4608×32`) side-1 fill is already L2-request-rate-bound** (450M atomics + 450M stores/slab = 900M L2 requests): `stat_u4_4608` shaved only **−1.1%** (`30.78 → 30.45 ms`) of side-1 fill — unlike gated side-0 fill (finding 179), where 95% of steps are dropped by the gate so ALU and gate loads dominate.
+2. **Co-resident with `k_apply`, faster per-warp fill chokes `k_apply`'s LSU/L1/L2 pipes:** `work/s1-fill/nsys/` (`ctl` vs `stat_u1`, `u4_614`, `u4_480` on `nfs`) showed `u4_614` cut `s1_ah` from `14.3 → 9.5 ms/slab` (finishing 2.4 ms *before* `k_apply` ended), packing 100% of side-1 fill's 4-way atomic/store traffic into `k_apply` (`k_apply` jumped `+1.4–2.0 ms/slab`, `+5.9 ms/q`) while saving only `~0.2–0.3 ms/slab` on `fill0`. Even on the identical static `614×32` grid, raising `UNROLL` from 1 (`stat_u1`) to 2 (`stat_u2`) jumped `apply` by `+4.2 ms/q` (`55.5 → 59.7 ms`).
+3. **Shifting side-1 fill out of `k_apply` into `k_fill_s0_dyn` loses 2:1:** moving `s1_ah` behind `S1.ev[3]` (`aft1_u4_384x128`) saved `−13.4 to −14.7 ms/q` on issue-bound `k_apply` but exploded L2-bound `k_fill_s0_dyn` by **`+24.6 ms/q`** (`19.1 → 43.8 ms` `nfs`, `23.6 → 48.2 ms` `snfs301`). Shipped `k_fill_atomic` at `614×32` naturally paces L2 requests across `k_apply` without choking `k_apply`'s LSU pipe; do not replace it.
+4. **Confirmed Row 68 independence:** in `work/s1-fill/nsys/u4_614.sqlite` (where `s1_ah` finished 2.4 ms *before* `k_fill_s0_dyn` started — zero `s1_ah` overrun), stream-0 TD bitmap prep (`k_group_counts` `1.35 ms`, `k_emit_ranked` `0.77–2.33 ms`, `k_build_summary_g` `0.68–0.85 ms`) **still ballooned 5×–12× against `k_fill_s0_dyn` alone**, and `k_resieve_scatter_coarse` still locked `k_apply_sparse` off the SMs for `~1.5 ms/slab`. Row 68 is therefore independent of `s1_ah` and remains the #1 exact I16 lead.
+
+## Finding 184 — Row 68: fused bitmap-only intersection + TD prep, sparse summary rank emission, `uint4` warp-shuffle scan, early `etd`, and `--q-pipeline` resieve SMEM cap (`work/isect-prep/`, `work/port-r68/`, 2026-12-08)
+
+Ported into `bench/td.cuh`, `bench/bench_kernels.cu`, and `bench/pipeline.cuh`, built as fat `GPU_ARCH=all CF_LMAX=4` (`bench/bench` `60c95a5a`, archived at `work/port-r68/bench.r68.60c95a5a`), gated against archived `3f4892a3`.
+
+### 1. Changes (100% output-identical, zero extra VRAM)
+1. **`k_intersect_bitmap<SLABBED>` (`bench/bench_kernels.cu`):** replaces `k_intersect_compact<1, SLABBED>` on the pipeline path (`out_x=out_a=out_b=NULL, cap=0`), dropping the dead warp prefix scan and per-iteration `atomicAdd`, reducing survivor counts once per block, and fusing `C.d_cnt` (8 `TD_GROUP_W=8` group counts via 3 XOR shuffles) and `C.d_sum` (1 bit per 2 words via `__ballot_sync`) into the same 64-word warp-tile pass — eliminating `k_group_counts` and the 64 MB `k_build_summary_g` pass (`−128 MB/slab` DRAM reads). Launched with `is_th = min(cfg->threads, 256)` and arch-safe `__launch_bounds__` (`(256, 4)` for `sm_75`, `(256, 6)` for `sm_80+`): **38/40 regs** on `sm_120`, **32–36 regs** on `sm_75..90`, **0 B stack / 0 B spills**, zero warnings across all 6 SASS targets.
+2. **`k_emit_ranked_sum<SLABBED>` (`bench/td.cuh`):** walks 1 MB `C.d_sum` (4-bit nibble per `TD_GROUP_W=8` group) instead of 64 MB `d_two`, skipping zero words (`−63 MB/slab` DRAM reads) while writing the exact rank-ordered `(x, a, b)` (**28–34 regs, 0 B stack/spills**).
+3. **`k_scan_pass1_v4` / `k_scan_pass3_v4` (`bench/td.cuh`):** vectorized `uint4` warp-shuffle exclusive scan (`1024` uint32s/block, 2 barriers instead of 16, exact arbitrary-`n` tail; **22–25 / 10 regs, 0 B stack/spills**) used for both phase-1 rank scan and joint-accept compaction.
+4. **Early `etd` (`bench/pipeline.cuh`):** runs side-0 resieve (`15–40 µs` `k_pair_scatter` under `--resieve-scan`) *before* side-1 `k_resieve_scatter_coarse`, recording `two_free` (`etd`) immediately after both resieves (before either side's TD/classify) and after phase-1's `d_cnt` readback on empty slabs, with monotonic event timing `E[4..10]`. Eliminates `k_apply_sparse` locking out `k_pair_scatter` for 1.3–2.0 ms and halves `td_solo` (`nsys`: `2.03 → 1.11 ms/q` `nfs`, `1.54 → 0.92 ms/q` `snfs301`).
+5. **`--q-pipeline` resieve SMEM cap (`bench/pipeline.cuh`):** when `qpipe == 1`, caps `k_resieve_scatter_coarse` to `2 blocks/SM` (`64 KB` SMEM), leaving `36 KB` SMEM + `512` threads/SM free so `k_apply_sparse` co-resides on every SM (`nsys` `k_resieve_scatter_coarse` solo `4.80 → 2.43 ms/q` on `nfs`, `3.07 → 0.01 ms/q` on `snfs301`; GPU concurrency `1.985× → 2.085×` and `2.045× → 2.142×`). Single-queued (`--no-q-pipeline`) keeps full occupancy (`3 blk/SM`).
+6. **Lab ablation negative (`work/isect-prep/`):** skipping phase-1's stream sync via `hn_s` (`no_p1_sync`, Arm B) regressed 5/6 jobs (`nfs_noqp +1.79%`, `snfs301 −1.65%` vs `−2.30%`, `c183 −1.00%`) and was NOT ported.
+
+### 2. Full Fat-Binary Verification Gates (`60c95a5a` vs archived `3f4892a3`, `work/port-r68/`)
+- **`make check`:** all unit/CPU/GPU gates passed (`ckpttest`, `stoptest`, `tunedtest` 102/102, `tunecheck`, `multest`, `xftest`, `cofcheck.sh`).
+- **`fillcheck.sh`:** 125/125 arms byte-identical.
+- **`tunedgate.sh`:** 48/48 checks passed.
+- **`qhcheck.sh`:** 16/16 cases passed, 0 skipped, 0 failed (incl. `c194.cc` and `c194.cc.mc` forced-growth deferred-E14 memcheck, 0 errors, and both `qe`/`qm` mutants caught).
+- **`abcheck.sh` vs `3f4892a3`:** **36/36 identical**, 0 failed, 0 skipped, 0 overflow warnings (497,913 relations + all candidate dumps byte-identical).
+- **`compute-sanitizer --tool memcheck`:** **0 errors** across 4 modes (`nfs` `--q-pipeline`, `nfs` `--no-q-pipeline`, `c194` `--threads 512` verifying the `is_th <= 256` clamp, `c135` 1-slab), all 4 first-q reconstruction gates PASS.
+
+### 3. Pinned 4-Round Interleaved Fat-Binary A/B (`3f4892a3` → `60c95a5a`, RTX 5070, `--no-tuned`, host load 13–15, `work/port-r68/ab_r68_port.log`)
+
+| Job / Mode | `3f4892a3` (ms/q) | `60c95a5a` (ms/q) | Delta | Wins | Stage highlights (O → N, ms/q) | Relations |
+|---|---:|---:|---:|---:|---|---|
+| `nfs` (`nq=24`, 3L) | `83.21` | `80.81` | **−2.88%** | 4/4 | `isect 1.86→1.64`, `rank 16.55→11.55`, `emit 3.96→0.51`, `filt 3.17→0.35` | 4/4 `[IDENT]` |
+| `snfs301` (`nq=24`, 4L) | `85.60` | `83.16` | **−2.86%** | 3/4 | `isect 1.91→1.68`, `rank 14.25→9.79`, `emit 3.87→0.40`, `filt 4.04→0.21` | 4/4 `[IDENT]` |
+| `AS276` (`nq=24`, 4L) | `85.25` | `83.45` | **−2.11%** | 3/4 | `isect 1.85→1.68`, `rank 15.72→11.45`, `emit 4.04→0.35`, `filt 3.24→0.24` | 4/4 `[IDENT]` |
+| `c194` (`nq=24`, 3L) | `82.11` | `81.41` | **−0.86%** | 3/4 | `isect 2.16→1.86`, `rank 14.64→11.26`, `emit 4.35→0.50`, `filt 3.15→0.21` | 4/4 `[IDENT]` |
+| `nfs --no-q-pipeline` (`nq=16` re-check*) | `106.03` | `103.34` | **−2.53%** | 4/4 | `isect 1.63→1.52`, `td_dev 15.01→13.17` (`−12.3%`, 4/4) | 4/4 `[IDENT]` |
+| `c183` (`nq=60`, 1-slab) | `14.13` | `13.78` | **−2.51%** | 2/4 | `rank 2.25→1.95`, `filt 0.24→0.01` | 4/4 `[IDENT]` |
+| `c135` (`nq=300`, 1-slab) | `2.94` | `2.59` | **−11.73%** | 4/4 | `isect 0.10→0.07`, `td_dev 1.71→1.62` | 4/4 `[IDENT]` |
+
+*\*In the initial `nq=12` sweep, `nfs_noqp` cut GPU `td_dev` `15.21 → 13.55 ms/q` (4/4) while `r4` hit a +4.4 ms host preemption spike (`h_unacc 1.22 → 5.62`); the dedicated `nq=16` 4-round re-check confirmed `−2.53%` wall (4/4) and `td_dev 15.01 → 13.17 ms/q` (4/4).*
+
+## Finding 185 — Row 69: mixed-width 3/4-limb 2-stream co-resident ECM (`work/row69-ecm/`, `work/port-r69/`, 2026-12-08)
+
+Ported into `bench/bench.h`, `bench/bench_main.cu`, `bench/pipeline.cuh`, `bench/cofac.cuh`, and `bench/cofcheck.sh` on top of Row 68, built as fat `GPU_ARCH=all CF_LMAX=4` (`bench/bench` `ee2f296b`, archived at `work/port-r69/bench.r68_69.ee2f296b`; `CF_LMAX=3` build also verified clean with zero warnings), and gated against Row 68 (`60c95a5a`) and pre-session baseline (`3f4892a3`).
+
+### 1. Offline replay discovery (`work/row69-ecm/replay_mixed.cu`)
+Replaying unmodified production `k_cofac_ecm<3,1>` and `k_cofac_ecm<4,1>` on real saved batches (`snfs301_cands.raw` `107,956` recs, `as276_cands.raw` `90,681` recs, plus full-flush `131,072`-rec captures; RTX 5070, 9 interleaved reps, `0` diffs across `st1`, `part1`, `fac1`, `iters`, and formatted relations):
+- **Post-rational-gate 3-limb (`<= 96b`, `v[3] == 0`) share:**
+  - `snfs301`: **59,650 / 75,189 (79.33%)**, carrying **77.25%** of algebraic ECM work units (`2,313` rels, `325,930 B`, `fnv=87a712d7e714328a`).
+  - `AS276`: **39,651 / 72,981 (54.33%)**, carrying **50.99%** of algebraic ECM work units (`1,791` rels, `281,011 B`, `fnv=07b66f4394f276c7`).
+- **Why naive sequential mixed-width fails:** running `L=3` then `L=4` sequentially on stream 0 gave only **−3.03%** on `snfs301` (`chunk=73728`) and **regressed +12.96%** (`chunk=73728`) / **+3.15%** (`131k`, unchunked) on `AS276`, because halving each pool's live count pushes rounds into `k_cofac_ecm`'s `0.5·rlanes < live < rlanes` `G=1` dead zone and doubles the low-occupancy `r2/r3` tails (`pack + unpack` itself is only **0.09–0.16 ms**).
+- **2-stream SM-co-resident execution wins cleanly:** running `L=3` (`25.6 KB` SMEM, 128 regs, 2 blk/SM) and `L=4` (`33.8 KB` SMEM, 128 regs, 2 blk/SM) concurrently on two non-blocking streams with SM-matched grid budgets lets both kernels share every SM (total `59.4 KB` SMEM, 65K regs = 2 blk/SM combined) and overlaps both late-round tails:
+  - `snfs301` (`chunk=73728` / `131k` unchunked): **`2s_96_48_s4f`** **−27.05% / −24.38%** alg GPU (`−21.82% / −19.61%` total flush).
+  - `AS276` (`chunk=73728` / `131k` unchunked): **`2s_48_96_s3f` / `2s_48_48`** **−4.80% / −11.57%** alg GPU (`−4.02% / −9.70%` total flush).
+
+### 2. Production implementation (100% output-identical, 0 B overhead on 3-limb jobs)
+1. **Activation (`bench/bench.h`, `bench/bench_main.cu`):** `cfg->cof_mixed[s] = (CF_LMAX >= 4 && limbs == 4 && !forced && meth == COF_METHOD_ECM)`. Auto-derived 4-limb ECM sides (`mfb > 96`) enable mixed-width automatically and print `cofactor mixed-width: side %d splits <=96-bit cofactors on 3 limbs when co-residency is available` (plus a bounded first-decision schedule line per side/mode: `2-stream co-resident (3+4 limbs)`, `single-width 3-limb`, `single-width 4-limb`, or `uniform 4-limb fallback`); explicit `--cof-limbs 4` / `--cof-limbs0 4` stays uniform 4-limb (preserving `cofcheck.sh`'s exact 3-vs-4-limb test and providing an instant uniform-4-limb A/B control).
+2. **Partition / co-resident dispatch (`bench/cofac.cuh`, `#if CF_LMAX >= 4`):**
+   - `cf_run_rounds<L>` delegates to `cf_run_rounds_stream<L>(..., cudaStream_t stream, cof_peak_t *peak, uint32_t max_live = 0u)` (`k_cofac_ecm<3,1>` and `k_cofac_ecm<4,1>` untouched; identical SASS/regs/stack across `sm_75..sm_120`).
+   - Three small helpers (`k_cof_part_flags3`, `k_cof_part_pack3`, `k_cof_part_unpack3`; 18–48 regs, **0 B stack / 0 B spills** across all 6 SASS targets) partition `st[i] == CF_INCOMPLETE && v[3] == 0` into a compact `mz<3>` workspace (`cf_mix_t`, ~7.5 MB + 2 non-blocking streams `s3`/`s4` + fork/join events, allocated only after all mandatory buffers when a side has `L==4 && mixed && ECM`; on OOM `cf_mix_init` clears the CUDA error, logs the fallback, and leaves `ready = 0` so uniform 4-limb runs without failing startup) while marking those slots `CF_MASKED_L3` in the 4-limb array and scattering results back on join.
+   - Co-residency (`nbk3 >= 2 && nbk4 >= 2 && blocks >= 2*nsm`) is checked **before** partitioning: when unavailable, skips partitioning entirely and runs uniform `cf_run_rounds_stream<4>` (avoiding sequential `+3–13%` regression). When available and both widths are live, picks SM-matched ratios: `hn3*100 > hn4*200` → `b3=2*nsm, b4=nsm, s4 first` (`snfs301`); `hn4*145 > hn3*250` → `b3=nsm, b4=2*nsm, s3 first`; balanced (`AS276`) → `b3=nsm, b4=nsm, s3 first`. Passes `max_live = hn4` to `L=4` so empty chunk slices past `hn4` are skipped.
+   - Wired into both inline `cofq_flush` (folding partner stream peaks `pk0_3`/`pk1_3` with their true `slice` and `(side << 4) | width` tag so the safety valve scales from the actual slice that produced `launch_ms` and compares only same-side/same-width measurements in `unreachable`, verified by `gen_chunksim.py`) and standalone `cf_run_side<4>` / `run_cofac` (preserving exact `d_iters` and abort-rule `part` reporting).
+
+### 3. Full Fat-Binary Verification Gates & `/code-review xhigh` Follow-up (`ee2f296b` → `15dd66cd`, `work/port-r69/`)
+- **Fifth `/code-review xhigh` (2026-12-08, 0 correctness bugs in Row 68; 2 important + 4 nits in Row 69 fixed in fat `15dd66cd`, archived at `work/port-r69/bench.r68_69_cr.15dd66cd`):**
+  1. *(Important)* Safety valve now uses `peak->slice` (`min(chunk, hn3)` / `min(chunk, hn4)` / `min(chunk, n)`) for `eff` and `eff_prev_valve` and tags `width_prev_valve` with `(side << 4) | width` so mixed-width launches shrink below `hn4` on first firing and never compare cross-width measurements in `unreachable`; 4 new assertions added to `bench/gen_chunksim.py`.
+  2. *(Important)* `can_cores` is checked before flags/pack; when false (`blocks < 2*nsm` or occupancy `< 2`), skips partitioning and runs uniform `cf_run_rounds_stream<4>` instead of sequential `L=3` then `L=4`.
+  3. *(Nit)* Honest startup banner + bounded per-side/mode first-decision schedule reporting (`2-stream co-resident`, `single-width 3/4-limb`, or `uniform 4-limb fallback`) in both `cofq_flush` and standalone `cf_run_side`.
+  4. *(Nit)* Expanded `bench/cofcheck.sh` with pipeline schedule assertion (`2-stream co-resident` on `sm_80+`), standalone `--cofac` 4-round parity (`relations` + `abandoned` + `4-limb ECM work units` byte-identical, covering `d_iters3` and `W3.d_part` unpack), and `--blocks 1` `uniform 4-limb fallback` parity.
+  5. *(Nit)* `cf_mix_init` allocates after mandatory buffers in `cofq_init`, clears `cudaGetLastError()`, logs fallback to stderr, and leaves `mix.ready = 0` on OOM in both `cofq_init` and `cf_run_side`.
+  6. *(Nit)* Updated all three `etd`/`two_free` comments in `bench/pipeline.cuh` to document that `etd` guards `d_two`, `C.d_cnt`, `C.d_sum`, and `rp` behind both resieves (and phase-1 `d_cnt` readback on empty slabs).
+- **SASS parity (`ee2f296b` → `15dd66cd`):** **846/846** non-`cofq_t` kernel bodies 100% instruction-identical across `sm_75..sm_120` (only `k_rel_pack` and `k_cof_enqueue<L0,L1>` shift struct offsets for the 2 new `cofq_t` fields).
+- **`CF_LMAX=3` build:** `make -C bench GPU_ARCH=80 CF_LMAX=3 DEFS= -j bench` compiled cleanly with zero warnings (`work/port-r69/build_cr_lmax3.log`).
+- **`make check` (`15dd66cd`):** ALL passed (`ckpttest`, `stoptest`, `tunedtest` 102/102, `tunecheck`, `multest`, `xftest`, `cofcheck.sh` passing `mixed-width 3/4-limb pipeline`, `mixed-width 3/4-limb --cofac`, and `mixed-width uniform-4 fallback`, `chunksimcheck` 50,042 + 50,035 checks incl. 4 new mixed-width valve assertions + `556dc15` control caught).
+- **`compute-sanitizer --tool memcheck` (4-limb, `15dd66cd`):** **0 errors** across co-resident `snfs301` pipeline (`nq=4`, 107 rels), `--blocks 16 --cof-chunk 256` `uniform 4-limb fallback` (`nq=2`, 51 rels), and standalone `--cofac work/row58-ecm/snfs301_cands.raw` (107,956 recs, 6 rounds, 2,315 rels).
+- **`abcheck.sh` vs `3f4892a3` (`15dd66cd`):** **36/36 identical**, 0 failed, 0 skipped, 0 overflow warnings (497,913 relations).
+
+### 4. Pinned 4-Round Interleaved Fat-Binary A/B (`60c95a5a` [Row 68] → `ee2f296b` [Row 68 + 69], RTX 5070, `--no-tuned`, host load 14.6–15.4, `work/port-r69/ab_r69_port.log`)
+
+| Job / Mode | Metric | `60c95a5a` (Row 68) | `ee2f296b` (Row 68+69) | Delta | Wins | Relations |
+|---|---|---:|---:|---:|---:|---|
+| `--cofac snfs301` (`EAGER`, 6 rds, 75,209 jobs) | alg queue | `103.8 ms` | `75.0 ms` | **−27.76%** | 4/4 | 4/4 `[IDENT]` |
+| `--cofac AS276` (`EAGER`, 6 rds, 72,981 jobs) | alg queue | `104.3 ms` | `101.3 ms` | **−2.88%** | 4/4 | 4/4 `[IDENT]` |
+| `snfs301` pipeline (`nq=36`, `130,846 + 11,747` flushes) | alg queue | `4.29 ms/q` | `2.85 ms/q` | **−33.64%** (`−1.44 ms/q`) | 4/4 | 4/4 `[IDENT]` |
+| `snfs301` pipeline (`nq=36`, 4L) | COMPLETE wall | `83.44 ms/q` | `81.47 ms/q` | **−2.37%** (`−1.97 ms/q`) | 4/4 | 4/4 `[IDENT]` |
+| `AS276` pipeline (`nq=36`, `130,258 + 11,893` flushes) | alg queue | `5.07 ms/q` | `4.29 ms/q` | **−15.37%** (`−0.78 ms/q`) | 4/4 | 4/4 `[IDENT]` |
+| `AS276` pipeline (`nq=36`, 4L) | COMPLETE wall | `86.62 ms/q` | `83.64 ms/q` | **−3.45%**\* | 4/4 | 4/4 `[IDENT]` |
+| `nfs` pipeline (`nq=24`, 3L control) | alg / COMPLETE wall | `2.44` / `82.75 ms/q` | `2.47` / `82.12 ms/q` | `+1.44%` / `−0.76%` | 1/4 / 3/4 | 4/4 `[IDENT]` |
+
+*\*On full-flush pipelines (`131k` recs with auto-chunk parked at `73,728` records/launch because `stage ≈ 125–150 ms > COF_CHUNK_TARGET_MS/4`), uniform `L=4` splits `91k`/`105k` post-gate jobs into 2 slices per round (`73,728` + tail), whereas Row 69 splits into `L=3` (`72.5k`/`57.2k < 73,728`) and `L=4` (`18.8k`/`48.2k < 73,728`) with `max_live = hn4`, eliminating the second chunk launch on both streams while co-residing on every SM — pushing real-pipeline algebraic ECM gains to **−33.64%** (`snfs301`) and **−15.37%** (`AS276`, deterministic ECM wall saving `−0.78 ms/q ≈ −0.9%`; the remaining `AS276` wall delta includes load-15 sieve variance). Combined Row 68 + Row 69 (`3f4892a3` → `ee2f296b`) saves ~**−4.8% to −5.2% wall** on `snfs301` and ~**−3.0% deterministic wall** on `AS276` while preserving Row 68's **−0.9% to −11.7%** gains across all 3-limb jobs.*

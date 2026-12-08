@@ -524,6 +524,87 @@ if [ "$LMAX" -ge 4 ]; then
         printf 'FAIL   %-34s width line %s, %s relations\n' \
                "lpb 33 / mfb 99 needs 4 limbs" "$got" "$n99"; fail=1
     fi
+    # Mixed-width 3/4-limb ECM (row 69): auto-derived width 4 above must run
+    # mixed-width, log its chosen schedule (2-stream co-resident on sm_80+),
+    # and match forced uniform 4-limb (--cof-limbs 4) byte for byte.
+    cc_maj=$(printf '%s\n' "$out" | awk -F'|' '/^tuned-run:/ { split($2, a, "."); print a[1]; exit }')
+    got_mix=$(printf '%s\n' "$out" | grep -c 'cofactor mixed-width: side 1 splits' || true)
+    sched_pipe=$(printf '%s\n' "$out" | sed -n 's/.*cofactor mixed-width: side 1 schedule: //p' | head -n 1)
+    out_u4=$(run --cofactor --cof-rounds 2 --cof-budget 65536 --lpb 33 --mfb 99 \
+                 --cof-limbs 4 --relations $TMP/w99_u4.txt || true)
+    got_u4mix=$(printf '%s\n' "$out_u4" | grep -c 'cofactor mixed-width:' || true)
+    sched_ok=1
+    if [ -z "$sched_pipe" ]; then sched_ok=0; fi
+    if [ "${cc_maj:-0}" -ge 8 ] && [ "$sched_pipe" != "2-stream co-resident (3+4 limbs)" ]; then
+        sched_ok=0
+    fi
+    if [ "$got_mix" = "1" ] && [ "$got_u4mix" = "0" ] && [ "$sched_ok" = "1" ] && \
+       [ -s $TMP/w99.txt ] && cmp -s $TMP/w99.txt $TMP/w99_u4.txt; then
+        printf 'PASS   %-34s %s (%s rels)\n' \
+               "mixed-width 3/4-limb pipeline" "$sched_pipe" "$n99"
+    else
+        printf 'FAIL   %-34s mix=%s u4mix=%s sched="%s" cc=%s cmp mismatch\n' \
+               "mixed-width 3/4-limb pipeline" "$got_mix" "$got_u4mix" "$sched_pipe" "${cc_maj:-?}"; fail=1
+    fi
+    # Standalone --cofac parity at 4 rounds (abort_after=2 < rounds=4): covers
+    # cf_run_side, k_cof_part_unpack3's d_iters3 & part unpack, per-outcome
+    # work units, and both the co-resident schedule and uniform-4 fallback.
+    run --lpb 33 --mfb 99 --candidates $TMP/w99_cand.txt >/dev/null
+    sa_mix=$(./bench --cofac $TMP/w99_cand.txt --poly $POLY --lpb 33 --mfb 99 \
+                     --cof-rounds 4 --relations $TMP/w99_sa_mix.txt 2>&1 || true)
+    sa_u4=$(./bench --cofac $TMP/w99_cand.txt --poly $POLY --lpb 33 --mfb 99 \
+                    --cof-limbs 4 --cof-rounds 4 --relations $TMP/w99_sa_u4.txt 2>&1 || true)
+    sched_sa=$(printf '%s\n' "$sa_mix" | sed -n 's/.*cofactor mixed-width: algebraic schedule: //p' | head -n 1)
+    sa_u4mix=$(printf '%s\n' "$sa_u4" | grep -c 'cofactor mixed-width:' || true)
+    printf '%s\n' "$sa_mix" | awk '/^  algebraic: .*abandoned/ { print }
+                                   /^  4-limb ECM work units/ { p=1; print; next }
+                                   p && /^    / { print; next }
+                                   p { p=0 }' > $TMP/w99_wk_mix.txt
+    printf '%s\n' "$sa_u4"  | awk '/^  algebraic: .*abandoned/ { print }
+                                   /^  4-limb ECM work units/ { p=1; print; next }
+                                   p && /^    / { print; next }
+                                   p { p=0 }' > $TMP/w99_wk_u4.txt
+    sa_sched_ok=1
+    if [ -z "$sched_sa" ]; then sa_sched_ok=0; fi
+    if [ "${cc_maj:-0}" -ge 8 ] && [ "$sched_sa" != "2-stream co-resident (3+4 limbs)" ]; then
+        sa_sched_ok=0
+    fi
+    if [ "$sa_sched_ok" = "1" ] && [ "$sa_u4mix" = "0" ] && \
+       [ -s $TMP/w99_sa_mix.txt ] && cmp -s $TMP/w99_sa_mix.txt $TMP/w99_sa_u4.txt && \
+       grep -q 'abandoned' $TMP/w99_wk_mix.txt && \
+       grep -q '4-limb ECM work units' $TMP/w99_wk_mix.txt && \
+       cmp -s $TMP/w99_wk_mix.txt $TMP/w99_wk_u4.txt; then
+        printf 'PASS   %-34s %s (rels+iters+abort identical)\n' \
+               "mixed-width 3/4-limb --cofac" "$sched_sa"
+    else
+        printf 'FAIL   %-34s sched="%s" u4mix=%s rel/work mismatch\n' \
+               "mixed-width 3/4-limb --cofac" "$sched_sa" "$sa_u4mix"; fail=1
+    fi
+    # Co-residency unavailable fallback (--blocks 1 < 2*nsm on every GPU): must
+    # skip partitioning and take uniform 4-limb fallback with identical output.
+    head -n 200 $TMP/w99_cand.txt > $TMP/w99_sub.txt
+    fb_mix=$(./bench --cofac $TMP/w99_sub.txt --poly $POLY --lpb 33 --mfb 99 \
+                     --cof-rounds 4 --blocks 1 --relations $TMP/w99_fb_mix.txt 2>&1 || true)
+    fb_u4=$(./bench --cofac $TMP/w99_sub.txt --poly $POLY --lpb 33 --mfb 99 \
+                    --cof-limbs 4 --cof-rounds 4 --blocks 1 --relations $TMP/w99_fb_u4.txt 2>&1 || true)
+    sched_fb=$(printf '%s\n' "$fb_mix" | sed -n 's/.*cofactor mixed-width: algebraic schedule: //p' | head -n 1)
+    printf '%s\n' "$fb_mix" | awk '/^  algebraic: .*abandoned/ { print }
+                                   /^  4-limb ECM work units/ { p=1; print; next }
+                                   p && /^    / { print; next }
+                                   p { p=0 }' > $TMP/w99_fb_wk_mix.txt
+    printf '%s\n' "$fb_u4"  | awk '/^  algebraic: .*abandoned/ { print }
+                                   /^  4-limb ECM work units/ { p=1; print; next }
+                                   p && /^    / { print; next }
+                                   p { p=0 }' > $TMP/w99_fb_wk_u4.txt
+    if [ "$sched_fb" = "uniform 4-limb fallback (co-residency unavailable)" ] && \
+       cmp -s $TMP/w99_fb_mix.txt $TMP/w99_fb_u4.txt && \
+       [ -s $TMP/w99_fb_wk_mix.txt ] && cmp -s $TMP/w99_fb_wk_mix.txt $TMP/w99_fb_wk_u4.txt; then
+        printf 'PASS   %-34s %s\n' \
+               "mixed-width uniform-4 fallback" "$sched_fb"
+    else
+        printf 'FAIL   %-34s sched="%s" mismatch\n' \
+               "mixed-width uniform-4 fallback" "$sched_fb"; fail=1
+    fi
     # ...and the same shape with the width forced back down must be REFUSED,
     # or "derived 4" above proves only that a default was printed.
     expect_refused "cof-limbs below what mfb needs" --cofactor --lpb 33 --mfb 99 --cof-limbs 3

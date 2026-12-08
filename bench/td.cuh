@@ -552,6 +552,91 @@ __global__ void k_scan_pass3(uint32_t *__restrict out, uint32_t n,
     if (ii < n) out[(uint32_t)ii] += bsum[blockIdx.x];
 }
 
+/* Vectorized uint4 warp-shuffle exclusive scan (row 68): 1024 uint32s per
+ * 256-thread block (4x fewer blocks, 2 barriers instead of 16, exact tail for
+ * arbitrary n). Callers must pass 16-byte aligned in/out (every cudaMalloc
+ * buffer qualifies) and nb4 = (n + 1023u) >> 10 into k_scan_pass2. */
+__global__ void k_scan_pass1_v4(const uint32_t *__restrict in, uint32_t n,
+                                uint32_t *__restrict out,
+                                uint32_t *__restrict bsum)
+{
+    static_assert(TD_SCAN_BLK == 256, "k_scan_pass1_v4 assumes TD_SCAN_BLK == 256");
+    __shared__ uint32_t s_warp[8];
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    const uint32_t qidx = blockIdx.x * 256u + tid;
+    const uint32_t i0   = qidx << 2;
+
+    uint32_t v0 = 0u, v1 = 0u, v2 = 0u, v3 = 0u;
+    if (i0 + 4u <= n) {
+        const uint4 q = reinterpret_cast<const uint4 *>(in)[qidx];
+        v0 = q.x; v1 = q.y; v2 = q.z; v3 = q.w;
+    } else {
+        if (i0 + 0u < n) v0 = in[i0 + 0u];
+        if (i0 + 1u < n) v1 = in[i0 + 1u];
+        if (i0 + 2u < n) v2 = in[i0 + 2u];
+        if (i0 + 3u < n) v3 = in[i0 + 3u];
+    }
+
+    const uint32_t s0  = v0;
+    const uint32_t s1  = s0 + v1;
+    const uint32_t s2  = s1 + v2;
+    const uint32_t tot = s2 + v3;
+
+    uint32_t wscan = tot;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const uint32_t u = __shfl_up_sync(0xFFFFFFFFu, wscan, off);
+        if (lane >= (uint32_t)off) wscan += u;
+    }
+    if (lane == 31u) s_warp[warp] = wscan;
+    __syncthreads();
+
+    if (warp == 0u) {
+        const uint32_t wv = (lane < 8u) ? s_warp[lane] : 0u;
+        uint32_t wi = wv;
+        #pragma unroll
+        for (int off = 1; off < 8; off <<= 1) {
+            const uint32_t u = __shfl_up_sync(0xFFFFFFFFu, wi, off);
+            if (lane >= (uint32_t)off) wi += u;
+        }
+        if (lane < 8u) s_warp[lane] = wi - wv;
+        if (lane == 7u) bsum[blockIdx.x] = wi;
+    }
+    __syncthreads();
+
+    const uint32_t base_t = s_warp[warp] + (wscan - tot);
+    if (i0 + 4u <= n) {
+        reinterpret_cast<uint4 *>(out)[qidx] =
+            make_uint4(base_t, base_t + s0, base_t + s1, base_t + s2);
+    } else {
+        if (i0 + 0u < n) out[i0 + 0u] = base_t;
+        if (i0 + 1u < n) out[i0 + 1u] = base_t + s0;
+        if (i0 + 2u < n) out[i0 + 2u] = base_t + s1;
+        if (i0 + 3u < n) out[i0 + 3u] = base_t + s2;
+    }
+}
+
+__global__ void k_scan_pass3_v4(uint32_t *__restrict out, uint32_t n,
+                                const uint32_t *__restrict bsum)
+{
+    const uint32_t add = bsum[blockIdx.x];
+    if (!add) return;
+    const uint32_t qidx = blockIdx.x * 256u + threadIdx.x;
+    const uint32_t i0   = qidx << 2;
+    if (i0 + 4u <= n) {
+        uint4 q = reinterpret_cast<uint4 *>(out)[qidx];
+        q.x += add; q.y += add; q.z += add; q.w += add;
+        reinterpret_cast<uint4 *>(out)[qidx] = q;
+    } else {
+        if (i0 + 0u < n) out[i0 + 0u] += add;
+        if (i0 + 1u < n) out[i0 + 1u] += add;
+        if (i0 + 2u < n) out[i0 + 2u] += add;
+        if (i0 + 3u < n) out[i0 + 3u] += add;
+    }
+}
+
 /* ---- rank-ordered compaction ------------------------------------------- */
 
 /* Same output as k_intersect_compact's atomic path, but at a deterministic
@@ -596,6 +681,70 @@ __global__ void k_emit_ranked(const uint32_t *__restrict bits,
                 out_b[slot] = (int64_t)i * a1 + (int64_t)j * b1;
             }
             slot++;
+        }
+    }
+}
+
+/* Summary-driven rank-ordered emission (row 68): walks the 1-bit-per-2-words
+ * summary (1 MB instead of 64 MB d_two). Each 4-bit nibble covers one
+ * TD_GROUP_W=8 group in ascending word order, so every non-empty group writes
+ * the exact same rank slots as k_emit_ranked without reading zero bitmap words
+ * or redoing per-word popcount prefix scans. */
+template <bool SLABBED = false>
+__global__ void k_emit_ranked_sum(const uint32_t *__restrict bits,
+                                  const uint32_t *__restrict summary,
+                                  const uint32_t *__restrict gbase,
+                                  uint32_t nword, uint32_t logI,
+                                  int64_t a0, int64_t a1, int64_t b0, int64_t b1,
+                                  uint32_t *__restrict out_x,
+                                  int64_t *__restrict out_a,
+                                  int64_t *__restrict out_b,
+                                  uint32_t cap, uint32_t j_base)
+{
+    static_assert(TD_GROUP_W == 8, "k_emit_ranked_sum assumes TD_GROUP_W == 8");
+    const uint32_t Imask  = (1u << logI) - 1u;
+    const int32_t  Ihalf  = (int32_t)(1u << (logI - 1u));
+    const uint32_t ngroup = nword >> 3;
+    const uint32_t nsw    = (nword + 63u) >> 6;
+    const uint64_t stride = bench_grid_stride_x();
+
+    for (uint64_t sww = bench_grid_thread_x(); sww < nsw; sww += stride) {
+        const uint32_t sw = (uint32_t)sww;
+        uint32_t sm = summary[sw];
+        if (!sm) continue;
+        while (sm) {
+            const uint32_t bit0 = (uint32_t)__ffs((int)sm) - 1u;
+            const uint32_t q    = bit0 >> 2;
+            uint32_t nib = (sm >> (q << 2)) & 0xFu;
+            sm &= ~(0xFu << (q << 2));
+            const uint32_t g = (sw << 3) + q;
+            if (g >= ngroup) break;
+            uint32_t slot = gbase[g];
+            const uint32_t wbase = g << 3;
+            while (nib) {
+                const uint32_t p = (uint32_t)__ffs((int)nib) - 1u;
+                nib &= nib - 1u;
+                #pragma unroll
+                for (uint32_t d = 0u; d < 2u; d++) {
+                    const uint32_t w = wbase + (p << 1) + d;
+                    if (w >= nword) break;
+                    uint32_t m = bits[w];
+                    while (m) {
+                        const uint32_t k = (uint32_t)__ffs((int)m) - 1u;
+                        m &= m - 1u;
+                        const uint32_t x = (w << 5) + k;
+                        const int32_t  i = (int32_t)(x & Imask) - Ihalf;
+                        uint32_t j = x >> logI;
+                        if constexpr (SLABBED) j += j_base;
+                        if (slot < cap) {
+                            out_x[slot] = x;
+                            out_a[slot] = (int64_t)i * a0 + (int64_t)j * b0;
+                            out_b[slot] = (int64_t)i * a1 + (int64_t)j * b1;
+                        }
+                        slot++;
+                    }
+                }
+            }
         }
     }
 }

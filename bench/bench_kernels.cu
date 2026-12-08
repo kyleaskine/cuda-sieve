@@ -3193,6 +3193,135 @@ __global__ void k_intersect_compact(const uint32_t *__restrict A,
     if (nqb && qbrej) atomicAdd(nqb, qbrej);
 }
 
+/* Bitmap-only intersection fused with TD bitmap prep (row 68): the pipeline
+ * emits coordinates later in rank order via k_emit_ranked_sum, so this kernel
+ * drops k_intersect_compact's dead warp-scan slot allocation and coordinate
+ * stores, accumulates survivor counts per block (one atomicAdd per block), and
+ * computes both d_cnt (8 TD_GROUP_W=8 group popcounts via XOR shuffles) and
+ * d_sum (1 summary bit per 2 words via __ballot_sync) in the same 64-word
+ * warp-tile pass -- eliminating k_group_counts and the 64 MB k_build_summary_g.
+ * Launch with <= 256 threads/block (multiple of 32); nword must be a multiple
+ * of TD_GROUP_W. */
+template <bool SLABBED>
+__device__ __forceinline__ uint32_t
+isect_filter_word(uint32_t w, uint32_t m, uint32_t logI, uint32_t Imask,
+                  int32_t Ihalf, int64_t a1, int64_t b1, int64_t q,
+                  uint32_t j_base, uint32_t &row0_acc)
+{
+    uint32_t keep = 0u;
+    while (m) {
+        const uint32_t k = (uint32_t)__ffs((int)m) - 1u;
+        m &= m - 1u;
+        const uint32_t x = (w << 5) + k;
+        const int32_t  i = (int32_t)(x & Imask) - Ihalf;
+        uint32_t j = x >> logI;
+        if constexpr (SLABBED) j += j_base;
+        const uint32_t ai = (uint32_t)(i < 0 ? -i : i);
+        if (bgcd(ai, j) != 1u) continue;
+        if (q > 1 && ((int64_t)i * a1 + (int64_t)j * b1) % q == 0) continue;
+        if (j == 0u) {
+            row0_acc++;
+            continue;
+        }
+        keep |= 1u << k;
+    }
+    return keep;
+}
+
+template <bool SLABBED>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+__global__ __launch_bounds__(256, 4)
+#else
+__global__ __launch_bounds__(256, 6)
+#endif
+void k_intersect_bitmap(const uint32_t *__restrict A,
+                        const uint32_t *__restrict B,
+                        uint32_t nword, uint32_t logI,
+                        int64_t a1, int64_t b1, int64_t q,
+                        uint32_t *__restrict nout,
+                        uint32_t *__restrict twosided,
+                        uint32_t j_base,
+                        uint32_t *__restrict nrow0,
+                        uint32_t *__restrict d_cnt,
+                        uint32_t *__restrict d_sum)
+{
+    static_assert(TD_GROUP_W == 8, "k_intersect_bitmap assumes TD_GROUP_W == 8");
+    const uint32_t Imask  = (1u << logI) - 1u;
+    const int32_t  Ihalf  = (int32_t)(1u << (logI - 1u));
+    const uint32_t lane   = threadIdx.x & 31u;
+    const uint32_t warp   = threadIdx.x >> 5;
+    const uint32_t wpb    = blockDim.x >> 5;
+    const uint32_t ngroup = nword >> 3;
+    const uint32_t nsw    = (nword + 63u) >> 6;
+    const uint64_t nwarps = (uint64_t)gridDim.x * wpb;
+    const uint64_t w0_id  = (uint64_t)blockIdx.x * wpb + warp;
+    uint32_t my_n = 0u;
+    uint32_t my_row0 = 0u;
+
+    /* 64 words per warp tile = 8 TD_GROUP_W=8 groups = 1 d_sum word. */
+    for (uint64_t tt = w0_id; tt < nsw; tt += nwarps) {
+        const uint32_t tile = (uint32_t)tt;
+        const uint32_t base = tile << 6;
+        const uint32_t w0 = base + lane;
+        const uint32_t w1 = base + 32u + lane;
+        const uint32_t m0 = (w0 < nword) ? (A[w0] & B[w0]) : 0u;
+        const uint32_t m1 = (w1 < nword) ? (A[w1] & B[w1]) : 0u;
+        const uint32_t keep0 = m0
+            ? isect_filter_word<SLABBED>(w0, m0, logI, Imask, Ihalf,
+                                         a1, b1, q, j_base, my_row0)
+            : 0u;
+        const uint32_t keep1 = m1
+            ? isect_filter_word<SLABBED>(w1, m1, logI, Imask, Ihalf,
+                                         a1, b1, q, j_base, my_row0)
+            : 0u;
+        if (w0 < nword) twosided[w0] = keep0;
+        if (w1 < nword) twosided[w1] = keep1;
+
+        uint32_t c0 = __popc(keep0);
+        uint32_t c1 = __popc(keep1);
+        my_n += c0 + c1;
+
+        /* 8-lane sub-warp reductions for the 8 TD_GROUP_W=8 groups. */
+        c0 += __shfl_xor_sync(0xFFFFFFFFu, c0, 1, 8);
+        c0 += __shfl_xor_sync(0xFFFFFFFFu, c0, 2, 8);
+        c0 += __shfl_xor_sync(0xFFFFFFFFu, c0, 4, 8);
+        c1 += __shfl_xor_sync(0xFFFFFFFFu, c1, 1, 8);
+        c1 += __shfl_xor_sync(0xFFFFFFFFu, c1, 2, 8);
+        c1 += __shfl_xor_sync(0xFFFFFFFFu, c1, 4, 8);
+        const uint32_t gc0 = __shfl_sync(0xFFFFFFFFu, c0, (lane & 3u) << 3);
+        const uint32_t gc1 = __shfl_sync(0xFFFFFFFFu, c1, (lane & 3u) << 3);
+        if (lane < 8u) {
+            const uint32_t g = (tile << 3) + lane;
+            if (g < ngroup) d_cnt[g] = (lane < 4u) ? gc0 : gc1;
+        }
+
+        /* 1 summary bit per 2 words -> 32 bits = 1 d_sum[tile] word. */
+        const uint32_t p0 = keep0 | __shfl_xor_sync(0xFFFFFFFFu, keep0, 1);
+        const uint32_t p1 = keep1 | __shfl_xor_sync(0xFFFFFFFFu, keep1, 1);
+        const uint32_t s0 = __shfl_sync(0xFFFFFFFFu, p0, (lane & 15u) << 1);
+        const uint32_t s1 = __shfl_sync(0xFFFFFFFFu, p1, (lane & 15u) << 1);
+        const uint32_t sv = (lane < 16u) ? s0 : s1;
+        const uint32_t sw = __ballot_sync(0xFFFFFFFFu, sv != 0u);
+        if (lane == 0u) d_sum[tile] = sw;
+    }
+
+    /* Block-level reduction: at most one atomicAdd(nout) per block. */
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        my_n += __shfl_down_sync(0xFFFFFFFFu, my_n, off);
+    __shared__ uint32_t s_wsum[8];
+    if (lane == 0u) s_wsum[warp] = my_n;
+    __syncthreads();
+    if (warp == 0u) {
+        uint32_t v = (lane < wpb) ? s_wsum[lane] : 0u;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1)
+            v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+        if (lane == 0u && v) atomicAdd(nout, v);
+    }
+    if (my_row0 && nrow0) atomicAdd(nrow0, my_row0);
+}
+
 /* ======================= trial division, host side ======================= */
 
 /* The exact homogeneous form for one side. The rational side is not a special

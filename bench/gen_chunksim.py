@@ -42,6 +42,7 @@ typedef struct {
      * a genuine control possible. */
     uint32_t chunk_cur, chunk_ceiling, eff_prev_valve, chunk_prev_valve, cap;
     float    ms_prev_valve;
+    int      width_prev_valve;
     int      valve_parked;
 } cofq_t;
 typedef struct { uint32_t chunk; } sim_set_t;
@@ -66,12 +67,16 @@ static int sim_fprintf(FILE *f, const char *fmt, ...) { (void)f; (void)fmt; retu
 /* ---------------- the lifted controller ---------------- */
 static void controller(cofq_t *Q, uint32_t n, float sim_launch_ms,
                        float t0, float t1, uint32_t chunk,
-                       int blocks, int threads)
+                       int blocks, int threads,
+                       uint32_t sim_peak_slice = 0u, int sim_peak_width = 0)
 {
     sim_set_t S; S.chunk = Q->chunk_cur;
     int valve_acted = 0;
-    struct { int fired; } pk0, pk1; pk0.fired = 1; pk1.fired = 0;
+    struct { int fired; uint32_t slice; int width; } pk0, pk1;
+    pk0.fired = 1; pk0.slice = sim_peak_slice; pk0.width = sim_peak_width;
+    pk1.fired = 0; pk1.slice = 0u; pk1.width = 0;
     (void)pk0; (void)pk1; (void)valve_acted; (void)S;
+    (void)sim_peak_slice; (void)sim_peak_width;
 @BODY@
 }
 #undef fprintf
@@ -259,6 +264,41 @@ int main(void)
         ck1(Q.chunk_cur == open, "and the chunk trajectory is the floor, as before", 0);
     }
 
+    /* ---- 6. MIXED-WIDTH SLICE AND WIDTH ISOLATION (row 69) ---- */
+#ifdef CHUNKSIM_HAS_MIXED
+    if (COF_CHUNK_HARD_FLOOR < 10000u) {
+        /* AS276-like flush: n=131072, hn4=40000, L=4 takes 1500 ms. Scaling
+         * from peak_slice (40000) rather than min(chunk, n) must shrink
+         * chunk_cur below 40000 on the first firing instead of descending to
+         * ~69905 and falsely parking on flush 2. */
+        cofq_t Q; memset(&Q, 0, sizeof Q); Q.cap = 131072u; Q.chunk_cur = 131072u;
+        controller(&Q, 131072u, 1500.0f, 5000.f, 5000.f, 0u, 288, 256, 40000u, 20);
+        ck1(Q.chunk_cur < 40000u && Q.eff_prev_valve == 40000u &&
+            Q.width_prev_valve == 20 && !Q.valve_parked,
+            "mixed-width peak_slice shrinks below hn4 on first firing", 0);
+        /* Different width (L=3, tag 19) over-bound at smaller slice must NOT
+         * compare against L=4's measurement and falsely park as unreachable. */
+        const uint32_t c1 = Q.chunk_cur;
+        controller(&Q, 131072u, 1600.0f, 5000.f, 5000.f, 0u, 288, 256, c1, 19);
+        ck1(!Q.valve_parked && Q.chunk_cur < c1 && Q.width_prev_valve == 19,
+            "cross-width peak does not falsely park as unreachable", 0);
+        /* Same width (L=3, tag 19) with no progress MUST still park. */
+        const uint32_t c2 = Q.chunk_cur;
+        controller(&Q, 131072u, 1600.0f, 5000.f, 5000.f, 0u, 288, 256, c2, 19);
+        ck1(Q.valve_parked && Q.chunk_cur == c2,
+            "same-width no-progress still parks as unreachable", 0);
+        /* In-bound flush clears width_prev_valve alongside eff/ms history. */
+        cofq_t Q2; memset(&Q2, 0, sizeof Q2); Q2.cap = 131072u; Q2.chunk_cur = 131072u;
+        controller(&Q2, 131072u, 1500.0f, 5000.f, 5000.f, 0u, 288, 256, 40000u, 20);
+        controller(&Q2, 131072u, 700.0f, 5000.f, 5000.f, 0u, 288, 256, Q2.chunk_cur, 20);
+        ck1(Q2.eff_prev_valve == 0u && Q2.ms_prev_valve == 0.0f && Q2.width_prev_valve == 0,
+            "in-bound flush clears mixed-width valve history", 0);
+    } else {
+        printf("SKIP   %-46s %s\n", "mixed-width slice / width isolation",
+               "(hard floor above mixed test slice)");
+    }
+#endif
+
     if (g_fail) { printf("CHUNK CONTROLLER SIM: FAIL (%d checks)\n", g_checks); return 1; }
     printf("CHUNK CONTROLLER SIM: PASS (%d checks)\n", g_checks);
     return 0;
@@ -289,15 +329,32 @@ assert 'Q->chunk_ceiling' in body
 assert ('Q->eff_prev_valve' in body) or ('Q->chunk_prev_valve' in body)
 assert 'pk0.fired' in body and 'pk1.fired' in body, 'event reads missing'
 
-# The two event reads are the ONLY GPU dependency in the block. Replaced by the
+# The event reads are the ONLY GPU dependency in the block. Replaced by the
 # harness's injected measurement; everything else is arithmetic.
-ev = ('        float pm0 = 0.0f, pm1 = 0.0f;\n'
-      '        if (pk0.fired) COF_FLUSH_CK(cudaEventElapsedTime(&pm0, pk0.a, pk0.b));\n'
-      '        if (pk1.fired) COF_FLUSH_CK(cudaEventElapsedTime(&pm1, pk1.a, pk1.b));\n'
-      '        const float launch_ms = pm0 > pm1 ? pm0 : pm1;\n')
-assert body.count(ev) == 1, 'the valve event preamble changed'
-body = body.replace(ev, '        const float launch_ms = sim_launch_ms;\n', 1)
+ev_new = ('        float pm0 = 0.0f, pm1 = 0.0f;\n'
+          '        if (pk0.fired) COF_FLUSH_CK(cudaEventElapsedTime(&pm0, pk0.a, pk0.b));\n'
+          '        if (pk1.fired) COF_FLUSH_CK(cudaEventElapsedTime(&pm1, pk1.a, pk1.b));\n'
+          '        const int use0 = pk0.fired && (!pk1.fired || pm0 > pm1);\n'
+          '        const float launch_ms = use0 ? pm0 : pm1;\n'
+          '        const uint32_t peak_slice = use0 ? pk0.slice : pk1.slice;\n'
+          '        const int peak_w = use0 ? pk0.width : pk1.width;\n'
+          '        const int peak_width = peak_w ? ((use0 ? 0 : 16) | peak_w) : 0;\n')
+ev_old = ('        float pm0 = 0.0f, pm1 = 0.0f;\n'
+          '        if (pk0.fired) COF_FLUSH_CK(cudaEventElapsedTime(&pm0, pk0.a, pk0.b));\n'
+          '        if (pk1.fired) COF_FLUSH_CK(cudaEventElapsedTime(&pm1, pk1.a, pk1.b));\n'
+          '        const float launch_ms = pm0 > pm1 ? pm0 : pm1;\n')
+hdr = ''
+if body.count(ev_new) == 1:
+    body = body.replace(ev_new,
+                        '        const float launch_ms = sim_launch_ms;\n'
+                        '        const uint32_t peak_slice = sim_peak_slice;\n'
+                        '        const int peak_width = sim_peak_width;\n', 1)
+    hdr = '#define CHUNKSIM_HAS_MIXED 1\n'
+elif REV and body.count(ev_old) == 1:
+    body = body.replace(ev_old, '        const float launch_ms = sim_launch_ms;\n', 1)
+else:
+    raise AssertionError('the valve event preamble changed')
 assert 'cudaEvent' not in body, 'a CUDA dependency survives in the lifted block'
 
-open(OUT, 'w').write(HARNESS.replace('@BODY@', body))
+open(OUT, 'w').write(hdr + HARNESS.replace('@BODY@', body))
 print('wrote %s (%d lines lifted)' % (OUT, body.count(chr(10))))
