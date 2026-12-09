@@ -1259,17 +1259,20 @@ static int pipe_side_sieve_issue(const fb_t *fb, const bench_cfg_t *cfg,
      * SLABBED only */
     const bklay_t lay = bklay_at(bk->lay, SLABBED ? j_base : 0u);
     /* Single decision shared by fill and apply so the bucket layout can never
-     * disagree between them: interleaved uint2 (use_u2) is legal only when
-     * side 0 runs k_fill_s0_dyn with an unbounded index and no row tier. */
+     * disagree between them: interleaved uint2 (use_u2) is legal only on a
+     * slabbed side-0 fill with an unbounded index and no row tier, where the
+     * walk runs in k_fill_s0_dyn or k_fill_atomic (both have a uint2 form;
+     * k_fill_atomic's since finding 179 section 8). */
     const int use_s0_dyn = SLABBED && side == 0 && gate_bits != NULL &&
                            bk->s0_grid != 0 && bk->s0_next != NULL &&
                            (!bk->index || bk->icap == UINT32_MAX);
     const int use_u2 = (side == 0 && bk->u2 != 0);
     int rc = -1;
 
-    if (use_u2 && (!use_s0_dyn || !bk->index || S->nrow_fill != 0 || !do_fill)) {
-        fprintf(stderr, "  internal error: side-0 u2 layout requires"
-                " k_fill_s0_dyn with unbounded index and no row tier\n");
+    if (use_u2 && (!SLABBED || !bk->index || bk->icap != UINT32_MAX ||
+                   S->nrow_fill != 0 || !do_fill)) {
+        fprintf(stderr, "  internal error: side-0 u2 layout requires a slabbed"
+                " fill with unbounded index and no row tier\n");
         return -1;
     }
 
@@ -1370,6 +1373,16 @@ static int pipe_side_sieve_issue(const fb_t *fb, const bench_cfg_t *cfg,
                                 cfg->sieve_skip, j_base, gate, gshift, bk->index, nrow,
                                 skip57, bk->s0_next);
                         }
+                    } else if (use_u2) {
+                        /* --no-fill-s0-dyn with --fill-u2: the card's grid
+                         * and one 8-byte store per hit (finding 179 section 8) */
+                        k_fill_atomic<4, true, true, true><<<fblocks, fthreads, 0, st>>>(
+                            S->plat + nrow, S->logp + nrow, fb->n - nrow, xmax, cfg->logI,
+                            log_region, bk->cursor, bk->bucket, lay, bk->overflow,
+                            S->walk_cur + nrow, S->walk_next + nrow,
+                            cfg->sieve_skip, j_base, gate, gshift,
+                            NULL, bk->icap, nrow, bk->index_ovf, skip57,
+                            (uint2 *)bk->index);
                     } else {
                         auto *const fill_kern = bk->index ? k_fill_atomic<4, true, true>
                                                           : k_fill_atomic<4, true, false>;
@@ -1378,7 +1391,7 @@ static int pipe_side_sieve_issue(const fb_t *fb, const bench_cfg_t *cfg,
                             log_region, bk->cursor, bk->bucket, lay, bk->overflow,
                             S->walk_cur + nrow, S->walk_next + nrow,
                             cfg->sieve_skip, j_base, gate, gshift,
-                            bk->index, bk->icap, nrow, bk->index_ovf, skip57);
+                            bk->index, bk->icap, nrow, bk->index_ovf, skip57, nullptr);
                     }
                 } else {
                     auto *const fill_kern = bk->index ? k_fill_atomic<4, false, true>
@@ -1388,7 +1401,7 @@ static int pipe_side_sieve_issue(const fb_t *fb, const bench_cfg_t *cfg,
                         log_region, bk->cursor, bk->bucket, lay, bk->overflow,
                         NULL, NULL,
                         cfg->sieve_skip, j_base, gate, gshift,
-                        bk->index, bk->icap, nrow, bk->index_ovf, skip57);
+                        bk->index, bk->icap, nrow, bk->index_ovf, skip57, nullptr);
                 }
             }
         }
@@ -3908,9 +3921,8 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
      * a region did. Like --q-pipeline, OFF rather than refused when it does
      * not fit: side 0 is then walked, as it always was.
      *
-     * On slabbed gated side-0 fills with --fill-s0-dyn and --fill-u2 (both
-     * default), no row tier and unbounded index, free VRAM also upgrades the
-     * index allocation to 2x
+     * On slabbed gated side-0 fills with --fill-u2 (default), no row tier and
+     * unbounded index, free VRAM also upgrades the index allocation to 2x
      * (interleaved uint2 {rec, fbi}, one 8-byte store per hit instead of two
      * 4-byte stores). As an optional claim it always requires 2*PIPE_VRAM_MARGIN
      * (matching --slab-fill-ahead below), plus --slab-fill-ahead's footprint
@@ -3922,9 +3934,10 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         rs_pcap = cfg->resieve_scan_pairs ? cfg->resieve_scan_pairs : PIPE_RS_PAIRS_INIT;
         size_t ineed = need;
         const size_t pneed = (size_t)rs_pcap * 8 + 8;
-        const int can_s0_u2 = SLABBED && cfg->fill_s0_dyn && cfg->fill_u2 &&
-                              rs_icap == UINT32_MAX &&
-                              S0.nrow_fill == 0 && s0_grid != 0 && d_s0_next != NULL;
+        /* both side-0 walk kernels have a uint2 form, so the kernel choice
+         * (--fill-s0-dyn, or its device fallback) does not enter */
+        const int can_s0_u2 = SLABBED && cfg->fill_u2 && rs_icap == UINT32_MAX &&
+                              S0.nrow_fill == 0;
         const size_t u2_slack = 16u * 1024u * 1024u;
         const size_t u2_reserve = (SLABBED && cfg->slab_fill_ahead > 0 && qpipe && !fa)
             ? (need + (size_t)nregion_alloc * 4 + 4 + (size_t)S1.nfb * sizeof(uint64_t) +
@@ -4183,9 +4196,15 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                                : (rs_on && rs_icap != UINT32_MAX) ? "--resieve-scan-cap"
                                : "device query/alloc fallback";
             printf("  --fill-s0-dyn: off (%s); side-0 fill runs k_fill_atomic"
-                   " (%d x %d)\n", why_s0, fblocks, fthreads);
-            runlog_note("fill-s0", "k_fill_atomic %d x %d (%s)",
-                        fblocks, fthreads, why_s0);
+                   " (%d x %d%s)\n", why_s0, fblocks, fthreads,
+                   rs_u2 ? ", interleaved uint2 records"
+                   : (rs_on && !cfg->fill_u2) ? ", separate record and index arrays (--no-fill-u2)"
+                   : "");
+            runlog_note("fill-s0", "k_fill_atomic %d x %d (%s)%s",
+                        fblocks, fthreads, why_s0,
+                        rs_u2 ? ", uint2"
+                        : (rs_on && !cfg->fill_u2) ? ", no uint2 (--no-fill-u2)"
+                        : "");
         } else {
             runlog_note("fill-s0", "k_fill_atomic %d x %d (ungated)",
                         fblocks, fthreads);

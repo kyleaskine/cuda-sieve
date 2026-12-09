@@ -21674,12 +21674,40 @@ NEW minus NODYN by stage, ms/q (the stages overlap, so they don't sum to the wal
 | `AS276` | +3.78 | +9.94 | +3.38 | +17.88 | +0.46 |
 
 - **The worry behind the script was real on Ampere, but only for the two GNFS jobs.** On `c194` and `AS276`, side 0's `k_fill_s0_dyn` is slower than `k_fill_atomic` at the card's 589824. The fill stage is up 9.4-9.9 ms/q, and NODYN is faster in every round. On `de222b73` the dyn fill wins as it does on Ada, and by more (−7.43 ms/q in the fill, −4.37% wall).
-- **The apply costs more under NEW on all three jobs** (+3.4 to +6.5 ms/q). On the 4070 SUPER it moved −0.7 to +0.7. NODYN also turns `U2` off. Under `U2`, `k_apply` reads the 4-byte record at an 8-byte stride (`rec[i << rec_shift]`, `bench_kernels.cu`), so it touches twice the sectors. A 48 MB L2 absorbs that and 3 MB doesn't. That is the likely cause, but it isn't measured: there is no switch that turns `U2` off alone.
+- **The apply costs more under NEW on all three jobs** (+3.4 to +6.5 ms/q). On the 4070 SUPER it moved −0.7 to +0.7. NODYN also turns `U2` off. Under `U2`, `k_apply` reads the 4-byte record at an 8-byte stride (`rec[i << rec_shift]`, `bench_kernels.cu`), so it touches twice the sectors. A 48 MB L2 absorbs that and 3 MB doesn't. That is the likely cause, but it isn't measured: there is no switch that turns `U2` off alone. **Refuted in §8:** the apply costs the same without `U2`. The cost comes with `k_fill_s0_dyn`, not with `U2`.
 - **What separates the jobs is open.** `de222b73` differs from `c194` and `AS276` in two ways at once: special-q side (0 against 1) and J (16384 against 32768). One card can't split them, nor the dyn grid's share from `U2`'s.
 - **The 3060 is fill-bound.** The fill stage is 304 of 415 ms/q on `c194`. So OLD to NEW gains only 1.7-1.9% on the GNFS jobs, although the later rows cut TD's wall by 100-111 ms/q and the rank scan by 109-110 ms/q there; those gains hide behind the fill.
 - **`c135` again gained nothing, and its TD wall rose** (4.09 to 4.49 ms/q; on the 4070 SUPER 1.48 to 1.88). Both rentals show the same pattern on a one-slab job: about 0.5-3.5% wall against the 5070's −11.73% from row 68 alone. STATUS row 70 should be priced on Ada and Ampere.
 
 Row 64's default stays as it is. On the one NFS@Home job measured it gains 4.37% on Ampere and 2.44% on Ada, and the GNFS loss is 0.90%. Splitting the Ampere loss needs a `U2`-off switch and an Ampere rental with `nsys`, timing NEW, NEW without `U2`, and NODYN. If NEW without `U2` wins on all three jobs, the fix is a card rule: `U2` only above some L2 size. Kyle approved the follow-up the same day. `--no-fill-u2` is added (the default stays on), and `bench/ab_r64.sh -u` runs NEW, NOU2 and NODYN with no OLD arm.
+
+### 8. `U2` is what keeps `k_fill_s0_dyn` level on Ampere, not what costs it (rented RTX 3060, `8ba343b`, 2026-12-08)
+
+Kyle reran the full script (not `-u`) on a 3060 with NEW = `8ba343b`, which is `c7f737b` plus `--fill-u2` / `--no-fill-u2` and leaves the default path unchanged. So this run has OLD, NEW, NODYN, and NOU2 (NEW `--no-fill-u2`: `k_fill_s0_dyn` with separate record and index arrays). Relations were identical across the arms in all 4 rounds of all 4 jobs, and 0 runs failed. `nsys` was not installed. Medians, ms/q (`work/ab_r64/summary.3060.20261208-234928.txt`):
+
+| job | OLD | NEW | NODYN | NOU2 | NEW vs NODYN | NEW vs NOU2 | NOU2 vs NODYN |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `de222b73` | 269.82 | **252.32** | 262.59 | 288.35 | −3.91% (4/4) | −12.49% (4/4) | +9.81% (0/4) |
+| `c194` | 422.46 | 416.07 | **411.81** | 436.33 | +1.03% (0/4) | −4.65% (4/4) | +5.96% (0/4) |
+| `AS276` | 431.76 | 424.15 | **419.54** | 443.30 | +1.10% (0/4) | −4.32% (4/4) | +5.67% (0/4) |
+
+In parentheses: rounds in which the first-named arm was faster. NEW against NODYN and OLD repeat §7 closely: −3.91, +1.03 and +1.10% against −4.37, +0.90 and +0.90%.
+
+Fill and apply stages, ms/q (the stages overlap; on this fill-bound card the wall follows the fill almost one for one):
+
+| job | fill: NEW / NOU2 / NODYN | apply: NEW / NOU2 / NODYN |
+|---|---|---|
+| `de222b73` | 190.28 / 228.04 / 196.31 | 38.40 / 37.40 / 35.19 |
+| `c194` | 305.96 / 326.01 / 294.81 | 78.26 / 77.83 / 71.78 |
+| `AS276` | 309.75 / 329.85 / 299.79 | 79.32 / 79.02 / 75.94 |
+
+- **§7's guess was wrong.** Without `U2` the apply is the same (within 1.0 ms/q). The apply's extra 2.2-6.5 ms/q over NODYN comes with `k_fill_s0_dyn` whatever the layout. Why is not known. The stages overlap, so this may be contention rather than the apply's own work.
+- **`U2` is worth more on a 3 MB L2, not less.** It cuts `k_fill_s0_dyn`'s fill stage by 20.1-37.8 ms/q and the wall by 4.3-12.5%. The 5070 smoke run in `work/u2flag/` gave 0.6% in one round. A plausible reading, not measured: with separate arrays each hit is two 4-byte stores to two arrays, and on a small L2 the partly written sectors are evicted before they fill. One 8-byte store halves that.
+- **With the same layout, the dyn grid loses on Ampere.** `k_fill_s0_dyn` with separate arrays is 5.7-9.8% slower than `k_fill_atomic` at 589824, and its fill is 30-32 ms/q higher. `U2` (today only available with `k_fill_s0_dyn`) more than pays that back on `de222b73` and nearly does on the GNFS jobs.
+- **Not tested: `k_fill_atomic` at the card's 589824 with `U2` records.** If `U2` saved that kernel what it saves `k_fill_s0_dyn` (20-38 ms/q of fill, followed one for one by the wall on this card), it would beat NEW on all three jobs on the 3060: roughly 225 against 252 ms/q on `de222b73`, and about 392 and 400 against 416 and 424 on the GNFS jobs. That is an upper bound from another kernel's saving, not a prediction. `k_fill_atomic` makes the same two 4-byte stores per hit, so the saving may carry, but its access order differs. On Ada the room is smaller: NEW beat NODYN there, and `U2`'s worth on a 48 MB L2 looks small.
+- **`c135` is noise-dominated on this card.** NEW against OLD was +6.46% here (2 of 4) against −0.47% in §7 (2 of 4); NEW's median moved from 5.24 to 5.77 between rentals. In both runs TD's wall rose from OLD to NEW (4.17 to 4.86 here, 4.09 to 4.49 in §7).
+
+Row 64's default stays (dyn with `U2`). `U2` must stay on wherever it fits. `--no-fill-u2` stays as a diagnostic. The open lead is `U2` for `k_fill_atomic` on small-L2 cards.
 
 ## Finding 180 — Side-1 resieve / TD launch-order investigation (negative) and intra-q deferred `E[14]` join (`e14_1`, ported, gated & installed, 2026-12-02/03)
 
@@ -21934,3 +21962,35 @@ Replaying unmodified production `k_cofac_ecm<3,1>` and `k_cofac_ecm<4,1>` on rea
 | `nfs` pipeline (`nq=24`, 3L control) | alg / COMPLETE wall | `2.44` / `82.75 ms/q` | `2.47` / `82.12 ms/q` | `+1.44%` / `−0.76%` | 1/4 / 3/4 | 4/4 `[IDENT]` |
 
 *\*On full-flush pipelines (`131k` recs with auto-chunk parked at `73,728` records/launch because `stage ≈ 125–150 ms > COF_CHUNK_TARGET_MS/4`), uniform `L=4` splits `91k`/`105k` post-gate jobs into 2 slices per round (`73,728` + tail), whereas Row 69 splits into `L=3` (`72.5k`/`57.2k < 73,728`) and `L=4` (`18.8k`/`48.2k < 73,728`) with `max_live = hn4`, eliminating the second chunk launch on both streams while co-residing on every SM — pushing real-pipeline algebraic ECM gains to **−33.64%** (`snfs301`) and **−15.37%** (`AS276`, deterministic ECM wall saving `−0.78 ms/q ≈ −0.9%`; the remaining `AS276` wall delta includes load-15 sieve variance). Combined Row 68 + Row 69 (`3f4892a3` → `ee2f296b`) saves ~**−4.8% to −5.2% wall** on `snfs301` and ~**−3.0% deterministic wall** on `AS276` while preserving Row 68's **−0.9% to −11.7%** gains across all 3-limb jobs.*
+
+## Finding 186 — Row 71: `U2` records for `k_fill_atomic` (ported and gated locally, uncommitted; Ampere pricing pending, `work/u2atomic/`, 2026-12-08)
+
+Finding 179 §8 showed that on a 3060 the uint2 layout (`U2`) is worth 4.3-12.5% of wall to `k_fill_s0_dyn`, but that with the same layout `k_fill_s0_dyn` loses 5.7-9.8% to `k_fill_atomic` at the card's 589824. `U2` existed only in `k_fill_s0_dyn`. This gives `k_fill_atomic` the same `U2` form, so a small-L2 card can have both the big grid and the single 8-byte store.
+
+### 1. Change (`bench_kernels.cu`, `pipeline.cuh`, `bench_main.cu`, `bench.h`)
+
+- `fill_walk_thread` and `k_fill_atomic` take a `U2` template flag (default false) and a trailing `uint2 *out_u2`. Under `U2` each record goes out as one `make_uint2((xl & offmask) | (sl << 16), ibase + k)` at `out_u2[base + slot]`, the format `k_fill_s0_dyn<true, true>` writes. `out` and `index` are not touched. A `static_assert` requires `INDEX` and 4-byte records. `k_fill_atomic<4, true, true, true>` and `<4, true, true, false>` both use 40 registers and 0 B stack (`sm_120`).
+- `U2` is now granted on any slabbed side-0 fill with an unbounded index and no row tier, under `--fill-u2` (default), whichever walk kernel runs. Before, it also required `k_fill_s0_dyn`. The per-slab fail-closed check tests exactly that (`SLABBED`, index present, `icap == UINT32_MAX`, `nrow_fill == 0`, a fill part).
+- The `--fill-s0-dyn: off (...)` banner and its `# fill-s0` run-log note now name the layout: `interleaved uint2 records`, or `separate record and index arrays (--no-fill-u2)`.
+- Behaviour change, off the default path only: `--no-fill-s0-dyn` alone now gets `U2`. Row 64's old baseline is `--no-fill-s0-dyn --no-fill-u2`. The default (`k_fill_s0_dyn` with `U2`) is unchanged, and its relations are byte-identical to the installed `bench/bench`.
+- `bench/ab_r64.sh` gains an ATOMU2 arm (`--no-fill-s0-dyn`, checked to run `k_fill_atomic` with uint2 records). NODYN now passes `--no-fill-u2` where NEW knows it, so it stays row 64's baseline. A summary line `ATOMU2 vs NODYN (uint2 on k_fill_atomic)` is printed. The script detects the support from `--help` (`under k_fill_s0_dyn or k_fill_atomic`). Every arm now runs `--verbose-q`, and a new `s0 fill` column gives side 0's own fill per q: the median over the band of the per-q `side 0: ... fill` line, event-timed like the band summary. So the key number no longer needs `nsys`, which Kyle notes rental containers often block (both 3060 rentals had none). On the 5070 the column read 17.6-18.8 ms/q, against `nsys` side-0 kernel times of 16.2-17.4 ms/q (4 slabs); the difference is the cursor clears and gate fold in the same window.
+
+### 2. Gates (RTX 5070, native build in `work/u2atomic/`: `gates.sh` sections 1-3 47/47, and its section 4 redone as `stopresume.sh`, 4/4)
+
+- **Modes**, c194 `--nq 4 --cofactor`; every one byte-identical to the default run (443 relations), with the expected banner:
+  - `--no-fill-s0-dyn`, also at `--fill-blocks 589824`, `--fill-gate-shift 3`, `--no-sparse-apply`, `--fill-threads 64`, `--no-q-pipeline` and `--resieve-scan-pairs 100`: all `k_fill_atomic` + uint2.
+  - `--no-fill-s0-dyn --no-fill-u2` and `--no-fill-u2`: separate arrays.
+  - `--fill-rows 4`, `--resieve-scan-cap 100` and `--no-resieve-scan`: no uint2, as required.
+- **One-slab c135:** `--no-fill-s0-dyn` byte-identical (10498 relations), and no uint2 on either run.
+- **`compute-sanitizer --tool memcheck`:** 0 errors with `k_fill_atomic` + uint2 under the sparse apply, the dense apply, and 589824 blocks.
+- **Test builds**, all running `k_fill_atomic` + uint2:
+  - `PIPE_RS_TEST_GROW_FAIL=1`: the uint2 run falls back to the walk mid-band and its candidates are byte-identical; memcheck 0 errors.
+  - `PIPE_TEST_OVF_EVERY=5`: the slab skip matches `k_fill_s0_dyn` + uint2 byte for byte.
+  - `PIPE_TEST_SPARSE_MAX_NS=64`: `k_apply_ovf_dense` on these records, candidates byte-identical; memcheck 0 errors.
+- **Stop and resume:** SIGINT mid-band on a 200-q run left the `.part` (7034 lines) and `.part.ckpt`. Rerunning the same command resumed and matched the continuous run byte for byte (22424 relations). The first `gates.sh` used `--ckpt-every`/`--resume`, which bench does not have, and failed 3 checks; `stopresume.sh` replaces that section.
+
+Full `make check`, `abcheck.sh` and a fat build were not run. They belong to the card-default change if ATOMU2 wins.
+
+### 3. Smoke A/B on the 5070 (48 MB L2, its own 4608 grid; 2 rounds, `work/u2atomic/ab_smoke.log`)
+
+On c194: NEW 80.78, NOU2 81.38, ATOMU2 82.53, NODYN 82.67 ms/q, relations identical. ATOMU2 against NODYN is −0.17%, and `nsys` puts the side-0 kernel at 4.05 against 4.17 ms per slab (−3%). NEW stays best on Blackwell, as expected; this card is not the target. The pricing run is `bash bench/ab_r64.sh -u` on an Ampere rental with `nsys` (ATOMU2 against NEW is the question), and on Ada if one is rented.

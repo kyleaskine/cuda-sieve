@@ -669,11 +669,11 @@ typedef struct {
      * dedicated confined 1-wave dynamic side-0 fill kernel (k_fill_s0_dyn) on
      * its own grid instead of k_fill_atomic. Default on. */
     int      fill_s0_dyn;
-    /* --fill-u2 / --no-fill-u2: under --fill-s0-dyn, let free VRAM upgrade
-     * side 0's record index to interleaved uint2 {rec, fbi} records (one
-     * 8-byte store per hit; the apply then reads records at an 8-byte
-     * stride). Default on; --no-fill-u2 keeps separate record and index
-     * arrays (finding 179 section 7: the 3060's apply cost). */
+    /* --fill-u2 / --no-fill-u2: on slabbed runs, let free VRAM upgrade side
+     * 0's record index to interleaved uint2 {rec, fbi} records (one 8-byte
+     * store per hit; the apply then reads records at an 8-byte stride),
+     * under k_fill_s0_dyn or k_fill_atomic. Default on; --no-fill-u2 keeps
+     * separate record and index arrays (finding 179 sections 7 and 8). */
     int      fill_u2;
     /* --resieve-scan (finding 118): side 0's resieve takes its (survivor,
      * prime) pairs from its own gated bucket records instead of walking its

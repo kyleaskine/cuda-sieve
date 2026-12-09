@@ -205,8 +205,15 @@ __device__ __forceinline__ void fill_store_index(uint32_t *__restrict index,
 
 /* One atomicAdd per record into a 2^log_nbuckets-way split. This is the
  * baseline the design doc says to beat. One thread's share, the entries kk0,
- * kk0 + stride, ...: k_fill_atomic and k_fill_merged differ only in those. */
-template <int RECBYTES, bool SLABBED, bool INDEX>
+ * kk0 + stride, ...: k_fill_atomic and k_fill_merged differ only in those.
+ *
+ * U2 (side 0 under --fill-u2, finding 179 section 8): each record and its
+ * factor-base index go out as ONE interleaved uint2 {rec, ibase + k} at
+ * out_u2[base + slot], exactly as k_fill_s0_dyn<true, true> writes them, in
+ * place of a 4-byte store to out and a 4-byte store to index. out and index
+ * are then unused. Needs an unbounded index (no icap test), so the caller
+ * grants it only with icap == UINT32_MAX. */
+template <int RECBYTES, bool SLABBED, bool INDEX, bool U2 = false>
 __device__ __forceinline__ void fill_walk_thread(uint64_t kk0, uint64_t stride,
                                                  const plat_t *__restrict plat,
                                                  const uint8_t *__restrict logp,
@@ -223,8 +230,11 @@ __device__ __forceinline__ void fill_walk_thread(uint64_t kk0, uint64_t stride,
                                                  uint32_t *__restrict index,
                                                  uint32_t icap, uint32_t ibase,
                                                  uint32_t *__restrict index_ovf,
-                                                 int skip57)
+                                                 int skip57,
+                                                 uint2 *__restrict out_u2 = nullptr)
 {
+    static_assert(!U2 || (INDEX && RECBYTES == 4),
+                  "interleaved uint2 records need INDEX and 4-byte records");
     const uint32_t Imask = (1u << logI) - 1;
     const uint32_t offmask = (1u << log_region) - 1;
     /* --sieve-skip: 3 | i  <=>  (x & Imask) == I/2 (mod 3), since i = (x & Imask) - I/2. */
@@ -297,6 +307,10 @@ __device__ __forceinline__ void fill_walk_thread(uint64_t kk0, uint64_t stride,
             const uint32_t base = bklay_base(lay, b, &capb);
             const uint32_t slot = atomicAdd(&cursor[b], 1u);
             if (slot >= capb) { atomicAdd(overflow, 1u); continue; }
+            if constexpr (U2) {
+                out_u2[base + slot] = make_uint2((xl & offmask) | (sl << 16), ibase + k);
+                continue;
+            }
             const size_t at = (size_t)(base + slot) * RECBYTES;
             if (RECBYTES == 2) {
                 *(uint16_t *)(out + at) = (uint16_t)(xl & offmask);
@@ -312,7 +326,7 @@ __device__ __forceinline__ void fill_walk_thread(uint64_t kk0, uint64_t stride,
     }
 }
 
-template <int RECBYTES, bool SLABBED = false, bool INDEX = false>
+template <int RECBYTES, bool SLABBED = false, bool INDEX = false, bool U2 = false>
 __global__ void k_fill_atomic(const plat_t *__restrict plat,
                               const uint8_t *__restrict logp,
                               uint32_t n, uint32_t xmax, int logI,
@@ -328,13 +342,15 @@ __global__ void k_fill_atomic(const plat_t *__restrict plat,
                               uint32_t *__restrict index = nullptr,
                               uint32_t icap = 0, uint32_t ibase = 0,
                               uint32_t *__restrict index_ovf = nullptr,
-                              int skip57 = 0)
+                              int skip57 = 0,
+                              uint2 *__restrict out_u2 = nullptr)
 {
-    fill_walk_thread<RECBYTES, SLABBED, INDEX>(bench_grid_thread_x(), bench_grid_stride_x(),
-                                               plat, logp, n, xmax, logI, log_region,
-                                               cursor, out, lay, overflow, walk_cur, walk_next,
-                                               sieve_skip, j_base, gate, gate_shift,
-                                               index, icap, ibase, index_ovf, skip57);
+    fill_walk_thread<RECBYTES, SLABBED, INDEX, U2>(bench_grid_thread_x(), bench_grid_stride_x(),
+                                                   plat, logp, n, xmax, logI, log_region,
+                                                   cursor, out, lay, overflow, walk_cur, walk_next,
+                                                   sieve_skip, j_base, gate, gate_shift,
+                                                   index, icap, ibase, index_ovf, skip57,
+                                                   out_u2);
 }
 
 /* ---- dedicated gated slabbed side-0 fill (k_fill_s0_dyn) --------------- *

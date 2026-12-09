@@ -8,8 +8,10 @@
 # gets those cards' built-in 589824 grid (TUNED_CARD_FILL_BLOCKS: -22 to -24%
 # wall on the 3060, findings 161 and 178). Finding 179: the 4070 SUPER gained
 # on every job (section 6); the 3060 gained 4.37% on de222b73 but lost 0.90%
-# on c194 and AS276, with the apply up on all three (section 7). -u splits
-# that: is it the dyn grid or the interleaved uint2 records?
+# on c194 and AS276, with the apply up on all three (section 7). Section 8:
+# uint2 records are worth 4-12% there and k_fill_s0_dyn without them loses to
+# k_fill_atomic at 589824, so ATOMU2 (STATUS row 71) gives k_fill_atomic the
+# uint2 records too.
 #
 # Builds the arms for THIS card (GPU_ARCH=native) in throwaway git worktrees
 # under $AB_DIR (default work/ab_r64 in the repo; cached by commit), so
@@ -20,9 +22,13 @@
 #          introduced k_fill_s0_dyn, cec862e), or -b REV, or -o BINARY.
 #          -b 27f433a (finding 178's NEW) also folds in rows 63 and 50 part 2.
 #   NEW    HEAD, or -n BINARY
-#   NODYN  NEW --no-fill-s0-dyn: side 0 back on k_fill_atomic at this card's
-#          grid. Also drops row 64's interleaved uint2 records, which need
-#          k_fill_s0_dyn. Run only on jobs where NEW runs k_fill_s0_dyn.
+#   NODYN  NEW --no-fill-s0-dyn (and --no-fill-u2 where NEW knows it): side 0
+#          back on k_fill_atomic at this card's grid, with separate record and
+#          index arrays, as before row 64. Run only on jobs where NEW runs
+#          k_fill_s0_dyn.
+#   ATOMU2 NEW --no-fill-s0-dyn alone, on a NEW whose k_fill_atomic has the
+#          uint2 form (row 71): the card's grid with uint2 records. Run only
+#          where NEW runs k_fill_s0_dyn with uint2 records.
 #   NOU2   NEW --no-fill-u2: k_fill_s0_dyn with separate record and index
 #          arrays. Run only where NEW runs k_fill_s0_dyn with uint2 records
 #          (free VRAM decides) and NEW knows --no-fill-u2.
@@ -30,7 +36,8 @@
 #          where NEW takes shift 2 as this card's default (>= 48 MB L2: the
 #          4080 SUPER yes, the 3060 no).
 #   NEW vs NODYN is row 64's question. NOU2 vs NODYN is the dyn grid alone,
-#   NEW vs NOU2 the uint2 records alone. OLD vs NEW is everything since row 64.
+#   NEW vs NOU2 the uint2 records alone, NEW vs ATOMU2 row 71's question.
+#   OLD vs NEW is everything since row 64.
 #
 # Jobs (-j, default "de222b73 c194 AS276 c135"):
 #   de222b73  /tmp/ggnfs-client/files/de222b73... (skipped if absent),
@@ -47,7 +54,9 @@
 # Usage: bash bench/ab_r64.sh [-u] [-r ROUNDS] [-b BASE_REV] [-o OLD_BIN]
 #                             [-n NEW_BIN] [-j "JOBS"]
 # Env: AB_DIR, RUN_TIMEOUT (1800 s per run), FORCE=1, SKIP_PROF=1 (no nsys).
-# nsys: from PATH, else /usr/local/cuda/bin or /opt/nvidia/nsight-systems/*/bin.
+# nsys: from PATH, else /usr/local/cuda/bin or /opt/nvidia/nsight-systems/*/bin;
+# optional (rental containers often block it). Every arm runs --verbose-q, and
+# the "s0 fill" column is side 0's own fill per q (event-timed, band median).
 # Refuses with a CUDA NFS@Home client running (FORCE=1 overrides).
 # CUDA_DEVICE_ORDER=PCI_BUS_ID. Everything printed also goes to
 # $AB_DIR/ab_r64.<host>.<time>.log. Exits nonzero on any failed build or run,
@@ -62,7 +71,7 @@ while getopts ur:b:o:n:j:h opt; do
     u) U2RUN=1 ;;
     r) ROUNDS=$OPTARG ;; b) BASE=$OPTARG ;; o) OLDBIN=$OPTARG ;;
     n) NEWBIN=$OPTARG ;; j) JOBS=$OPTARG ;;
-    *) sed -n '2,55p' "$0"; exit 2 ;;
+    *) sed -n '2,64p' "$0"; exit 2 ;;
   esac
 done
 if [ -z "$JOBS" ]; then
@@ -98,8 +107,9 @@ others=$(nvidia-smi --query-compute-apps=pid,process_name --format=csv,noheader 
 NSYS=$(command -v nsys 2>/dev/null ||
        ls -1 /usr/local/cuda/bin/nsys /opt/nvidia/nsight-systems/*/bin/nsys 2>/dev/null | tail -1)
 if [ "$SKIP_PROF" != 1 ] && { [ -z "$NSYS" ] || ! "$NSYS" --version >/dev/null 2>&1; }; then
-  echo "NOTE: no usable nsys, so the profile step will be skipped. Install Nsight Systems"
-  echo "      (e.g. apt install nsight-systems-cli) and rerun, or set SKIP_PROF=1 to silence this."
+  echo "NOTE: no usable nsys (not installed, or blocked in this container), so the profile"
+  echo "      step is skipped. The summary's 's0 fill' column (side 0's fill, from --verbose-q)"
+  echo "      still gives the key number; SKIP_PROF=1 silences this."
   NSYS=
 fi
 
@@ -147,8 +157,10 @@ else
 fi
 [ -x "$FBGEN" ] || { echo "FAIL: no fbgen_gpu next to NEW ($FBGEN)"; exit 1; }
 # Does NEW know --no-fill-u2? (bench --help may exit nonzero.)
-HAS_NOU2=0
-{ "$NEWBIN" --help 2>&1 || true; } | grep -q -- '--no-fill-u2' && HAS_NOU2=1
+HAS_NOU2=0; HAS_ATOMU2=0
+NEWHELP=$("$NEWBIN" --help 2>&1 || true)
+grep -q -- '--no-fill-u2' <<< "$NEWHELP" && HAS_NOU2=1
+grep -q 'under k_fill_s0_dyn or k_fill_atomic' <<< "$NEWHELP" && HAS_ATOMU2=1
 if [ "$U2RUN" -eq 1 ] && [ "$HAS_NOU2" -eq 0 ]; then
   echo "REFUSE: -u needs a NEW that knows --no-fill-u2 ($NEWBIN, $NEWREV); commit it or pass -n"; exit 2
 fi
@@ -198,7 +210,10 @@ job() {
 }
 
 arm_bin()   { case $1 in OLD) echo "$OLDBIN" ;; *) echo "$NEWBIN" ;; esac; }
-arm_flags() { case $1 in NODYN) echo "--no-fill-s0-dyn" ;; NOU2) echo "--no-fill-u2" ;;
+arm_flags() { case $1 in NODYN) if [ "$HAS_NOU2" -eq 1 ]; then echo "--no-fill-s0-dyn --no-fill-u2"
+                                 else echo "--no-fill-s0-dyn"; fi ;;
+                         ATOMU2) echo "--no-fill-s0-dyn" ;;
+                         NOU2) echo "--no-fill-u2" ;;
                          G3) echo "--fill-gate-shift 3" ;; esac; }
 
 # run JOB ARM ROUND: prints "wall fill apply tdwall rankscan" (ms/q);
@@ -207,8 +222,8 @@ run() {
   local j=$1 arm=$2 rel=$W/rel.$1.$2 out=$W/out.$1.$2.$3 v rc
   rm -f "$rel" "$rel".part "$rel".part.ckpt "$rel".lock
   # shellcheck disable=SC2046  # ARGS and the arm's flags split on purpose
-  (cd "$W" && exec timeout -k 30 "$RUN_TIMEOUT" "$(arm_bin "$arm")" --pipeline --cofactor --no-tuned --device 0 \
-       --poly "$POLY" --fb1 "$FB" $ARGS $(arm_flags "$arm") --relations "$rel") > "$out" 2>&1
+  (cd "$W" && exec timeout -k 30 "$RUN_TIMEOUT" "$(arm_bin "$arm")" --pipeline --cofactor --no-tuned --verbose-q \
+       --device 0 --poly "$POLY" --fb1 "$FB" $ARGS $(arm_flags "$arm") --relations "$rel") > "$out" 2>&1
   rc=$?
   [ $rc -eq 0 ] || { echo "(exit $rc$( [ $rc -eq 124 ] && echo ", timed out after ${RUN_TIMEOUT}s"))"; return 1; }
   # Each arm must have run what it claims.
@@ -220,7 +235,10 @@ run() {
              echo "(NEW did not get uint2 records this time)"; return 1; fi ;;
     NOU2)  grep -q 'runs k_fill_s0_dyn.*separate record and index arrays (--no-fill-u2)' "$out" ||
              { echo "(NOU2 did not run k_fill_s0_dyn with separate arrays)"; return 1; } ;;
-    NODYN) grep -q -- '--fill-s0-dyn: off (--no-fill-s0-dyn)' "$out" || { echo "(NODYN still ran k_fill_s0_dyn)"; return 1; } ;;
+    NODYN) grep -q -- '--fill-s0-dyn: off (--no-fill-s0-dyn)' "$out" || { echo "(NODYN still ran k_fill_s0_dyn)"; return 1; }
+           ! grep -q 'runs k_fill_atomic.*interleaved uint2 records' "$out" || { echo "(NODYN got uint2 records)"; return 1; } ;;
+    ATOMU2) grep -q 'off (--no-fill-s0-dyn); side-0 fill runs k_fill_atomic (.*interleaved uint2 records)' "$out" ||
+             { echo "(ATOMU2 did not run k_fill_atomic with uint2 records)"; return 1; } ;;
     G3)    grep -qE -- '--fill-gate: .*1 gate bit per 8 positions' "$out" || { echo "(G3 did not run gate shift 3)"; return 1; } ;;
   esac
   v=$(awk '/wall clock per q, COMPLETE/ {w=$(NF-1)}
@@ -229,7 +247,12 @@ run() {
            /^    TD \+ classify, wall / && $6 == "ms" {t=$5}
            /^      rank scan \(shared\) / && $5 == "ms" {k=$4}
            END {print w, f, a, t, k}' "$out")
-  echo "$v" | grep -qE '^[0-9.]+ [0-9.]+ [0-9.]+ [0-9.]+ [0-9.]+$' || { echo "(unparsed: $v)"; return 1; }
+  # side 0's own fill, event-timed per q (--verbose-q), median over the band:
+  # the number nsys would give, without nsys (often blocked on rentals)
+  s0=$(awk '/^  side 0: transform / {for (i = 1; i < NF; i++) if ($i == "fill") {print $(i + 1); break}}' "$out")
+  [ -n "$s0" ] || { echo "(no --verbose-q side-0 lines)"; return 1; }
+  v="$v $(printf '%s\n' "$s0" | median)"
+  echo "$v" | grep -qE '^[0-9.]+ [0-9.]+ [0-9.]+ [0-9.]+ [0-9.]+ [0-9.]+$' || { echo "(unparsed: $v)"; return 1; }
   echo "$v"
 }
 
@@ -255,6 +278,7 @@ for j in $JOBS; do
   grep -q 'runs k_fill_s0_dyn.*interleaved uint2 records' "$wo" && U2=1
   if [ "$U2RUN" -eq 1 ]; then arms="NEW"; else arms="OLD NEW"; fi
   [ "$DYN" -eq 1 ] && arms="$arms NODYN"
+  [ "$U2" -eq 1 ] && [ "$HAS_ATOMU2" -eq 1 ] && arms="$arms ATOMU2"
   if [ "$U2" -eq 1 ] && [ "$HAS_NOU2" -eq 1 ]; then arms="$arms NOU2"
   elif [ "$DYN" -eq 1 ] && [ "$U2" -eq 0 ]; then echo "  no uint2 records on this job here (free VRAM): no NOU2 arm"
   elif [ "$DYN" -eq 1 ]; then echo "  NEW does not know --no-fill-u2: no NOU2 arm"; fi
@@ -295,7 +319,7 @@ for j in $JOBS; do
   wn=$(med NEW 3)
   blk=$(printf '%s on %s, medians of %d rounds (ms/q; relations identical in %d of %d rounds)\n' \
           "$j" "${GPUNAME:-this card}" "$ok_rounds" "$ident" "$ok_rounds"
-        printf '  %-6s %9s  %-40s %8s %8s %8s %9s\n' arm wall "" fill apply "TD wall" "rank scan"
+        printf '  %-6s %9s  %-40s %8s %8s %8s %9s %8s\n' arm wall "" fill apply "TD wall" "rank scan" "s0 fill"
         for a in "${A[@]}"; do
           wa=$(med "$a" 3)
           case $a in
@@ -303,15 +327,20 @@ for j in $JOBS; do
             NEW)   note="" ;;
             NODYN) note="$(pct "$wa" "$wn") NEW vs NODYN, NEW faster in $(beats NEW NODYN)" ;;
             NOU2)  note="$(pct "$wa" "$wn") NEW vs NOU2, NEW faster in $(beats NEW NOU2)" ;;
+            ATOMU2) note="$(pct "$wa" "$wn") NEW vs ATOMU2, NEW faster in $(beats NEW ATOMU2)" ;;
             G3)    note="$(pct "$wa" "$wn") NEW vs G3, NEW faster in $(beats NEW G3)" ;;
           esac
-          printf '  %-6s %9.2f  %-40s %8.2f %8.2f %8.2f %9.2f\n' "$a" "$wa" "$note" \
-            "$(med "$a" 4)" "$(med "$a" 5)" "$(med "$a" 6)" "$(med "$a" 7)"
+          printf '  %-6s %9.2f  %-40s %8.2f %8.2f %8.2f %9.2f %8.2f\n' "$a" "$wa" "$note" \
+            "$(med "$a" 4)" "$(med "$a" 5)" "$(med "$a" 6)" "$(med "$a" 7)" "$(med "$a" 8)"
         done
         # the dyn grid alone: k_fill_s0_dyn without uint2 against k_fill_atomic
         if [[ " ${A[*]} " == *" NOU2 "* && " ${A[*]} " == *" NODYN "* ]]; then
           printf '  NOU2 vs NODYN (dyn grid alone): %s, NOU2 faster in %s\n' \
             "$(pct "$(med NODYN 3)" "$(med NOU2 3)")" "$(beats NOU2 NODYN)"
+        fi
+        if [[ " ${A[*]} " == *" ATOMU2 "* && " ${A[*]} " == *" NODYN "* ]]; then
+          printf '  ATOMU2 vs NODYN (uint2 on k_fill_atomic): %s, ATOMU2 faster in %s\n' \
+            "$(pct "$(med NODYN 3)" "$(med ATOMU2 3)")" "$(beats ATOMU2 NODYN)"
         fi)
   printf '%s\n' "$blk" | sed 's/^/==> /'
   summary="$summary$blk"$'\n'
