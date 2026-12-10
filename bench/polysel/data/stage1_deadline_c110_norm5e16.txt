@@ -1,0 +1,2 @@
+c110 gpu t1 d34 norm5e16: 63.2700 s; hits 34570
+c110 gpu t8 d34 norm5e16: 4.07864 s; hits 61545

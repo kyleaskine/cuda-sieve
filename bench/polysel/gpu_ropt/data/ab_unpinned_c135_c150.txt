@@ -1,0 +1,9 @@
+c135	stock	1	wall=64.21	stats(total rootsieve s1 tune s2)=440.13 440.02 2.23 390.13 46.04 
+c135	gpu	1	wall=24.26	stats(total rootsieve s1 tune s2)=168.84 168.72 1.60 160.87 4.60 
+n=32/32 identical_polys=False bestE=1.8250e-06/1.8250e-06 max_rel_dE=0.00e+00 only_a=4 only_b=4
+c135	stock	2	wall=96.13	stats(total rootsieve s1 tune s2)=679.72 679.61 1.59 618.64 57.76 
+c135	gpu	2	wall=24.35	stats(total rootsieve s1 tune s2)=169.70 169.58 1.68 161.62 4.63 
+n=32/32 identical_polys=False bestE=1.8250e-06/1.8250e-06 max_rel_dE=0.00e+00 only_a=1 only_b=1
+c150	stock	1	wall=440.38	stats(total rootsieve s1 tune s2)=3325.44 3325.32 71.23 3070.67 180.28 
+c150	gpu	1	wall=194.59	stats(total rootsieve s1 tune s2)=1459.36 1459.21 73.27 1373.58 9.22 
+n=32/32 identical_polys=False bestE=6.3680e-07/6.3680e-07 max_rel_dE=0.00e+00 only_a=1 only_b=1

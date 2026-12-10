@@ -1,0 +1,11 @@
+# stock polyselect_ropt, c120 pool new_c120_x1_w0/cado/ropt.in.0, -t 8 -ropteffort 5.5, run in this order, 2026-12-08
+# label  'total phase' thread-seconds
+unpinned_1           67.27s
+unpinned_2           37.09s
+unpinned_3           66.95s
+P_0-7_HTpairs        40.34s
+P_one_per_core6+E2   36.95s
+E_12-15              261.87s
+P_0-11               37.43s
+nice10_unpinned      37.24s
+# walls (s): 18.71 9.02 19.13 9.74 9.23 79.04 9.30 8.90

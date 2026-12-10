@@ -1,0 +1,27 @@
+c120p	stock	1	wall=9.27	stats(total rootsieve s1 tune s2)=37.55 37.52 0.02 31.84 5.23 
+c120p	gpu	1	wall=2.75	stats(total rootsieve s1 tune s2)=10.61 10.58 0.02 9.25 0.91 
+n=8/8 identical_polys=True bestE=3.5240e-06/3.5240e-06 max_rel_dE=0.00e+00 only_a=0 only_b=0
+c120p	stock	2	wall=9.04	stats(total rootsieve s1 tune s2)=37.60 37.57 0.02 31.90 5.24 
+c120p	gpu	2	wall=2.70	stats(total rootsieve s1 tune s2)=10.58 10.55 0.02 9.24 0.90 
+n=8/8 identical_polys=True bestE=3.5240e-06/3.5240e-06 max_rel_dE=0.00e+00 only_a=0 only_b=0
+c120p	stock	3	wall=8.93	stats(total rootsieve s1 tune s2)=37.38 37.35 0.02 31.74 5.18 
+c120p	gpu	3	wall=2.70	stats(total rootsieve s1 tune s2)=10.66 10.63 0.02 9.25 0.96 
+n=8/8 identical_polys=True bestE=3.5240e-06/3.5240e-06 max_rel_dE=0.00e+00 only_a=0 only_b=0
+c135p	stock	1	wall=63.95	stats(total rootsieve s1 tune s2)=458.62 458.50 2.49 403.62 50.62 
+c135p	gpu	1	wall=25.74	stats(total rootsieve s1 tune s2)=176.52 176.40 2.26 167.28 5.09 
+n=32/32 identical_polys=False bestE=1.8250e-06/1.8250e-06 max_rel_dE=0.00e+00 only_a=2 only_b=2
+c135p	stock	2	wall=64.06	stats(total rootsieve s1 tune s2)=457.05 456.92 2.38 404.69 48.11 
+c135p	gpu	2	wall=24.81	stats(total rootsieve s1 tune s2)=176.14 176.02 2.33 167.03 4.91 
+n=32/32 identical_polys=False bestE=1.8250e-06/1.8250e-06 max_rel_dE=0.00e+00 only_a=2 only_b=2
+c135p	stock	3	wall=65.51	stats(total rootsieve s1 tune s2)=460.66 460.54 2.39 407.41 48.98 
+c135p	gpu	3	wall=24.98	stats(total rootsieve s1 tune s2)=176.69 176.57 2.38 167.43 4.99 
+n=32/32 identical_polys=False bestE=1.8250e-06/1.8250e-06 max_rel_dE=0.00e+00 only_a=2 only_b=2
+c110p	stock	1	wall=3.61	stats(total rootsieve s1 tune s2)=12.76 12.73 0.01 8.97 3.55 
+c110p	gpu	1	wall=1.00	stats(total rootsieve s1 tune s2)=3.31 3.28 0.01 2.36 0.71 
+n=8/8 identical_polys=True bestE=5.4070e-06/5.4070e-06 max_rel_dE=0.00e+00 only_a=0 only_b=0
+c110p	stock	2	wall=3.62	stats(total rootsieve s1 tune s2)=12.77 12.74 0.01 9.02 3.51 
+c110p	gpu	2	wall=1.00	stats(total rootsieve s1 tune s2)=3.27 3.24 0.01 2.35 0.68 
+n=8/8 identical_polys=True bestE=5.4070e-06/5.4070e-06 max_rel_dE=0.00e+00 only_a=0 only_b=0
+c110p	stock	3	wall=3.60	stats(total rootsieve s1 tune s2)=12.75 12.73 0.01 8.94 3.57 
+c110p	gpu	3	wall=1.01	stats(total rootsieve s1 tune s2)=3.28 3.26 0.01 2.35 0.70 
+n=8/8 identical_polys=True bestE=5.4070e-06/5.4070e-06 max_rel_dE=0.00e+00 only_a=0 only_b=0

@@ -1,0 +1,5 @@
+c100_x1_w0   wu  23 ad   22 cand   1461 | stage1 total thread-s     33.8 of which sopt     20.0 (59%) | ropt 2 s for 12 cands | size-opt phase wall 11.0
+c110_x1_w0   wu  14 ad   27 cand   4473 | stage1 total thread-s    147.2 of which sopt     89.5 (61%) | ropt 10 s for 15 cands | size-opt phase wall 23.1
+c120_x1_w0   wu  10 ad   20 cand   5811 | stage1 total thread-s    352.6 of which sopt    142.6 (40%) | ropt 46 s for 20 cands | size-opt phase wall 62.2
+c135_x1_w0   wu  18 ad   54 cand  15538 | stage1 total thread-s   2203.2 of which sopt   1019.5 (46%) | ropt 166 s for 48 cands | size-opt phase wall 6m00s
+c150_x1_w0   wu  31 ad   90 cand  42171 | stage1 total thread-s  14258.8 of which sopt   4440.3 (31%) | ropt 807 s for 56 cands | size-opt phase wall 40m44s

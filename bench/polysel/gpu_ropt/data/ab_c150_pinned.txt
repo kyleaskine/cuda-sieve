@@ -1,0 +1,3 @@
+c150p	stock	1	wall=379.11	stats(total rootsieve s1 tune s2)=2777.29 2777.17 79.63 2549.75 144.33 
+c150p	gpu	1	wall=214.02	stats(total rootsieve s1 tune s2)=1569.39 1569.23 73.56 1482.28 9.99 
+n=32/32 identical_polys=False bestE=6.3680e-07/6.3680e-07 max_rel_dE=0.00e+00 only_a=1 only_b=1

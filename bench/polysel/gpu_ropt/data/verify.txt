@@ -1,0 +1,18 @@
+== c110_verify (GPU_ROPT_VERIFY=1)
+VERIFY_SIEVE checked=67 score_mismatch=0 j_mismatch=2
+VERIFY_MURPHY checked=7019 mismatch=0 max_rel_err=7.651e-14
+wall 2.03 s
+# Stat: total phase took 6.95s
+# Stat: rootsieve took 6.92s
+# Stat:  (stage 1 took 0.01s)
+# Stat:  (tuning took 4.65s)
+# Stat:  (stage 2 (sieving) took 2.06s)
+== c135_verify (GPU_ROPT_VERIFY=1)
+VERIFY_SIEVE checked=67 score_mismatch=0 j_mismatch=0
+VERIFY_MURPHY checked=253367 mismatch=0 max_rel_err=1.686e-11
+wall 43.05
+# Stat: total phase took 305.07s
+# Stat: rootsieve took 304.94s
+# Stat:  (stage 1 took 2.31s)
+# Stat:  (tuning took 287.25s)
+# Stat:  (stage 2 (sieving) took 13.75s)
