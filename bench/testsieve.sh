@@ -748,6 +748,10 @@ for geom in "${GEOMS[@]}"; do
         grep -q 'steady state' "$TMP/$tag.out" && MEM_SRCS+=("$TMP/$tag.out")
         pairs=$(grep -oP -- '--- band of \K[0-9]+' "$TMP/$tag.out" | head -1)
         rel=$(grep -oP 'total relations\s+\K[0-9]+' "$TMP/$tag.out" | tail -1)
+        # Pairs the generator passed over for lattice shape (--q-shape-skip)
+        # are part of the q-interval: they count as observed for the yield
+        # normalization, and as costing nothing for the time projection.
+        skipped=$(grep -oP 'passed over for lattice shape \K[0-9]+' "$TMP/$tag.out" | tail -1)
         # COMPLETE, not the plain 'wall clock per q'. The plain line excludes
         # cofac_tail, the final flush after the band -- and a sample this short
         # never reaches an in-loop flush (CQ_FLUSH is 131072 candidates, ~67
@@ -767,15 +771,16 @@ for geom in "${GEOMS[@]}"; do
             continue
         fi
         python3 - "$q0" "$WIDTH" "$pairs" "$rel" "$ms" "${bw:-0}" \
-            "$logI,$J" "$ROWS" "$PREV" <<'EOF'
+            "$logI,$J" "$ROWS" "$PREV" "${skipped:-0}" <<'EOF'
 import math
 import sys
-q0,w,pairs,rel,ms,bw,geom,rows,prev_file = sys.argv[1:]
-q0,w,pairs,rel,ms,bw = int(q0),int(w),int(pairs),int(rel),float(ms),float(bw)
+q0,w,pairs,rel,ms,bw,geom,rows,prev_file,skipped = sys.argv[1:]
+q0,w,pairs,rel,ms,bw,skipped = int(q0),int(w),int(pairs),int(rel),float(ms),float(bw),int(skipped)
 relpair = rel/pairs if pairs else 0.0
+seen = pairs + skipped
 expected = w/math.log(q0)
-nrel = relpair*expected
-nsecs = expected*ms/1000.0
+nrel = (rel/seen if seen else 0.0)*expected
+nsecs = expected*(pairs/seen if seen else 1.0)*ms/1000.0
 rels    = relpair/(ms/1000.0) if ms else 0.0
 exp_rel = ""
 previous = open(prev_file).read().split()

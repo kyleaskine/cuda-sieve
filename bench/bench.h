@@ -554,6 +554,25 @@ static inline unsigned cof_parts(unsigned mfb, unsigned lpb)
  * little more. */
 #define COF_AUTO_CURVES 8u
 
+/* --q-shape-skip default: pass over a generated (q, rho) whose skew-reduced
+ * q-lattice has log2(|long|/|short|) more than 4 above log2(I/(2J)), the ratio
+ * that maps the rectangle onto a balanced region, or above log2(skew/q) where
+ * that is larger (0 = sieve every pair).
+ *
+ * The sieve rectangle is fixed, so such a lattice maps it onto a stretched
+ * (a, b) region with larger norms. Measured per pair (bench/optbench/findings/
+ * policy.md), relative to the mean pair at the same q, the yield falls with
+ * the excess ratio the same way on c135, c147 and snfs236: log2 0-1 1.09,
+ * 2-3 0.91, 3-4 0.71-0.79, 4-5 0.66, 5-6 0.51, >6 0.30-0.40, at an unchanged
+ * cost per pair. Whether skipping pays depends on the UNIQUE yield of the
+ * extra pairs sieved at the end of the run instead, which falls faster than
+ * raw yield (duplicates). Replaying c110's complete 240K-700K run with its
+ * real duplicates: a threshold of 3 costs 0.4-2.9% more pairs to the same
+ * unique count, 4 saves 0-0.24%. Calibrated by that replay, 4 is worth about
+ * -1.2..-1.5% time to target on c135, c147 and snfs236 (skipping ~6%).
+ * Jobs whose special-q sit near the skew (c183, c194, AS276) skip nothing. */
+#define Q_SHAPE_SKIP_DEFAULT 4.0
+
 /* The abort rule's default (cf_sched_t's abort_after, finding 126): every
  * unresolved record on a 3LP ECM side gets this many rounds, and after that
  * only records that have split once are run again. 2 rather than 3: in
@@ -871,6 +890,8 @@ typedef struct {
      * or rho side, where it does not apply). */
     int      cof_abort, cof_abort_set, cof_abort_side[2];
     uint32_t nq_max;        /* stop after this many q (0 = all)                 */
+    double   q_shape_skip;  /* --qrange: pass over (q,rho) whose reduced lattice has
+                             * log2(|long|/|short|) above this; 0 = off          */
     int      td_verify;     /* run the factors x cofactor == norm reconstruction */
     double   scale0, allowance0;
     uint32_t lim0, lpb0, mfb0;
@@ -1296,6 +1317,16 @@ sqgen_t *sqgen_create(const poly_t *P, int side, uint64_t qmin, uint64_t qmax,
 /* 1 writes the next (q,rho), 0 means exhausted, -1 means failure. */
 int sqgen_next(sqgen_t *G, qsel_t *out);
 void sqgen_free(sqgen_t *G);
+/* Shape skip: sqgen_next passes over a (q, rho) whose Gauss-reduced q-lattice
+ * (skewed metric, as qlat_build) has log2(|long|/|short|) >
+ * max(center, log2(skew/q)) + max_log2_ratio, where center = log2(I/(2J)) is
+ * the basis ratio that maps the rectangle (i in [-I/2, I/2), j in [0, J))
+ * onto a balanced (a, b) region and skew/q is the smallest ratio a q below the
+ * skew admits. One-sided: a basis flatter than the rectangle is never passed
+ * over. 0 turns it off. sqgen_skipped counts the pairs passed over. */
+void sqgen_set_shape_skip(sqgen_t *G, double skew, double max_log2_ratio,
+                          double center_log2_ratio);
+uint64_t sqgen_skipped(const sqgen_t *G);
 
 /* Both sides in one process, over a band of special-q: sieve, intersect,
  * trial-divide and classify each side against the shared two-sided bitmap,

@@ -7001,6 +7001,10 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         const double ovl_pr = pipe_ovl_credit(acc_ovl);
         const double acc_sieve = acc_tr + acc_fi + acc_ap - ovl_pr;
         printf("\n\n  --- band of %u special-q ---\n", nqdone);
+        if (qgen && sqgen_skipped(qgen))
+            printf("  special-q passed over for lattice shape %llu"
+                   " (--q-shape-skip %.2f)\n",
+                   (unsigned long long)sqgen_skipped(qgen), cfg->q_shape_skip);
         if (t_verify > 0)
             printf("  (first-q reconstruction gate: %.1f ms, excluded below)\n",
                    t_verify);

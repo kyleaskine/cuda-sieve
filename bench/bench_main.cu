@@ -158,6 +158,13 @@ static void usage(void)
 "                   q must be prime, rho is reduced mod q, bad lines are fatal\n"
 "  --q N / --rho N  a single special-q          [120000011]  (las -v prints rho)\n"
 "  --nq N           stop after N special-q from the list or generated range\n"
+"  --q-shape-skip R with --qrange, pass over a (q, rho) whose skew-reduced\n"
+"                   q-lattice basis has log2(|long|/|short|) more than R above\n"
+"                   log2(I/2J), the ratio that fits the rectangle (or above\n"
+"                   log2(skew/q) if larger, the least a q < skew allows): such a\n"
+"                   lattice maps the sieve rectangle onto a stretched region\n"
+"                   of large norms and yields well below its neighbours\n"
+"                   [4]; 0 or --no-q-shape-skip = sieve every pair\n"
 "  --target-rels N  stop once N relations have been collected. Checked at\n"
 "                   flush boundaries, so it overshoots by under a flush.\n"
 "                   Pair with --qrange MIN: to sieve upward until satisfied.\n"
@@ -1374,7 +1381,7 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
     cfg.lim0 = 0; cfg.lpb0 = 31; cfg.mfb0 = 60;
     cfg.cof_limbs0 = 0; cfg.cof_limbs = 0;   /* 0 = derive from mfb */
     cfg.relations = NULL; cfg.candidates = NULL;
-    cfg.qlist = NULL; cfg.nq_max = 0; cfg.verbose_q = 0; cfg.td_verify = 1;
+    cfg.qlist = NULL; cfg.nq_max = 0; cfg.q_shape_skip = Q_SHAPE_SKIP_DEFAULT; cfg.verbose_q = 0; cfg.td_verify = 1;
     cfg.qmin = 0; cfg.qmax = 0; cfg.target_rels = 0;
     /* 4 rounds, not 2. ECM escalates by CURVES-per-round, and on 2026-08-19
      * (12 curves) 2 rounds reached only 4,050 of AS276's 4,089 relations, 4
@@ -1790,6 +1797,11 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
         else if ((!strcmp(argv[i], "--ecm-b2-0") || !strcmp(argv[i], "--ecm-b2-1")) && i + 1 < argc) { const int sd = argv[i][9] - '0'; cfg.ecm_b2[sd] = (uint32_t)strtoul(argv[++i], 0, 10); cfg.ecm_b2_set[sd] = 1; }
         else if (!strcmp(argv[i], "--cof-abort") && i + 1 < argc) { cfg.cof_abort = atoi(argv[++i]); cfg.cof_abort_set = 1; }
         else if (!strcmp(argv[i], "--ecm-curves") && i + 1 < argc) { cfg.ecm_curves = (uint32_t)strtoul(argv[++i], 0, 10); cfg.ecm_curves_set = 1; }
+        else if (!strcmp(argv[i], "--q-shape-skip") && i + 1 < argc) {
+            if (parse_nonnegative_double_arg("--q-shape-skip", argv[++i],
+                                             &cfg.q_shape_skip)) return 1;
+        }
+        else if (!strcmp(argv[i], "--no-q-shape-skip")) cfg.q_shape_skip = 0.0;
         else if (!strcmp(argv[i], "--qlist") && i + 1 < argc) {
             if (bench_boinc_resolve_path("--qlist", argv[++i], &cfg.qlist)) return 1;
         }
@@ -2983,6 +2995,7 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
             "--resieve-scan-cap", "--resieve-scan-pairs", "--no-row-cap",
             "--norm-gate", "--no-norm-gate",
             "--sparse-apply", "--no-sparse-apply", "--sparse-apply-rows",
+            "--q-shape-skip", "--no-q-shape-skip",
             "--tuned", "--no-tuned", NULL
         };
         int nbad = 0;
@@ -3596,6 +3609,9 @@ resume_artifacts_ready:
             qgen = sqgen_create(&POLY, cfg.sq_side, cfg.qmin, cfg.qmax,
                                 cfg.resume ? 0 : cfg.nq_max);
             if (!qgen) return 1;
+            if (!cfg.resume)
+                sqgen_set_shape_skip(qgen, POLY.skew, cfg.q_shape_skip,
+                                     log2((double)(1u << cfg.logI) / (2.0 * (double)cfg.J)));
             ql = (qsel_t *)malloc(sizeof(*ql));
             if (!ql) { sqgen_free(qgen); return 1; }
             qr = sqgen_next(qgen, ql);
@@ -3644,6 +3660,16 @@ resume_artifacts_ready:
                     free(ql); sqgen_free(qgen); return 1;
                 }
             }
+            /* Set AFTER the resume wind-forward: the checkpointed pair is
+             * sieved even if a changed threshold would now pass over it. */
+            if (cfg.resume)
+                sqgen_set_shape_skip(qgen, POLY.skew, cfg.q_shape_skip,
+                                     log2((double)(1u << cfg.logI) / (2.0 * (double)cfg.J)));
+            if (cfg.q_shape_skip > 0.0)
+                printf("band: special-q whose reduced lattice has log2(long/short)"
+                       " more than %.2f above max(log2(I/2J) = %.2f, log2(skew/q)) are passed over"
+                       " (--q-shape-skip)\n", cfg.q_shape_skip,
+                       log2((double)(1u << cfg.logI) / (2.0 * (double)cfg.J)));
             if (cfg.qmax)
                 printf("band: generated prime special-q roots on side %d in"
                        " [%llu, %llu]\n", cfg.sq_side,

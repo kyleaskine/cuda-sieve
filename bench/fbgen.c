@@ -487,7 +487,61 @@ struct sqgen {
     uint32_t roots[FBGEN_MAX_DEG + 1];
     uint32_t nroot, iroot;
     uint32_t emitted, nqmax;
+    double skew, max_log2_ratio;        /* shape skip; max_log2_ratio 0 = off */
+    double center_log2_ratio;           /* the rectangle's own ratio, log2(I/2J) */
+    uint64_t skipped;
 };
+
+/* log2 of |long| / |short| for the Gauss-reduced q-lattice of (q, rho), in
+ * the skewed metric (a/sqrt(s))^2 + (b*sqrt(s))^2 -- the same reduction as
+ * poly.c's qlat_build, repeated here so fbgen_lib does not need poly.o. */
+static double sq_basis_log2_ratio(uint64_t q, uint64_t rho, double skew)
+{
+    double a0 = (double)q, a1 = 0.0, b0 = (double)rho, b1 = 1.0;
+    const double wa = 1.0 / skew, wb = skew;
+    double na = wa * a0 * a0, nb = wa * b0 * b0 + wb;
+    for (int guard = 0; guard < 200; guard++) {
+        if (nb < na) {
+            double t;
+            t = a0; a0 = b0; b0 = t; t = a1; a1 = b1; b1 = t;
+            t = na; na = nb; nb = t;
+        }
+        {
+            const double mu = (wa * a0 * b0 + wb * a1 * b1) / na;
+            const double m = floor(mu + 0.5);
+            if (m == 0.0) break;
+            b0 -= m * a0; b1 -= m * a1;
+            nb = wa * b0 * b0 + wb * b1 * b1;
+        }
+    }
+    if (!(na > 0.0) || !(nb > 0.0)) return 0.0;
+    return 0.5 * log2(nb / na);
+}
+
+/* The ratio a pair is judged against: the rectangle's own (log2(I/2J)), but
+ * never below what this q allows. For q < skew every reduced basis has
+ * |long|/|short| >= ~skew/q (the short vector is at most (q, 0), the long one
+ * has b != 0), so without this floor a band below the skew would pass over
+ * every pair. */
+static double sq_shape_floor(const sqgen_t *G, uint64_t q)
+{
+    const double lq = log2(G->skew / (double)q);
+    return lq > G->center_log2_ratio ? lq : G->center_log2_ratio;
+}
+
+void sqgen_set_shape_skip(sqgen_t *G, double skew, double max_log2_ratio,
+                          double center_log2_ratio)
+{
+    if (!G) return;
+    G->skew = skew;
+    G->center_log2_ratio = center_log2_ratio;
+    G->max_log2_ratio = (skew > 0.0 && max_log2_ratio > 0.0) ? max_log2_ratio : 0.0;
+}
+
+uint64_t sqgen_skipped(const sqgen_t *G)
+{
+    return G ? G->skipped : 0;
+}
 
 sqgen_t *sqgen_create(const poly_t *P, int side, uint64_t qmin, uint64_t qmax,
                       uint32_t nqmax)
@@ -539,9 +593,15 @@ int sqgen_next(sqgen_t *G, qsel_t *out)
     if (!G || !out) return -1;
     if (G->nqmax && G->emitted >= G->nqmax) return 0;
     for (;;) {
-        if (G->iroot < G->nroot) {
+        while (G->iroot < G->nroot) {
             out->q = G->current_q;
             out->rho = G->roots[G->iroot++];
+            if (G->max_log2_ratio > 0.0 &&
+                sq_basis_log2_ratio(out->q, out->rho, G->skew) >
+                    sq_shape_floor(G, out->q) + G->max_log2_ratio) {
+                G->skipped++;
+                continue;
+            }
             G->emitted++;
             return 1;
         }

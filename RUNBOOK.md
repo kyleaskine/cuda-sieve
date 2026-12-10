@@ -139,6 +139,23 @@ you either state them or let them derive.
   **`--target-rels N`** or **`--nq N`** as its stopping condition. Relation
   targets are checked at flush boundaries, so they overshoot by well under 1%
   on any real target.
+- **Badly shaped special-q are passed over by default (`--q-shape-skip 4`).**
+  A generated `(q, rho)` whose skew-reduced q-lattice basis has
+  `log2(|long|/|short|)` more than 4 above `log2(I/2J)` (0 for the default
+  `J = I/2`; 1 for c143's `I = 4J`) is not sieved — or more than 4 above
+  `log2(skew/q)` when q is below the skew, since no basis there is flatter
+  than that: the fixed rectangle then covers a stretched `(a, b)` region of
+  large norms, and such a pair yields 0.3-0.66x its neighbours at the same
+  cost. On c135/c147/SNFS-236 that is ~6% of pairs; projected time to a
+  fixed target -1.2..-1.5% once the extra duplicates of sieving further are
+  counted (a replay of c110's complete run with its real duplicates: -0.24% at
+  4, but +0.4..+2.9% at a threshold of 3, so do not lower it). It only bites
+  where q is far above the polynomial's skew (small GNFS, SNFS); at
+  c183/c194/AS276 nothing is passed over. The band summary prints how many
+  were. `--nq N` counts sieved pairs, so it now spans a little more q.
+  `--no-q-shape-skip` (or `--q-shape-skip 0`) sieves every pair; `--qlist`
+  bands are never filtered. `testsieve.sh` counts passed-over pairs as
+  observed but free, so its projections stay comparable.
 - Side 1 is the algebraic side and carries the special-q. Side 0 is rational.
 
 ### Current hard size limits and j-slabbing
