@@ -1,0 +1,94 @@
+Sun Dec  6 00:34:28 2026  
+Sun Dec  6 00:34:28 2026  
+Sun Dec  6 00:34:28 2026  Msieve v. 1.54 (SVN unknown)
+Sun Dec  6 00:34:28 2026  random seeds: c4343fe6 671d02e2
+Sun Dec  6 00:34:28 2026  factoring 9347603590184028277872796393477330834901552802571054876836529876541885846722854541517197847822382106517710414757795132238800730319508689 (136 digits)
+Sun Dec  6 00:34:29 2026  no P-1/P+1/ECM available, skipping
+Sun Dec  6 00:34:29 2026  commencing number field sieve (136-digit input)
+Sun Dec  6 00:34:29 2026  R0: -147607044907900793873502657
+Sun Dec  6 00:34:29 2026  R1: 293069038235753651801
+Sun Dec  6 00:34:29 2026  A0: -53640086882046160478574266070
+Sun Dec  6 00:34:29 2026  A1: -17558930412494362676289385
+Sun Dec  6 00:34:29 2026  A2: -695952613583527509534
+Sun Dec  6 00:34:29 2026  A3: 65155339651189465
+Sun Dec  6 00:34:29 2026  A4: 408179474544
+Sun Dec  6 00:34:29 2026  A5: 539280
+Sun Dec  6 00:34:29 2026  skew 29539.12, size 3.794e-13, alpha -5.668, combined = 3.491e-11 rroots = 5
+Sun Dec  6 00:34:29 2026  
+Sun Dec  6 00:34:29 2026  commencing relation filtering
+Sun Dec  6 00:34:29 2026  estimated available RAM is 64140.7 MB
+Sun Dec  6 00:34:29 2026  commencing duplicate removal, pass 1
+Sun Dec  6 00:36:56 2026  found 8469412 hash collisions in 50901483 relations
+Sun Dec  6 00:37:09 2026  added 96 free relations
+Sun Dec  6 00:37:09 2026  commencing duplicate removal, pass 2
+Sun Dec  6 00:37:21 2026  found 8136928 duplicates and 42764651 unique relations
+Sun Dec  6 00:37:21 2026  memory use: 213.2 MB
+Sun Dec  6 00:37:21 2026  reading ideals above 720000
+Sun Dec  6 00:37:21 2026  commencing singleton removal, initial pass
+Sun Dec  6 00:39:10 2026  memory use: 1378.0 MB
+Sun Dec  6 00:39:10 2026  reading all ideals from disk
+Sun Dec  6 00:39:10 2026  memory use: 1369.1 MB
+Sun Dec  6 00:39:12 2026  keeping 47458096 ideals with weight <= 200, target excess is 218228
+Sun Dec  6 00:39:13 2026  commencing in-memory singleton removal
+Sun Dec  6 00:39:14 2026  begin with 42764651 relations and 47458096 unique ideals
+Sun Dec  6 00:39:24 2026  reduce to 12931113 relations and 12013306 ideals in 19 passes
+Sun Dec  6 00:39:24 2026  max relations containing the same ideal: 96
+Sun Dec  6 00:39:27 2026  removing 2596306 relations and 2263975 ideals in 332331 cliques
+Sun Dec  6 00:39:27 2026  commencing in-memory singleton removal
+Sun Dec  6 00:39:27 2026  begin with 10334807 relations and 12013306 unique ideals
+Sun Dec  6 00:39:31 2026  reduce to 9901768 relations and 9301205 ideals in 13 passes
+Sun Dec  6 00:39:31 2026  max relations containing the same ideal: 76
+Sun Dec  6 00:39:33 2026  removing 1949357 relations and 1617027 ideals in 332331 cliques
+Sun Dec  6 00:39:33 2026  commencing in-memory singleton removal
+Sun Dec  6 00:39:33 2026  begin with 7952411 relations and 9301205 unique ideals
+Sun Dec  6 00:39:35 2026  reduce to 7630833 relations and 7351145 ideals in 11 passes
+Sun Dec  6 00:39:35 2026  max relations containing the same ideal: 64
+Sun Dec  6 00:39:37 2026  removing 258734 relations and 232191 ideals in 26543 cliques
+Sun Dec  6 00:39:37 2026  commencing in-memory singleton removal
+Sun Dec  6 00:39:37 2026  begin with 7372099 relations and 7351145 unique ideals
+Sun Dec  6 00:39:39 2026  reduce to 7366307 relations and 7113144 ideals in 7 passes
+Sun Dec  6 00:39:39 2026  max relations containing the same ideal: 62
+Sun Dec  6 00:39:39 2026  relations with 0 large ideals: 736
+Sun Dec  6 00:39:39 2026  relations with 1 large ideals: 5668
+Sun Dec  6 00:39:39 2026  relations with 2 large ideals: 75876
+Sun Dec  6 00:39:39 2026  relations with 3 large ideals: 436706
+Sun Dec  6 00:39:39 2026  relations with 4 large ideals: 1293788
+Sun Dec  6 00:39:39 2026  relations with 5 large ideals: 2122787
+Sun Dec  6 00:39:39 2026  relations with 6 large ideals: 1988708
+Sun Dec  6 00:39:39 2026  relations with 7+ large ideals: 1442038
+Sun Dec  6 00:39:39 2026  commencing 2-way merge
+Sun Dec  6 00:39:42 2026  reduce to 4040185 relation sets and 3787022 unique ideals
+Sun Dec  6 00:39:42 2026  commencing full merge
+Sun Dec  6 00:40:16 2026  memory use: 455.3 MB
+Sun Dec  6 00:40:17 2026  found 1896719 cycles, need 1871222
+Sun Dec  6 00:40:17 2026  weight of 1871222 cycles is about 168428838 (90.01/cycle)
+Sun Dec  6 00:40:17 2026  distribution of cycle lengths:
+Sun Dec  6 00:40:17 2026  1 relations: 200921
+Sun Dec  6 00:40:17 2026  2 relations: 171798
+Sun Dec  6 00:40:17 2026  3 relations: 167332
+Sun Dec  6 00:40:17 2026  4 relations: 155911
+Sun Dec  6 00:40:17 2026  5 relations: 148232
+Sun Dec  6 00:40:17 2026  6 relations: 133199
+Sun Dec  6 00:40:17 2026  7 relations: 123179
+Sun Dec  6 00:40:17 2026  8 relations: 110255
+Sun Dec  6 00:40:17 2026  9 relations: 98549
+Sun Dec  6 00:40:17 2026  10+ relations: 561846
+Sun Dec  6 00:40:17 2026  heaviest cycle: 25 relations
+Sun Dec  6 00:40:17 2026  commencing cycle optimization
+Sun Dec  6 00:40:19 2026  start with 13721888 relations
+Sun Dec  6 00:40:30 2026  pruned 352773 relations
+Sun Dec  6 00:40:30 2026  memory use: 433.7 MB
+Sun Dec  6 00:40:30 2026  distribution of cycle lengths:
+Sun Dec  6 00:40:30 2026  1 relations: 200921
+Sun Dec  6 00:40:30 2026  2 relations: 175533
+Sun Dec  6 00:40:30 2026  3 relations: 172700
+Sun Dec  6 00:40:30 2026  4 relations: 159859
+Sun Dec  6 00:40:30 2026  5 relations: 151925
+Sun Dec  6 00:40:30 2026  6 relations: 136034
+Sun Dec  6 00:40:30 2026  7 relations: 125491
+Sun Dec  6 00:40:30 2026  8 relations: 111779
+Sun Dec  6 00:40:30 2026  9 relations: 99642
+Sun Dec  6 00:40:30 2026  10+ relations: 537338
+Sun Dec  6 00:40:30 2026  heaviest cycle: 25 relations
+Sun Dec  6 00:40:31 2026  RelProcTime: 362
+Sun Dec  6 00:40:31 2026  elapsed time 00:06:03

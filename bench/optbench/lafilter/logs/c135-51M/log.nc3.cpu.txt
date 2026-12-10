@@ -1,0 +1,37 @@
+Sun Dec  6 01:26:43 2026  
+Sun Dec  6 01:26:43 2026  
+Sun Dec  6 01:26:43 2026  Msieve v. 1.54 (SVN unknown)
+Sun Dec  6 01:26:43 2026  random seeds: ccf40d04 cf7cd4fb
+Sun Dec  6 01:26:43 2026  factoring 9347603590184028277872796393477330834901552802571054876836529876541885846722854541517197847822382106517710414757795132238800730319508689 (136 digits)
+Sun Dec  6 01:26:43 2026  no P-1/P+1/ECM available, skipping
+Sun Dec  6 01:26:43 2026  commencing number field sieve (136-digit input)
+Sun Dec  6 01:26:43 2026  R0: -147607044907900793873502657
+Sun Dec  6 01:26:43 2026  R1: 293069038235753651801
+Sun Dec  6 01:26:43 2026  A0: -53640086882046160478574266070
+Sun Dec  6 01:26:43 2026  A1: -17558930412494362676289385
+Sun Dec  6 01:26:43 2026  A2: -695952613583527509534
+Sun Dec  6 01:26:43 2026  A3: 65155339651189465
+Sun Dec  6 01:26:43 2026  A4: 408179474544
+Sun Dec  6 01:26:43 2026  A5: 539280
+Sun Dec  6 01:26:43 2026  skew 29539.12, size 3.794e-13, alpha -5.668, combined = 3.491e-11 rroots = 5
+Sun Dec  6 01:26:43 2026  
+Sun Dec  6 01:26:43 2026  commencing square root phase
+Sun Dec  6 01:26:43 2026  reading relations for dependency 1
+Sun Dec  6 01:26:43 2026  read 934290 cycles
+Sun Dec  6 01:26:44 2026  cycles contain 3561068 unique relations
+Sun Dec  6 01:26:50 2026  read 3561068 relations
+Sun Dec  6 01:26:56 2026  multiplying 3561068 relations
+Sun Dec  6 01:27:55 2026  multiply complete, coefficients have about 184.24 million bits
+Sun Dec  6 01:27:55 2026  initial square root is modulo 4093279
+Sun Dec  6 01:29:10 2026  GCD is N, no factor found
+Sun Dec  6 01:29:10 2026  reading relations for dependency 2
+Sun Dec  6 01:29:10 2026  read 934874 cycles
+Sun Dec  6 01:29:11 2026  cycles contain 3562638 unique relations
+Sun Dec  6 01:29:17 2026  read 3562638 relations
+Sun Dec  6 01:29:23 2026  multiplying 3562638 relations
+Sun Dec  6 01:30:22 2026  multiply complete, coefficients have about 184.32 million bits
+Sun Dec  6 01:30:22 2026  initial square root is modulo 4120471
+Sun Dec  6 01:31:37 2026  sqrtTime: 294
+Sun Dec  6 01:31:37 2026  p56 factor: 17452527470448013112947715438535376970025357839477193257
+Sun Dec  6 01:31:37 2026  p81 factor: 535601711901735897260477094935539439463428060378973112928683265221715990556764777
+Sun Dec  6 01:31:37 2026  elapsed time 00:04:54

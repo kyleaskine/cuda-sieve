@@ -1,0 +1,37 @@
+Sun Dec  6 00:24:29 2026  
+Sun Dec  6 00:24:29 2026  
+Sun Dec  6 00:24:29 2026  Msieve v. 1.54 (SVN unknown)
+Sun Dec  6 00:24:29 2026  random seeds: cc628357 fded808c
+Sun Dec  6 00:24:29 2026  factoring 42010812328572716404298791953203839793129192569662929299678498546074741392951902561191510693910707061817252201 (110 digits)
+Sun Dec  6 00:24:29 2026  no P-1/P+1/ECM available, skipping
+Sun Dec  6 00:24:29 2026  commencing number field sieve (110-digit input)
+Sun Dec  6 00:24:29 2026  R0: -2802282974666678208035
+Sun Dec  6 00:24:29 2026  R1: 197619040913401
+Sun Dec  6 00:24:29 2026  A0: 6317787249334250162763120
+Sun Dec  6 00:24:29 2026  A1: 3618485137234218402706
+Sun Dec  6 00:24:29 2026  A2: -254259529085205687
+Sun Dec  6 00:24:29 2026  A3: -16157611416798
+Sun Dec  6 00:24:29 2026  A4: 221576360
+Sun Dec  6 00:24:29 2026  A5: 1200
+Sun Dec  6 00:24:29 2026  skew 25547.10, size 1.658e-10, alpha -5.343, combined = 1.040e-09 rroots = 5
+Sun Dec  6 00:24:29 2026  
+Sun Dec  6 00:24:29 2026  commencing square root phase
+Sun Dec  6 00:24:29 2026  reading relations for dependency 1
+Sun Dec  6 00:24:30 2026  read 127224 cycles
+Sun Dec  6 00:24:30 2026  cycles contain 488996 unique relations
+Sun Dec  6 00:24:31 2026  read 488996 relations
+Sun Dec  6 00:24:31 2026  multiplying 488996 relations
+Sun Dec  6 00:24:36 2026  multiply complete, coefficients have about 19.38 million bits
+Sun Dec  6 00:24:36 2026  initial square root is modulo 368021
+Sun Dec  6 00:24:42 2026  GCD is 1, no factor found
+Sun Dec  6 00:24:42 2026  reading relations for dependency 2
+Sun Dec  6 00:24:42 2026  read 126699 cycles
+Sun Dec  6 00:24:42 2026  cycles contain 486740 unique relations
+Sun Dec  6 00:24:43 2026  read 486740 relations
+Sun Dec  6 00:24:44 2026  multiplying 486740 relations
+Sun Dec  6 00:24:48 2026  multiply complete, coefficients have about 19.29 million bits
+Sun Dec  6 00:24:48 2026  initial square root is modulo 346873
+Sun Dec  6 00:24:54 2026  sqrtTime: 25
+Sun Dec  6 00:24:54 2026  p55 factor: 4393731606090490270976856857072935367013962329971543787
+Sun Dec  6 00:24:54 2026  p55 factor: 9561533588064024919177222931934189394223402494718307323
+Sun Dec  6 00:24:54 2026  elapsed time 00:00:25

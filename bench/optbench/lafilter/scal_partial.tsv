@@ -1,0 +1,7 @@
+c135-51M	t=4	lanczos_s_run=335	frac=0.14327	implied_full_lanczos_s=2338.242	load_before=3.15 5.66 6.51	load_after=5.38 5.25 5.95
+c135-51M	t=16	lanczos_s_run=341	frac=0.16483	implied_full_lanczos_s=2068.798	load_before=5.38 5.25 5.95	load_after=10.89 9.22 7.44
+c135-51M	t=8	lanczos_s_run=335	frac=0.12865	implied_full_lanczos_s=2603.964	load_before=9.37 8.95 7.38	load_after=6.90 7.26 7.07
+c147-p9	t=8	lanczos_s_run=748	frac=0.09096	implied_full_lanczos_s=8223.394	load_before=2.06 2.28 2.50	load_after=6.24 6.52 5.00
+c135-over	t=8	lanczos_s_run=230	frac=0.14815	implied_full_lanczos_s=1552.480	load_before=1.17 2.59 3.65	load_after=6.18 4.09 3.93
+c143-over	t=8	lanczos_s_run=198	frac=0.05467	implied_full_lanczos_s=3621.730	load_before=1.72 1.91 2.83	load_after=6.00 3.89 3.34
+c147-over	t=8	lanczos_s_run=180	frac=0.03429	implied_full_lanczos_s=5249.343	load_before=1.31 1.76 2.47	load_after=5.82 3.46 2.91

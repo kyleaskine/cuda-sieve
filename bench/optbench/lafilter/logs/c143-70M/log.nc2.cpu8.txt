@@ -1,0 +1,47 @@
+Sun Dec  6 01:44:24 2026  
+Sun Dec  6 01:44:24 2026  
+Sun Dec  6 01:44:24 2026  Msieve v. 1.54 (SVN unknown)
+Sun Dec  6 01:44:24 2026  random seeds: b7dd4987 b1e302d9
+Sun Dec  6 01:44:24 2026  factoring 64904401542707657319078372318430351369937985133466510241246959018885368699484265790295736999829689472746231835989516347920063289595109097071667 (143 digits)
+Sun Dec  6 01:44:25 2026  no P-1/P+1/ECM available, skipping
+Sun Dec  6 01:44:25 2026  commencing number field sieve (143-digit input)
+Sun Dec  6 01:44:25 2026  R0: -5368524446878792470510538335
+Sun Dec  6 01:44:25 2026  R1: 6848706326635720554571
+Sun Dec  6 01:44:25 2026  A0: 413202428701619401007759603007062
+Sun Dec  6 01:44:25 2026  A1: 14957446872455608169223625833
+Sun Dec  6 01:44:25 2026  A2: 7421059565816870969227
+Sun Dec  6 01:44:25 2026  A3: -19499381275078047
+Sun Dec  6 01:44:25 2026  A4: -20781102630
+Sun Dec  6 01:44:25 2026  A5: 16380
+Sun Dec  6 01:44:25 2026  skew 692851.66, size 8.458e-14, alpha -5.463, combined = 1.493e-11 rroots = 3
+Sun Dec  6 01:44:25 2026  
+Sun Dec  6 01:44:25 2026  commencing linear algebra
+Sun Dec  6 01:44:25 2026  read 2729681 cycles
+Sun Dec  6 01:44:27 2026  cycles contain 10480687 unique relations
+Sun Dec  6 01:44:43 2026  read 10480687 relations
+Sun Dec  6 01:44:51 2026  using 20 quadratic characters above 4294917295
+Sun Dec  6 01:45:22 2026  building initial matrix
+Sun Dec  6 01:46:09 2026  memory use: 1363.2 MB
+Sun Dec  6 01:46:09 2026  read 2729681 cycles
+Sun Dec  6 01:46:09 2026  matrix is 2729496 x 2729681 (1022.0 MB) with weight 316806125 (116.06/col)
+Sun Dec  6 01:46:09 2026  sparse part has weight 235168101 (86.15/col)
+Sun Dec  6 01:46:22 2026  filtering completed in 2 passes
+Sun Dec  6 01:46:22 2026  matrix is 2725987 x 2726172 (1021.7 MB) with weight 316635051 (116.15/col)
+Sun Dec  6 01:46:22 2026  sparse part has weight 235112427 (86.24/col)
+Sun Dec  6 01:46:28 2026  matrix starts at (0, 0)
+Sun Dec  6 01:46:29 2026  matrix is 2725987 x 2726172 (1021.7 MB) with weight 316635051 (116.15/col)
+Sun Dec  6 01:46:29 2026  sparse part has weight 235112427 (86.24/col)
+Sun Dec  6 01:46:29 2026  saving the first 48 matrix rows for later
+Sun Dec  6 01:46:29 2026  matrix includes 64 packed rows
+Sun Dec  6 01:46:29 2026  matrix is 2725939 x 2726172 (987.1 MB) with weight 262439949 (96.27/col)
+Sun Dec  6 01:46:29 2026  sparse part has weight 231503070 (84.92/col)
+Sun Dec  6 01:46:29 2026  using block size 8192 and superblock size 1966080 for processor cache size 20480 kB
+Sun Dec  6 01:46:34 2026  commencing Lanczos iteration (8 threads)
+Sun Dec  6 01:46:34 2026  memory use: 926.4 MB
+Sun Dec  6 01:46:34 2026  VBITS = 64
+Sun Dec  6 01:46:38 2026  linear algebra at 0.1%, ETA 1h59m
+Sun Dec  6 01:46:39 2026  checkpointing every 1460000 dimensions
+Sun Dec  6 03:17:43 2026  lanczos halted after 43106 iterations (dim = 2725938)
+Sun Dec  6 03:17:44 2026  recovered 32 nontrivial dependencies
+Sun Dec  6 03:17:44 2026  BLanczosTime: 5599
+Sun Dec  6 03:17:44 2026  elapsed time 01:33:20

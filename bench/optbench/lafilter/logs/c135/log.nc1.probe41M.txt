@@ -1,0 +1,37 @@
+Sun Dec  6 00:16:59 2026  
+Sun Dec  6 00:16:59 2026  
+Sun Dec  6 00:16:59 2026  Msieve v. 1.54 (SVN unknown)
+Sun Dec  6 00:16:59 2026  random seeds: e0080d37 555b01d2
+Sun Dec  6 00:16:59 2026  factoring 9347603590184028277872796393477330834901552802571054876836529876541885846722854541517197847822382106517710414757795132238800730319508689 (136 digits)
+Sun Dec  6 00:16:59 2026  no P-1/P+1/ECM available, skipping
+Sun Dec  6 00:16:59 2026  commencing number field sieve (136-digit input)
+Sun Dec  6 00:16:59 2026  R0: -147607044907900793873502657
+Sun Dec  6 00:16:59 2026  R1: 293069038235753651801
+Sun Dec  6 00:16:59 2026  A0: -53640086882046160478574266070
+Sun Dec  6 00:16:59 2026  A1: -17558930412494362676289385
+Sun Dec  6 00:16:59 2026  A2: -695952613583527509534
+Sun Dec  6 00:16:59 2026  A3: 65155339651189465
+Sun Dec  6 00:16:59 2026  A4: 408179474544
+Sun Dec  6 00:16:59 2026  A5: 539280
+Sun Dec  6 00:16:59 2026  skew 29539.12, size 3.794e-13, alpha -5.668, combined = 3.491e-11 rroots = 5
+Sun Dec  6 00:16:59 2026  
+Sun Dec  6 00:16:59 2026  commencing relation filtering
+Sun Dec  6 00:16:59 2026  estimated available RAM is 64140.7 MB
+Sun Dec  6 00:16:59 2026  commencing duplicate removal, pass 1
+Sun Dec  6 00:19:07 2026  found 6666869 hash collisions in 40724889 relations
+Sun Dec  6 00:19:20 2026  added 122070 free relations
+Sun Dec  6 00:19:20 2026  commencing duplicate removal, pass 2
+Sun Dec  6 00:19:33 2026  found 6536518 duplicates and 34310441 unique relations
+Sun Dec  6 00:19:33 2026  memory use: 197.2 MB
+Sun Dec  6 00:19:33 2026  reading ideals above 720000
+Sun Dec  6 00:19:33 2026  commencing singleton removal, initial pass
+Sun Dec  6 00:21:17 2026  memory use: 1378.0 MB
+Sun Dec  6 00:21:17 2026  reading all ideals from disk
+Sun Dec  6 00:21:17 2026  memory use: 1096.2 MB
+Sun Dec  6 00:21:19 2026  keeping 42568879 ideals with weight <= 200, target excess is 173688
+Sun Dec  6 00:21:21 2026  commencing in-memory singleton removal
+Sun Dec  6 00:21:23 2026  begin with 34310441 relations and 42568879 unique ideals
+Sun Dec  6 00:21:33 2026  reduce to 598 relations and 6 ideals in 49 passes
+Sun Dec  6 00:21:33 2026  max relations containing the same ideal: 2
+Sun Dec  6 00:21:34 2026  filtering wants 1000000 more relations
+Sun Dec  6 00:21:34 2026  elapsed time 00:04:35
