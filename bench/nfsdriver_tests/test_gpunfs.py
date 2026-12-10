@@ -514,6 +514,171 @@ class PolyParsing(unittest.TestCase):
                 gpunfs.time.monotonic = saved
 
 
+FAKE_MSIEVE_SQRT = """#!/bin/sh
+# fake msieve -nc3: like msieve 1.54, refuse a polynomial with a negative leading algebraic coefficient
+# (gnfs/sqrt/sqrt.c) and exit 0; otherwise report no factor.  argv: -s dat -l LOG -nf FB ...
+log=$4; fb=$6
+echo "$log" >> calls.txt
+lead=$(grep '^A' "$fb" | tail -1 | cut -d' ' -f2)
+case "$lead" in
+  -*) echo "commencing square root phase" > "$log"; echo "cannot handle negative leading algebraic polynomial coefficient" >> "$log" ;;
+  *) echo "commencing square root phase" > "$log"; echo "no factor found" >> "$log" ;;
+esac
+exit 0
+"""
+
+
+class MsieveFb(unittest.TestCase):
+    """msieve's square root refuses a negative leading algebraic coefficient (third_party/msieve/gnfs/sqrt/sqrt.c);
+    CADO's polynomial has one in some runs (1 of 32 with the default budget, 29% with a small one), so msieve.fb is written with A0..Ad negated
+    (R0/R1 unchanged) and an msieve refusal is reported as such, not as "sieve more".  No GPU, no msieve."""
+    POS = {'n': '1001', 'Y0': '-7', 'Y1': '3', 'c0': '-11', 'c1': '12', 'c2': '0', 'c3': '-5', 'c5': '60', 'c4': '7', 'skew': '120.5'}
+    NEG = dict(POS, c0='11', c1='-12', c3='5', c4='-7', c5='-60')
+
+    def test_coeffs(self):
+        self.assertEqual(gpunfs.msieve_alg_coeffs(self.POS), (['-11', '12', '0', '-5', '7', '60'], False))
+        self.assertEqual(gpunfs.msieve_alg_coeffs(self.NEG), (['-11', '12', '0', '-5', '7', '60'], True))
+        # the number field is unchanged: F(x, y) -> -F(x, y), so F(-Y0, Y1) = 0 mod n still holds
+        n, y0, y1 = 1000003 * 999983, 123456789, 987654321
+        cs = [5, -7, 11, 13, -17, -3]
+        F = lambda c: sum(c[i] * pow(-y0, i, n) * pow(y1, 5 - i, n) for i in range(6)) % n
+        self.assertEqual(F([-c for c in cs]), (-F(cs)) % n)
+
+    def _run(self, td, poly):
+        args = gpunfs.build_parser().parse_args(['1001', '-t', '1', '--workdir', td])
+        run = gpunfs.NFSRun(1001, td, args, gpunfs.Tools(args))
+        run.state.d['poly'] = dict(poly)
+        return run
+
+    def fb(self, run):
+        d = {}
+        with open(run.path('msieve.fb')) as f:
+            for l in f:
+                k, _, v = l.strip().partition(' ')
+                d[k] = v
+        return d
+
+    def test_fb_writer(self):
+        import tempfile
+        p = {'rlim': 650000, 'alim': 800000, 'lpbr': 22, 'lpba': 23}
+        for poly in (self.POS, self.NEG):
+            with tempfile.TemporaryDirectory() as td:
+                run = self._run(td, poly)
+                run.write_msieve_inputs(p)
+                d = self.fb(run)
+                self.assertEqual([d['A%d' % i] for i in range(6)], ['-11', '12', '0', '-5', '7', '60'])
+                self.assertEqual((d['R0'], d['R1'], d['SKEW']), ('-7', '3', '120.5'))
+                self.assertEqual(d['SALPMAX'], str(2 ** 23))
+                self.assertEqual(open(run.path('worktodo.ini')).read(), '1001\n')
+
+    def test_refusal_is_reported_honestly(self):
+        import tempfile
+        p = {'rlim': 650000, 'alim': 800000, 'lpbr': 22, 'lpba': 23}
+        with tempfile.TemporaryDirectory() as td:
+            fake = os.path.join(td, 'msieve.sh')
+            with open(fake, 'w') as f:
+                f.write(FAKE_MSIEVE_SQRT)
+            os.chmod(fake, 0o755)
+            run = self._run(td, self.NEG)
+            run.tools.msieve = fake
+            run.state.d['la'] = {'deps': 2}
+            run.write_msieve_inputs(p)                # positive leading coefficient: the fake msieve finds no factor
+            self.assertIsNone(run.square_root())
+            self.assertEqual(run.state.d['sqrt']['tried'], [1, 2])
+            # an msieve.fb with a negative leading coefficient (an msieve that refuses): the stage stops with the real
+            # reason, not "sieve more", and the dependencies stay untried
+            run.state.d['sqrt'] = {'tried': []}
+            with open(run.path('msieve.fb'), 'w') as f:
+                f.write('N 1001\nA0 1\nA5 -60\n')
+            with self.assertRaises(gpunfs.StageError) as cm:
+                run.square_root()
+            self.assertIn('refused the polynomial', str(cm.exception))
+            self.assertIn('negative leading', str(cm.exception))
+            self.assertNotIn('sieve more', str(cm.exception))
+            self.assertEqual(run.state.d['sqrt']['tried'], [])
+
+    def test_resume_retries_dependencies_after_a_polynomial_fix(self):
+        """A failed workdir has every dependency in sqrt.tried (all refused); once msieve.fb is rewritten with a
+        positive leading coefficient the resumed run must try them again, but an interrupted run must not."""
+        import tempfile
+        p = {'rlim': 650000, 'alim': 800000, 'lpbr': 22, 'lpba': 23}
+        with tempfile.TemporaryDirectory() as td:
+            fake = os.path.join(td, 'msieve.sh')
+            with open(fake, 'w') as f:
+                f.write(FAKE_MSIEVE_SQRT)
+            os.chmod(fake, 0o755)
+            run = self._run(td, self.NEG)
+            run.tools.msieve = fake
+            run.state.d['la'] = {'deps': 2}
+            calls = lambda: open(run.path('calls.txt')).read().split() if os.path.exists(run.path('calls.txt')) else []
+            # an older driver's failed run: the old (negative) msieve.fb, both dependencies "tried", no signature recorded
+            with open(run.path('msieve.fb'), 'w') as f:
+                f.write('N 1001\n' + ''.join('A%d %s\n' % (i, self.NEG.get('c%d' % i, '0')) for i in range(6)))
+            run.state.d['sqrt'] = {'tried': [1, 2]}
+            run.write_msieve_inputs(p)                          # what choose_params does on the resumed start
+            self.assertIsNone(run.square_root())
+            self.assertEqual(len(calls()), 2)                   # both dependencies were run again
+            self.assertEqual(run.state.d['sqrt']['tried'], [1, 2])
+            # same msieve.fb, interrupted after dependency 1: dependency 1 is not repeated
+            run.state.d['sqrt']['tried'] = [1]
+            self.assertIsNone(run.square_root())
+            self.assertEqual(len(calls()), 3)
+            self.assertEqual(run.state.d['sqrt']['tried'], [1, 2])
+            # a changed msieve.fb (here a different bound) resets the list
+            run.write_msieve_inputs(dict(p, rlim=650001))
+            self.assertIsNone(run.square_root())
+            self.assertEqual(len(calls()), 5)
+
+
+class JobToMsieve(unittest.TestCase):
+    """job_to_msieve.sh writes the same msieve.fb as the driver: A0..Ad negated, and nothing else changed, when the
+    leading coefficient is negative (msieve's square root refuses it).  Synthetic .job, no GPU, no msieve."""
+    JOB = """n: 6511257365182443359212512181560096922396917901804662248911332037026702990039927692761057210657723897
+skew: 12080.917
+%s
+Y0: -29739931018448408631
+Y1: 88361332714693
+rlim: 650000
+alim: 800000
+lpbr: 22
+lpba: 23
+"""
+
+    def run_script(self, coeffs):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            job = os.path.join(td, 'x.job')
+            with open(job, 'w') as f:
+                f.write(self.JOB % '\n'.join('c%d: %s' % kv for kv in coeffs))
+            out = os.path.join(td, 'out')
+            p = subprocess.run(['bash', os.path.join(REPO, 'job_to_msieve.sh'), job, out], capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            with open(os.path.join(out, 'msieve.fb')) as f:
+                fb = [l.split() for l in f.read().splitlines()]
+            return fb, p.stderr
+
+    def test_negative_lead_negated_everything_else_kept(self):
+        # sparse (c2, c4 omitted), a coefficient beyond 64 bits, a zero given explicitly
+        big = '123456789012345678901234567890123456789'
+        fb, err = self.run_script([(0, '-540604323281121156818750'), (1, '32313562977812422915'), (3, '-' + big),
+                                   (5, '-2160')])
+        d = {l[0]: l[1] for l in fb}
+        self.assertEqual([d['A%d' % i] for i in range(6)], ['540604323281121156818750', '-32313562977812422915', '0', big, '0', '2160'])
+        self.assertEqual((d['R0'], d['R1'], d['SKEW']), ('-29739931018448408631', '88361332714693', '12080.917'))
+        self.assertEqual((d['FRMAX'], d['SALPMAX']), ('650000', str(2 ** 23)))
+        self.assertIn('negated', err)
+
+    def test_positive_lead_unchanged_and_same_as_driver(self):
+        fb, err = self.run_script([(0, '-5'), (1, '7'), (2, '0'), (3, '11'), (4, '-13'), (5, '17')])
+        self.assertEqual([l[1] for l in fb if l[0].startswith('A')], ['-5', '7', '0', '11', '-13', '17'])
+        self.assertNotIn('negated', err)
+        # the driver's rule gives the same A lines for the negative twin
+        twin = {'c%d' % i: str(-c) for i, c in enumerate([-5, 7, 0, 11, -13, 17])}
+        self.assertEqual(gpunfs.msieve_alg_coeffs(twin)[0], ['-5', '7', '0', '11', '-13', '17'])
+        fb2, _ = self.run_script([(i, twin['c%d' % i]) for i in range(6)])
+        self.assertEqual([l[1] for l in fb2 if l[0].startswith('A')], ['-5', '7', '0', '11', '-13', '17'])
+
+
 class SieveYieldModel(unittest.TestCase):
     """The sieve projection follows the yield decay with q, calibrated on the 148-digit driver
     run of 2026-12-07 (nfs_work/161479769343_*: 17 chunks q=22.0M..34.8M, 60.73M raw relations,

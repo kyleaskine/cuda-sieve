@@ -2203,6 +2203,19 @@ msieve -s msieve.dat -l msieve.log -nc3 -v    # square root -> factors
 
 There is **no `N` header line** in `msieve.dat`; N comes from `msieve.fb`.
 
+**The leading algebraic coefficient in `msieve.fb` must be positive.** msieve's
+square-root phase (`-nc3`) stops with "cannot handle negative leading algebraic
+polynomial coefficient" (`gnfs/sqrt/sqrt.c`) and exits with status 0, so the
+only sign of it is that no dependency gives a factor. If `c5` (the highest
+`cN`) of the job is negative, write **every** `A0..A5` with the opposite sign
+(`A0 -<c0>`, ... `A5 <|c5|>`) and leave `R0`/`R1`, `nfs.job` and the relations
+alone: -f has the same roots modulo every prime, the same number field and the
+same smooth values, so the relations, filtering and dependencies are valid for
+either sign. `job_to_msieve.sh` and `gpunfs.py` do this. An msieve.fb made
+earlier with the negative sign is repaired by negating its `A` lines by hand and
+rerunning `-nc3` on the existing `msieve.dat.dep` (on a failed c100 run this found both
+factors), or, in `gpunfs.py`, by rerunning the same command.
+
 We generate **no free relations**. CADO made 122,390 for the c123 and msieve's
 filtering still cleared its target without them, so they are not load-bearing at
 that size. Watch for it on larger jobs.

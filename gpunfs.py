@@ -1211,6 +1211,20 @@ def parse_poly_file(path):
     return poly, murphy
 
 
+def msieve_alg_coeffs(poly):
+    """(coefficient strings A0..Ad for msieve.fb, flipped).  msieve's square-root phase stops with
+    "cannot handle negative leading algebraic polynomial coefficient" (gnfs/sqrt/sqrt.c), and CADO's
+    polynomial has a negative leading coefficient in some runs (1 of 32 default-budget end-to-end runs; 29% of the
+    polynomials chosen with a small search budget at c100).  -f has the same
+    roots mod every prime and the same number field, and F(a,b) only changes sign, so the algebraic
+    coefficients are negated when A_d < 0 and R0/R1 are left alone."""
+    deg = poly_degree(poly)
+    cs = [int(poly.get('c%d' % i, '0')) for i in range(deg + 1)]
+    if cs[deg] < 0:
+        return [str(-c) for c in cs], True
+    return [poly.get('c%d' % i, '0') for i in range(deg + 1)], False
+
+
 def check_poly(poly, n):
     """Return an error string or None.  Checks n and F(-Y0, Y1) == 0 (mod n)."""
     if 'n' in poly and int(poly['n']) != n:
@@ -1574,11 +1588,16 @@ class NFSRun:
         emit('wrote %s' % os.path.relpath(self.path('nfs.job')))
 
     def write_msieve_inputs(self, p):
-        """msieve.fb + worktodo.ini, the same content job_to_msieve.sh writes."""
+        """msieve.fb + worktodo.ini, the same content job_to_msieve.sh writes, except that the
+        algebraic polynomial is written with a positive leading coefficient (see msieve_alg_coeffs)."""
         poly = self.state.d['poly']
         deg = poly_degree(poly)
         fb = ['N %d' % self.n, 'SKEW %s' % poly['skew'], 'R0 %s' % poly['Y0'], 'R1 %s' % poly['Y1']]
-        fb += ['A%d %s' % (i, poly.get('c%d' % i, '0')) for i in range(deg + 1)]
+        coeffs, flipped = msieve_alg_coeffs(poly)
+        fb += ['A%d %s' % (i, c) for i, c in enumerate(coeffs)]
+        if flipped:
+            emit('msieve.fb: leading algebraic coefficient A%d = %s is negative and msieve\'s square root refuses that; '
+                 'writing A0..A%d negated (same number field, R0/R1 unchanged)' % (deg, poly['c%d' % deg], deg))
         fb += ['FRMAX %d' % p['rlim'], 'FAMAX %d' % p['alim'],
                'SRLPMAX %d' % (2 ** p['lpbr']), 'SALPMAX %d' % (2 ** p['lpba'])]
         with open(self.path('msieve.fb'), 'w') as f:
@@ -2027,9 +2046,26 @@ class NFSRun:
 
     # -- (g) square root ----------------------------------------------------------
 
+    def _msieve_fb_signature(self):
+        try:
+            with open(self.path('msieve.fb'), 'rb') as f:
+                return hashlib.sha1(f.read()).hexdigest()
+        except OSError:
+            return None
+
     def square_root(self):
         st = self.state.d
         sq = st.setdefault('sqrt', {'tried': []})
+        self.sqrt_refused = None
+        # dependencies recorded as tried were tried with a particular msieve.fb: after a polynomial/driver fix (e.g. the
+        # sign of A0..Ad, see msieve_alg_coeffs) or by an older driver that did not record it, try them all again
+        sig = self._msieve_fb_signature()
+        if sq['tried'] and sq.get('fb_sig') != sig:
+            emit('sqrt: msieve.fb is not the one the %d earlier square-root attempts used (changed, or made by an older '
+                 'driver); trying all dependencies again' % len(sq['tried']))
+            sq['tried'] = []
+        sq['fb_sig'] = sig
+        self.state.save()
         ndeps = st['la']['deps']
         todo = [k for k in range(1, min(ndeps, 64) + 1) if k not in sq['tried']]
         avail = mem_available_bytes() or 8 << 30
@@ -2040,6 +2076,11 @@ class NFSRun:
             check_stop()
             deps, todo = todo[:batch], todo[batch:]
             found = self._sqrt_batch(deps)
+            if self.sqrt_refused:
+                # msieve did not even try: the other dependencies would be refused the same way, and
+                # they must stay in the todo list of a rerun
+                raise StageError('msieve square root refused the polynomial ("%s"); this is a polynomial/driver '
+                                 'problem, more relations will not help (see logs/sqrt.dep*.log)' % self.sqrt_refused)
             sq['tried'] += deps
             self.state.save()
             if found:
@@ -2095,6 +2136,11 @@ class NFSRun:
                             ', '.join('%d digits' % ndigits(f) for f in facs)))
                         found = facs
                         break
+                    refused = re.search(r'cannot handle[^\n]*', text)
+                    if refused:
+                        self.sqrt_refused = refused.group(0).strip()
+                        emit('sqrt: dependency %d: msieve refused the polynomial: %s' % (k, self.sqrt_refused))
+                        continue
                     emit('sqrt: dependency %d gave no factor (%s)' % (
                         k, 'GCD is 1' if 'no factor found' in text else 'rc %s' % p.returncode))
                 if time.monotonic() - last_hb >= HB_SECS[0] and procs:

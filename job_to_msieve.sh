@@ -88,6 +88,29 @@ pow2() {
     '
 }
 
+# Algebraic coefficients A0..Ad. Sparse jobs are valid: an omitted coefficient is zero.
+# msieve's square root phase stops with "cannot handle negative leading algebraic
+# polynomial coefficient" (gnfs/sqrt/sqrt.c), and CADO's polynomial has one in a
+# minority of runs. -f has the same roots modulo every prime, the same number field
+# and the same smooth values (only the sign of F(a,b) changes), so when the leading
+# coefficient is negative A0..Ad are all negated, as strings (the values can exceed
+# 64 bits), and nothing else is changed: R0/R1 and the .job file keep their signs.
+declare -a alg
+for ((i = 0; i <= degree; ++i)); do
+    alg[$i]=$(read_key "c$i" 2>/dev/null || printf '0')
+done
+if [[ ${alg[$degree]} == -* ]]; then
+    for ((i = 0; i <= degree; ++i)); do
+        c=${alg[$i]}
+        if [[ $c == -* ]]; then c=${c#-}
+        elif [[ $c =~ ^\+?0+$ ]]; then c=0
+        else c=${c#+}; c=-$c
+        fi
+        alg[$i]=$c
+    done
+    echo "note: leading coefficient c$degree is negative; writing A0..A$degree negated in msieve.fb (msieve's square root needs a positive one)" >&2
+fi
+
 sr_lpmax=$(pow2 "${value[lpbr]}")
 sa_lpmax=$(pow2 "${value[lpba]}")
 fb_tmp=$(mktemp "$out_dir/.msieve.fb.XXXXXX")
@@ -101,9 +124,7 @@ trap cleanup EXIT
     printf 'R0 %s\n' "${value[Y0]}"
     printf 'R1 %s\n' "${value[Y1]}"
     for ((i = 0; i <= degree; ++i)); do
-        # Sparse jobs are valid: an omitted coefficient is zero.
-        coefficient=$(read_key "c$i" 2>/dev/null || printf '0')
-        printf 'A%s %s\n' "$i" "$coefficient"
+        printf 'A%s %s\n' "$i" "${alg[$i]}"
     done
     printf 'FRMAX %s\n' "${value[rlim]}"
     printf 'FAMAX %s\n' "${value[alim]}"
