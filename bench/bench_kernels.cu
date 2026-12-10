@@ -171,6 +171,7 @@ __device__ __forceinline__ int pos_gcd_57(uint32_t j, uint32_t o, uint32_t ih5, 
     return (j % 5u == 0u && o % 5u == ih5) || (j % 7u == 0u && o % 7u == ih7);
 }
 
+
 /* --fill-gate: the side filled SECOND stores a record only where the side
  * filled first has a survivor within the same 2^gate_shift positions. A
  * position the first side rejected is dropped by k_intersect_compact whatever
@@ -457,8 +458,12 @@ void k_fill_s0_dyn(const plat_t *__restrict plat,
                    int skip57,
                    uint32_t *__restrict d_next,
                    const uint32_t *__restrict cgate,
-                   int cgate_shift)
+                   int cgate_shift,
+                   uint32_t xsub)
 {
+    /* xmax: this launch's band end (the slab end in the last or only pass);
+     * xsub: what the stored continuation subtracts (xmax in the last pass,
+     * 0 in an early --fill-gate-passes band, which keeps x absolute). */
     static_assert(!U2 || INDEX, "interleaved uint2 requires INDEX");
     const uint32_t Imask = (1u << logI) - 1u;
     const uint32_t offmask = (1u << log_region) - 1u;
@@ -489,7 +494,10 @@ void k_fill_s0_dyn(const plat_t *__restrict plat,
             uint64_t x = k < n ? walk_cur[k] : 0u;
             if (k >= n) {
             } else if (x >= xmax) {
-                walk_next[k] = (x == UINT64_MAX) ? UINT64_MAX : (x - xmax);
+                /* an in-place band pass (walk_cur == walk_next, xsub == 0)
+                 * leaves this entry's cursor as it is */
+                if (xsub != 0u || (const void *)walk_cur != (const void *)walk_next)
+                    walk_next[k] = (x == UINT64_MAX) ? UINT64_MAX : (x - xsub);
             } else {
             const plat_t P = plat[k];
             if (P.inc_warp == PL_INVALID) {
@@ -543,7 +551,7 @@ void k_fill_s0_dyn(const plat_t *__restrict plat,
                     }
                 }
             }
-            walk_next[k] = x - xmax;
+            walk_next[k] = x - xsub;
             }
             }
             __syncwarp();

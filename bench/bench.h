@@ -697,6 +697,13 @@ typedef struct {
     /* --fill-passes P: slabbed k_fill_atomic in P region bands, one launch
      * each (smaller open append frontier per launch). 1 = one pass. */
     int      fill_passes;
+    /* --fill-gate-passes G: the one-slab gated side-0 fill in G position
+     * bands, so a band's slice of the gate stays in L2. 0/1 = one pass. */
+    int      fill_gate_passes;
+    /* auto-banding bookkeeping (bench_main): banding chosen by the card rule, and the coarse
+     * gate depth to fall back to if the factor base turns out too thin to band. */
+    int      fill_gate_passes_auto, fill_gate_coarse_fb;
+    double   fill_gate_rmin;   /* --fill-gate-rmin: probes per entry needed to keep auto banding */
     /* --fill-s0-dyn / --no-fill-s0-dyn: on slabbed gated runs, use the
      * dedicated confined 1-wave dynamic side-0 fill kernel (k_fill_s0_dyn) on
      * its own grid instead of k_fill_atomic. Default on. */

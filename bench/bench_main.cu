@@ -1363,7 +1363,7 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
     cfg.fill_merge = -1; cfg.fill_merge_cut = 0; cfg.fill_skip57 = -1;
     cfg.fill_gate = -1; cfg.fill_gate_shift = FILL_GATE_SHIFT_DEFAULT;
     cfg.fill_gate_shift_default = 0; cfg.fill_s0_dyn = 1;
-    cfg.fill_gate_coarse = -1; cfg.fill_passes = 0;
+    cfg.fill_gate_coarse = -1; cfg.fill_passes = 0; cfg.fill_gate_passes = -1; cfg.fill_gate_passes_auto = 0; cfg.fill_gate_coarse_fb = 0; cfg.fill_gate_rmin = 28.0;
     cfg.resieve_scan = -1; cfg.resieve_scan_cap = 0; cfg.resieve_scan_pairs = 0;
     cfg.norm_gate = -1;
     cfg.sparse_apply = -1; cfg.sparse_apply_default = 0; cfg.sparse_apply_rows = 0;
@@ -1593,6 +1593,13 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
         else if (!strcmp(argv[i], "--fill-passes") && i + 1 < argc) {
             if (parse_int_range_arg("--fill-passes", argv[++i], 0, 16,
                                     &cfg.fill_passes)) return 1;
+        }
+        else if (!strcmp(argv[i], "--fill-gate-passes") && i + 1 < argc) {
+            if (parse_int_range_arg("--fill-gate-passes", argv[++i], 1, 16,
+                                    &cfg.fill_gate_passes)) return 1;
+        }
+        else if (!strcmp(argv[i], "--fill-gate-rmin") && i + 1 < argc) {
+            cfg.fill_gate_rmin = atof(argv[++i]);
         }
         else if (!strcmp(argv[i], "--fill-s0-dyn")) { cfg.fill_s0_dyn = 1; }
         else if (!strcmp(argv[i], "--no-fill-s0-dyn")) { cfg.fill_s0_dyn = 0; }
@@ -2764,6 +2771,28 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
          * 4 MB L2: 8 MB gate at 2^29 positions and shift 3; c183 -6.5%,
          * c194 -11.9%), with the coarse gate in a quarter. A 2 MB gate there
          * (c147) is better probed alone (+1-2% with any D). */
+        /* --fill-gate-passes auto: the gated side-0 fill in G position
+         * bands so a band's slice of the gate (gbytes / G) takes at most half
+         * of L2, G = ceil(gbytes / (L2 / 2)), at most 8. RTX 3070: 8 MB gate
+         * at 2^29 positions and shift 3 gives G = 4. Banded, the gate slice
+         * fits and the coarse gate (the old answer to the same misses) only
+         * adds loads, so it stays off unless set. */
+        const int gate_passes_auto = cfg.fill_gate_passes < 0;
+        if (cfg.fill_gate_passes < 0) {
+            cfg.fill_gate_passes = 1;
+            slab_plan_t qplan;
+            if (cfg.pipeline && cfg.fill_gate && prop.l2CacheSize > 0 &&
+                slab_make_plan(cfg.logI, cfg.log_region, cfg.J, 0u,
+                               cfg.slab_j, &qplan) == 0) {
+                const uint64_t xmax_b = ((uint64_t)1u << cfg.logI) * (uint64_t)qplan.jmax;
+                const uint64_t gbytes = (xmax_b >> cfg.fill_gate_shift) >> 3;
+                const uint64_t half = (uint64_t)prop.l2CacheSize / 2u;
+                if (gbytes > half) {
+                    const uint64_t g = (gbytes + half - 1u) / half;
+                    cfg.fill_gate_passes = g > 8u ? 8 : (int)g;
+                }
+            }
+        }
         if (cfg.pipeline && cfg.fill_gate && cfg.fill_gate_coarse < 0) {
             cfg.fill_gate_coarse = 0;
             slab_plan_t cplan;
@@ -2779,6 +2808,12 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
                     cfg.fill_gate_coarse = d;
                 }
             }
+            /* banded, the slice of the gate fits L2 and the coarse gate only
+             * adds loads; run_pipeline's caller restores it (coarse_fb) if the
+             * factor base is too thin to band */
+            cfg.fill_gate_coarse_fb = cfg.fill_gate_coarse;
+            if (cfg.fill_gate_passes > 1) cfg.fill_gate_coarse = 0;
+            cfg.fill_gate_passes_auto = gate_passes_auto && cfg.fill_gate_passes > 1;
         }
         if (cfg.fill_gate_coarse < 0) cfg.fill_gate_coarse = 0;
 
@@ -3033,7 +3068,7 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
             "--no-q-pipeline", "--q-prep", "--fill-ahead", "--no-fill-ahead",
             "--slab-fill-ahead", "--no-slab-fill-ahead", "--slab-fill-blocks",
             "--td-ahead", "--no-td-ahead",
-            "--fill-gate-shift", "--fill-gate-coarse", "--fill-passes", "--fill-s0-dyn", "--no-fill-s0-dyn",
+            "--fill-gate-shift", "--fill-gate-coarse", "--fill-passes", "--fill-gate-passes", "--fill-gate-rmin", "--fill-s0-dyn", "--no-fill-s0-dyn",
             "--resieve-scan", "--no-resieve-scan",
             "--resieve-scan-cap", "--resieve-scan-pairs", "--no-row-cap",
             "--norm-gate", "--no-norm-gate",
@@ -4177,6 +4212,25 @@ resume_artifacts_ready:
              *
              * The .part lock was taken before the resume check, far above --
              * see the comment there. It is released by atexit. */
+            if (cfg.fill_gate_passes_auto) {
+                /* Banding pays per gate probe and costs per entry: each band
+                 * pass streams every entry's cursor. Probes per entry per
+                 * slab, R = xmax * sum(1/p) / n over the bucketed side-0
+                 * entries (before the sieve-skip tests): c183 66, c220 12. */
+                slab_plan_t rplan;
+                double sinv = 0.0;
+                for (uint32_t k = 0; k < fb0.n; k++) sinv += 1.0 / (double)fb0.primes[k];
+                double R = 0.0;
+                if (slab_make_plan(cfg.logI, cfg.log_region, cfg.J, 0u, cfg.slab_j, &rplan) == 0 &&
+                    fb0.n)
+                    R = (double)(((uint64_t)1u << cfg.logI) * (uint64_t)rplan.jmax) * sinv / fb0.n;
+                if (R < cfg.fill_gate_rmin) {
+                    cfg.fill_gate_passes = 1;
+                    cfg.fill_gate_coarse = cfg.fill_gate_coarse_fb;
+                }
+                printf("# gate banding: %.1f gate probes per side-0 entry per slab (keep above %.1f): %s\n",
+                       R, cfg.fill_gate_rmin, cfg.fill_gate_passes > 1 ? "banded" : "not banded");
+            }
             prc = run_pipeline(&fb1, &fbs1, &fb0, &fbs0, ql, nq, qgen,
                                &POLY, &cfg);
             free(ql);

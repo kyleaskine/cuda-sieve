@@ -570,7 +570,7 @@ static int pipe_side_init(const fb_t *fb, const fb_t *fbs,
     if constexpr (SLABBED) {
         SIDE_INIT_CK(cudaMalloc(&S->walk_cur,  (size_t)fb->n * sizeof(uint64_t)));
         SIDE_INIT_CK(cudaMalloc(&S->walk_next, (size_t)fb->n * sizeof(uint64_t)));
-    } else if (cfg->fill_passes > 1 && cfg->fill_merge) {
+    } else if ((cfg->fill_passes > 1 && cfg->fill_merge) || cfg->fill_gate_passes > 1) {
         SIDE_INIT_CK(cudaMalloc(&S->walk_pass, (size_t)fb->n * sizeof(uint64_t)));
     }
     SIDE_INIT_CK(cudaMalloc(&S->survbits, (size_t)nbitword * 4));
@@ -1391,9 +1391,10 @@ static int pipe_side_sieve_issue(const fb_t *fb, const bench_cfg_t *cfg,
             /* --fill-passes: an ungated fill in row bands, one launch each, so
              * that only a band's append frontier is open in L2 (a gated fill
              * stores too few records for its frontier to matter) */
-            const uint32_t np = (!gate_bits && S->walk_pass && cfg->fill_passes > 1 &&
-                                 rows >= (uint32_t)cfg->fill_passes)
-                                ? (uint32_t)cfg->fill_passes : 1u;
+            const int npass_cfg = gate_bits ? cfg->fill_gate_passes : cfg->fill_passes;
+            const uint32_t np = (S->walk_pass && npass_cfg > 1 &&
+                                 rows >= (uint32_t)npass_cfg)
+                                ? (uint32_t)npass_cfg : 1u;
             for (uint32_t p = 0; p < np; p++) {
                 const uint32_t r0 = (uint32_t)((uint64_t)rows * p / np);
                 const uint32_t r1 = (uint32_t)((uint64_t)rows * (p + 1) / np);
@@ -1430,23 +1431,39 @@ static int pipe_side_sieve_issue(const fb_t *fb, const bench_cfg_t *cfg,
             if (fb->n > nrow) {
                 if constexpr (SLABBED) {
                     if (use_s0_dyn) {
-                        SLAB_CK(cudaMemsetAsync(bk->s0_next, 0, 4, st));
-                        if (use_u2) {
-                            k_fill_s0_dyn<true, true><<<bk->s0_grid, FILL_S0_THREADS, 0, st>>>(
-                                S->plat + nrow, S->logp + nrow, fb->n - nrow, xmax, cfg->logI,
-                                log_region, bk->cursor, bk->bucket, (uint2 *)bk->index, lay,
-                                bk->overflow, S->walk_cur + nrow, S->walk_next + nrow,
-                                cfg->sieve_skip, j_base, gate, gshift, NULL, nrow,
-                                skip57, bk->s0_next, cgate, cshift);
-                        } else {
-                            auto *const s0_kern = bk->index ? k_fill_s0_dyn<true, false>
-                                                            : k_fill_s0_dyn<false, false>;
-                            s0_kern<<<bk->s0_grid, FILL_S0_THREADS, 0, st>>>(
-                                S->plat + nrow, S->logp + nrow, fb->n - nrow, xmax, cfg->logI,
-                                log_region, bk->cursor, bk->bucket, NULL, lay,
-                                bk->overflow, S->walk_cur + nrow, S->walk_next + nrow,
-                                cfg->sieve_skip, j_base, gate, gshift, bk->index, nrow,
-                                skip57, bk->s0_next, cgate, cshift);
+                        /* --fill-gate-passes G: G position bands, one launch each,
+                         * so one launch's probes touch 1/G of the gate. Pass p
+                         * resumes from walk_next (absolute); the last stores the
+                         * slab continuation as one pass does. */
+                        const uint32_t np = (cfg->fill_gate_passes > 1 &&
+                                             nregion >= (uint32_t)cfg->fill_gate_passes)
+                                            ? (uint32_t)cfg->fill_gate_passes : 1u;
+                        const uint32_t e0 = nrow, e1 = fb->n;
+                        for (uint32_t p = 0; p < np; p++) {
+                            const uint32_t last = p + 1 == np;
+                            const uint32_t xend = (uint32_t)(((uint64_t)nregion * (p + 1) / np)
+                                                             << log_region);
+                            const uint32_t xs = last ? xmax : 0u;
+                            const uint32_t xe = last ? xmax : xend;
+                            const uint64_t *const wc = (p ? S->walk_next : S->walk_cur) + e0;
+                            SLAB_CK(cudaMemsetAsync(bk->s0_next, 0, 4, st));
+                            if (use_u2) {
+                                k_fill_s0_dyn<true, true><<<bk->s0_grid, FILL_S0_THREADS, 0, st>>>(
+                                    S->plat + e0, S->logp + e0, e1 - e0, xe, cfg->logI,
+                                    log_region, bk->cursor, bk->bucket, (uint2 *)bk->index, lay,
+                                    bk->overflow, wc, S->walk_next + e0,
+                                    cfg->sieve_skip, j_base, gate, gshift, NULL, e0,
+                                    skip57, bk->s0_next, cgate, cshift, xs);
+                            } else {
+                                auto *const s0_kern = bk->index ? k_fill_s0_dyn<true, false>
+                                                                : k_fill_s0_dyn<false, false>;
+                                s0_kern<<<bk->s0_grid, FILL_S0_THREADS, 0, st>>>(
+                                    S->plat + e0, S->logp + e0, e1 - e0, xe, cfg->logI,
+                                    log_region, bk->cursor, bk->bucket, NULL, lay,
+                                    bk->overflow, wc, S->walk_next + e0,
+                                    cfg->sieve_skip, j_base, gate, gshift, bk->index, e0,
+                                    skip57, bk->s0_next, cgate, cshift, xs);
+                            }
                         }
                     } else {
                         auto *const fill_kern = bk->index ? k_fill_atomic<4, true, true>
@@ -1456,9 +1473,10 @@ static int pipe_side_sieve_issue(const fb_t *fb, const bench_cfg_t *cfg,
                          * frontier is open in L2 at a time. Pass p resumes the
                          * walk where pass p-1 left it in walk_next (absolute);
                          * the last stores the continuation as one pass does. */
-                        const uint32_t np = (cfg->fill_passes > 1 &&
-                                             nregion >= (uint32_t)cfg->fill_passes)
-                                            ? (uint32_t)cfg->fill_passes : 1u;
+                        const int npc = (gate_bits && cfg->fill_gate_passes > 1)
+                                        ? cfg->fill_gate_passes : cfg->fill_passes;
+                        const uint32_t np = (npc > 1 && nregion >= (uint32_t)npc)
+                                            ? (uint32_t)npc : 1u;
                         for (uint32_t p = 0; p < np; p++) {
                             const uint32_t xend = (uint32_t)(((uint64_t)nregion * (p + 1) / np)
                                                              << log_region);
@@ -1474,13 +1492,24 @@ static int pipe_side_sieve_issue(const fb_t *fb, const bench_cfg_t *cfg,
                 } else {
                     auto *const fill_kern = bk->index ? k_fill_atomic<4, false, true>
                                                       : k_fill_atomic<4, false, false>;
-                    fill_kern<<<fblocks, fthreads, 0, st>>>(
-                        S->plat + nrow, S->logp + nrow, fb->n - nrow, xmax, cfg->logI,
-                        log_region, bk->cursor, bk->bucket, lay, bk->overflow,
-                        NULL, NULL,
-                        cfg->sieve_skip, j_base, gate, gshift,
-                        bk->index, bk->icap, nrow, bk->index_ovf, skip57, cgate, cshift,
-                        UINT32_MAX);
+                    /* --fill-gate-passes on the unmerged one-slab walk: bands
+                     * through S->walk_pass (absolute positions) */
+                    const uint32_t np = (gate_bits && S->walk_pass &&
+                                         cfg->fill_gate_passes > 1 &&
+                                         nregion >= (uint32_t)cfg->fill_gate_passes)
+                                        ? (uint32_t)cfg->fill_gate_passes : 1u;
+                    for (uint32_t p = 0; p < np; p++) {
+                        const uint32_t xend = p + 1 == np ? xmax
+                            : (uint32_t)(((uint64_t)nregion * (p + 1) / np) << log_region);
+                        fill_kern<<<fblocks, fthreads, 0, st>>>(
+                            S->plat + nrow, S->logp + nrow, fb->n - nrow, xend, cfg->logI,
+                            log_region, bk->cursor, bk->bucket, lay, bk->overflow,
+                            p ? S->walk_pass + nrow : NULL,
+                            p + 1 < np ? S->walk_pass + nrow : NULL,
+                            cfg->sieve_skip, j_base, gate, gshift,
+                            bk->index, bk->icap, nrow, bk->index_ovf, skip57, cgate, cshift,
+                            UINT32_MAX);
+                    }
                 }
             }
         }
@@ -4211,6 +4240,9 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                " survivors, 1 gate bit per %u positions%s\n",
                1u << cfg->fill_gate_shift,
                cfg->fill_gate_shift_default ? ", this card's default" : "");
+    if (cfg->fill_gate && cfg->fill_gate_passes > 1)
+        printf("  --fill-gate-passes: side 0's gated fill in %d position bands (one gate slice per band in L2)\n",
+               cfg->fill_gate_passes);
     if (cfg->fill_gate && cfg->fill_gate_coarse > 0)
         printf("  --fill-gate-coarse: probed first, 1 coarse bit per %u positions\n",
                1u << (cfg->fill_gate_shift + cfg->fill_gate_coarse));
