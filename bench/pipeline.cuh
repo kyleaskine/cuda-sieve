@@ -222,6 +222,7 @@ typedef struct {
     uint32_t *sp, *srt, *sg;
     uint32_t *smag;             /* ss_first reciprocals; see ss_magic_build */
     uint16_t *slp;
+    uint4    *spk;              /* ss_pack of the five above: what k_apply reads */
     uint32_t  nsmall, nblk, nwrp, nsplit, nfold, ntab, nfb;
     unsigned long long tab_q, prep_q;   /* --tiny-table: q it was used for, of q prepared */
     unsigned long long sp_slabs[3];     /* --sparse-apply: joined slabs [0]=dense, [1]=1-row, [2]=2-row */
@@ -237,6 +238,7 @@ typedef struct {
     size_t    ss_bytes;
     uint32_t *hsp, *hsrt, *hsg; uint16_t *hslp;
     uint32_t *hsmag;
+    uint4    *hspk;
     /* 2-slot (q, rho)-keyed raw transform cache so td_fill_small reuses
      * pipe_side_prepare_q's transforms across single-queued, --q-pipeline,
      * across-q --slab-fill-ahead, and 2-ahead --fill-ahead (where q+2's sieve
@@ -601,7 +603,13 @@ static int pipe_side_init(const fb_t *fb, const fb_t *fbs,
         const size_t off_sg   = off_srt  + align256(n * 4u);
         const size_t off_smag = off_sg   + align256(n * 4u);
         const size_t off_slp  = off_smag + align256(n * 4u);
-        S->ss_bytes = off_slp + align256(n * 2u);
+        const size_t off_spk  = off_slp  + align256(n * 2u);
+        S->ss_bytes = off_spk + align256(n * 16u);
+        if (!ss_pack_ok(cfg->J)) {
+            fprintf(stderr, "  pipeline: J %u is above the packed small-sieve table's g field\n",
+                    cfg->J);
+            goto done;
+        }
         SIDE_INIT_CK(cudaHostAlloc((void **)&S->hss_buf, S->ss_bytes,
                                    cudaHostAllocDefault));
         memset(S->hss_buf, 0, S->ss_bytes);
@@ -616,6 +624,8 @@ static int pipe_side_init(const fb_t *fb, const fb_t *fbs,
         S->sg    = (uint32_t *)(S->dss_buf + off_sg);
         S->smag  = (uint32_t *)(S->dss_buf + off_smag);
         S->slp   = (uint16_t *)(S->dss_buf + off_slp);
+        S->hspk  = (uint4 *)(S->hss_buf + off_spk);
+        S->spk   = (uint4 *)(S->dss_buf + off_spk);
         for (int sl = 0; sl < 2; sl++) {
             S->xf_m[sl]  = (uint32_t *)malloc(n * 4u);
             S->xf_rt[sl] = (uint32_t *)malloc(n * 4u);
@@ -931,6 +941,9 @@ static int pipe_side_prepare_q(const fb_t *fb, const fb_t *fbs,
                 if (hsg[i] == 1u) hsm[i] = pm1[ord_idx[i]];
                 else ss_magic_build(hsp[i], cfg->J / hsg[i], cfg->logI, 1, &hsm[i]);
             }
+            uint4 *hpk = S->hspk;
+            for (uint32_t i = 0; i < k; i++)
+                hpk[i] = ss_pack(hsp[i], hsrt[i], hsg[i], hsm[i], hslp[i]);
         }
         /* ASYNC on purpose. A synchronous cudaMemcpy on the legacy default
          * stream cannot begin until prior stream work drains, so once the
@@ -1515,7 +1528,7 @@ apply:
                 app_bkt, bk->cursor, lay, cfg->logI, log_region,
                 S->N, S->CINIT, S->CINIT - S->BOUND,
                 S->d_nsurv,
-                S->sp, S->srt, S->sg, S->slp, S->smag,
+                S->sp, S->srt, S->sg, S->slp, S->spk,
                 S->nsmall, S->nblk, S->nwrp, S->nsplit,
                 S->survbits, cfg->not_both_even, cfg->sieve_skip,
                 j_base, ngate, S->d_novf, S->d_ovf_rows, rec_shift);
@@ -1526,7 +1539,7 @@ apply:
                 app_bkt, bk->cursor, lay, cfg->logI, log_region,
                 S->N, S->CINIT, S->CINIT - S->BOUND, S->tconst,
                 S->d_nsurv,
-                S->sp, S->srt, S->sg, S->slp, S->smag,
+                S->sp, S->srt, S->sg, S->slp, S->spk,
                 S->nsmall, S->nblk, S->nwrp, S->nsplit, S->nfold, S->ntab,
                 S->survbits, cfg->not_both_even, cfg->sieve_skip,
                 j_base, ngate, rec_shift);
@@ -1541,7 +1554,7 @@ apply:
                 app_bkt, bk->cursor, lay, cfg->logI, log_region,
                 S->N, S->CINIT, S->CINIT - S->BOUND,
                 S->tconst, NULL, S->d_nsurv, NULL, 0xFFFFFFFFu,
-                S->sp, S->srt, S->sg, S->slp, S->smag,
+                S->sp, S->srt, S->sg, S->slp, S->spk,
                 S->nsmall, S->nblk, S->nwrp, S->nsplit, S->nfold, S->ntab,
                 0xFFFFFFFFu, NULL, S->survbits, cfg->not_both_even, cfg->sieve_skip,
                 j_base, ngate, rec_shift);
