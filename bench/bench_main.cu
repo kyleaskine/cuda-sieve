@@ -384,6 +384,12 @@ static void usage(void)
 "                   free VRAM fits (2x bucket array, reserving ahead fill),\n"
 "                   else separate 1x index; off when it does not fit, and\n"
 "                   any slab that outgrows it is walked [on with gate]\n"
+"                   (--no-resieve-scan saves 0.8-1 GB peak VRAM on c183/snfs240;\n"
+"                   about +11%% time on c147; for tight memory)\n"
+"  --rec-bytes 2|4  bucket record width; 2 halves the bucket array (fill in\n"
+"                   groups of <= 4 distinct logs). Output-identical; costs\n"
+"                   12..25%% on small one-slab jobs and 5..8%% on slabbed\n"
+"                   plans, so for tight memory only                    [4]\n"
 "  --resieve-scan-cap N  index slots a region at most; 0 = all of the\n"
 "                   region's (a test knob for the fallback)            [0]\n"
 "  --resieve-scan-pairs N  first capacity of the scan's pair list; 0 =\n"
@@ -1368,6 +1374,7 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
     cfg.norm_gate = -1;
     cfg.sparse_apply = -1; cfg.sparse_apply_default = 0; cfg.sparse_apply_rows = 0;
     cfg.row_cap = 1;
+    cfg.rec_bytes = 4;
     cfg.q_pipeline = -1;   /* resolved with the fill defaults below */
     cfg.fill_ahead = -1;   /* resolved with --q-pipeline */
     cfg.slab_fill_ahead = -1;   /* this card's default, resolved at the device query */
@@ -1599,7 +1606,8 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
                                     &cfg.fill_gate_passes)) return 1;
         }
         else if (!strcmp(argv[i], "--fill-gate-rmin") && i + 1 < argc) {
-            cfg.fill_gate_rmin = atof(argv[++i]);
+            if (parse_nonnegative_double_arg("--fill-gate-rmin", argv[++i],
+                                             &cfg.fill_gate_rmin)) return 1;
         }
         else if (!strcmp(argv[i], "--fill-s0-dyn")) { cfg.fill_s0_dyn = 1; }
         else if (!strcmp(argv[i], "--no-fill-s0-dyn")) { cfg.fill_s0_dyn = 0; }
@@ -1609,6 +1617,13 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
         else if (!strcmp(argv[i], "--no-norm-gate")) { cfg.norm_gate = 0; }
         else if (!strcmp(argv[i], "--sparse-apply")) { cfg.sparse_apply = 1; }
         else if (!strcmp(argv[i], "--no-sparse-apply")) { cfg.sparse_apply = 0; }
+        else if (!strcmp(argv[i], "--rec-bytes") && i + 1 < argc) {
+            cfg.rec_bytes = atoi(argv[++i]);
+            if (cfg.rec_bytes != 2 && cfg.rec_bytes != 4) {
+                fprintf(stderr, "bench: --rec-bytes takes 2 or 4\n");
+                return 2;
+            }
+        }
         else if (!strcmp(argv[i], "--sparse-apply-rows") && i + 1 < argc) {
             if (parse_int_range_arg("--sparse-apply-rows", argv[++i], 0, 2,
                                     &cfg.sparse_apply_rows)) return 1;
@@ -2813,9 +2828,15 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
              * factor base is too thin to band */
             cfg.fill_gate_coarse_fb = cfg.fill_gate_coarse;
             if (cfg.fill_gate_passes > 1) cfg.fill_gate_coarse = 0;
-            cfg.fill_gate_passes_auto = gate_passes_auto && cfg.fill_gate_passes > 1;
+        } else {
+            /* an explicit --fill-gate-coarse (or a tuned entry's) keeps its D,
+             * banded or not, and is what the R guard falls back to */
+            if (cfg.fill_gate_coarse < 0) cfg.fill_gate_coarse = 0;
+            cfg.fill_gate_coarse_fb = cfg.fill_gate_coarse;
         }
-        if (cfg.fill_gate_coarse < 0) cfg.fill_gate_coarse = 0;
+        /* outside the block above: auto banding gets the R guard however the
+         * coarse gate was chosen */
+        cfg.fill_gate_passes_auto = gate_passes_auto && cfg.fill_gate_passes > 1;
 
         /* --fill-passes auto: enough region bands that one band's append
          * frontier (a 128-byte L2 line per region) takes at most half of L2.
@@ -3072,7 +3093,7 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
             "--resieve-scan", "--no-resieve-scan",
             "--resieve-scan-cap", "--resieve-scan-pairs", "--no-row-cap",
             "--norm-gate", "--no-norm-gate",
-            "--sparse-apply", "--no-sparse-apply", "--sparse-apply-rows",
+            "--sparse-apply", "--no-sparse-apply", "--sparse-apply-rows", "--rec-bytes",
             "--q-shape-skip", "--no-q-shape-skip", "--q-shape-pass",
             "--q-shape-passes", "--q-shape-chunk",
             "--tuned", "--no-tuned", NULL

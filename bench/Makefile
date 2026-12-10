@@ -577,12 +577,12 @@ mkcofbatch: mkcofbatch.c $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE
 clean:
 	rm -f bench fbtest fbgen fbgen_gpu sqgentest normscan dumpcmp mkcofbatch ckpttest stoptest tunedtest slabtest multest xftest *.o *.d $(ARCH_STAMP) $(BOINC_STAMP) $(LINK_STAMP) $(GIT_STAMP) $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE_K_STAMP)
 
-.PHONY: all clean check ckptcheck stopcheck tunedcheck tunecheck mulcheck xfcheck cofcheck chunkcheck chunksimcheck fbgencheck fbgpucheck sqgencheck walkcheck slabcheck skipcheck degradecheck
+.PHONY: all clean check ckptcheck stopcheck tunedcheck tunecheck mulcheck xfcheck cofcheck gatepasscheck chunkcheck chunksimcheck fbgencheck fbgpucheck sqgencheck walkcheck slabcheck skipcheck degradecheck
 
 # `check` depended on fbtest alone, so the whole CUDA path -- kernels, the
 # cofactoriser, the pipeline -- could fail to compile while the gates reported
 # "all gates passed". Depend on `all`.
-check: all ckptcheck stopcheck tunedcheck tunecheck mulcheck xfcheck cofcheck chunksimcheck fbgencheck sqgencheck walkcheck slabcheck
+check: all ckptcheck stopcheck tunedcheck tunecheck mulcheck xfcheck cofcheck gatepasscheck chunksimcheck fbgencheck sqgencheck walkcheck slabcheck
 	./fbtest --fb1 ../oracle/c183.fb1
 
 # The cofactor products' gate (finding 153): cofac_arith.cuh's PTX mz_mul<3>
@@ -708,6 +708,11 @@ sqgencheck: sqgentest
 # change of method or a truncated parse fails here rather than in a band run.
 cofcheck: bench
 	@./cofcheck.sh
+
+# --fill-gate-passes (forced G), --fill-passes, --rec-bytes 2
+# and --no-resieve-scan against the default run, byte for byte. Needs a card.
+gatepasscheck: bench
+	@./gatepasscheck.sh
 
 # The AUTO chunk controller. NOT in `check`: it needs its own build (the valve
 # bound has to be lowered before any healthy card can reach it) and a band of

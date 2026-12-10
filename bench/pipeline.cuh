@@ -253,6 +253,12 @@ typedef struct {
     uint64_t *walk_x;
     uint32_t *survbits;
     uint8_t  *logp;             /* each entry's log, which fill writes into its bucket records */
+    /* --rec-bytes 2 (slab.h, rec16_t): the factor base as ngrp groups of entries,
+     * gk[g]..gk[g+1], each with at most 2^(16 - log_region) distinct logs; lcls[k]
+     * is entry k's index among its group's logs and glut[g << cbits | c] the log.
+     * ngrp == 0: the entries do not group (too many), 4-byte records only. */
+    uint8_t  *lcls, *glut;
+    uint32_t  ngrp, gk[REC16_MAXG + 1];
     uint32_t *sp, *srt, *sg;
     uint32_t *smag;             /* ss_first reciprocals; see ss_magic_build */
     uint16_t *slp;
@@ -349,7 +355,7 @@ static void pside_free(pside_t *S)
     cudaFree(S->rowrt);
     cudaFree(S->plat_alt); cudaFree(S->rowrt_alt); cudaFree(S->walk_spare);
     cudaFree(S->walk_x);
-    cudaFree(S->survbits); cudaFree(S->logp);
+    cudaFree(S->survbits); cudaFree(S->logp); cudaFree(S->lcls); cudaFree(S->glut);
     cudaFree(S->dss_buf);       /* sp, srt, sg, smag, slp point into it */
     cudaFree(S->d_nsurv);
     cudaFree(S->d_nproj); cudaFree(S->d_nlost);
@@ -536,6 +542,38 @@ static inline int pipe_fill_skip57(const bench_cfg_t *cfg)
     return cfg->sieve_skip == 2 && (cfg->fill_skip57 < 0 ? SLABBED : cfg->fill_skip57);
 }
 
+/* --rec-bytes 2: split the entries into groups of consecutive ones whose logs take
+ * at most 2^(16 - log_region) distinct values. Returns the group count (0: the
+ * region leaves no class bits, or more than REC16_MAXG groups are needed, so the
+ * records stay 4 bytes), fills gk[0..ng] with the group starts and, when cls and
+ * lut are not NULL, each entry's class and the groups' log tables (V per group). */
+static uint32_t pipe_rec16_group(const fb_t *fb, int log_region, uint32_t *gk,
+                                 uint8_t *cls, uint8_t *lut)
+{
+    if (log_region > 15 || log_region < 1 || !fb->n || !fb->logp) return 0;
+    const uint32_t V = 1u << (16 - log_region);
+    uint8_t loc[REC16_MAXG * 2 * 128];   /* V <= 2^15 would not fit: cap below */
+    if (V > 128u) return 0;
+    uint8_t *const t = lut ? lut : loc;
+    uint32_t ng = 1, in = 0;
+    gk[0] = 0;
+    for (uint32_t k = 0; k < fb->n; k++) {
+        const uint8_t v = fb->logp[k];
+        uint32_t c = 0;
+        while (c < in && t[(ng - 1) * V + c] != v) c++;
+        if (c == in) {
+            if (in == V) {
+                if (ng == REC16_MAXG) return 0;
+                gk[ng++] = k; in = 0; c = 0;
+            }
+            t[(ng - 1) * V + in++] = v;
+        }
+        if (cls) cls[k] = (uint8_t)c;
+    }
+    gk[ng] = fb->n;
+    return ng;
+}
+
 /* Everything that does NOT depend on the special-q: the factor base upload
  * (primes, roots, each entry's log), and the pinned staging. Hoisted out of the per-q path so a
  * band of q measures sieving rather than allocation churn. */
@@ -623,6 +661,33 @@ static int pipe_side_init(const fb_t *fb, const fb_t *fbs,
     SIDE_INIT_CK(cudaMalloc(&S->logp, (size_t)fb->n));
     SIDE_INIT_CK(cudaMemcpy(S->logp, fb->logp, (size_t)fb->n,
                             cudaMemcpyHostToDevice));
+    /* --rec-bytes 2: group the entries by their logs (monotone in the entry index
+     * for every factor base seen; a run of at most 2^cbits distinct values is a
+     * group), upload each entry's class and the groups' log tables. Falls back to
+     * ngrp == 0 (4-byte records) when the region leaves no class bits or the
+     * entries need more than REC16_MAXG groups. */
+    if (cfg->rec_bytes == 2 && cfg->log_region >= 1 && cfg->log_region <= 15) {
+        const uint32_t V = 1u << (16 - cfg->log_region);
+        uint8_t *cls = (uint8_t *)malloc(fb->n ? fb->n : 1);
+        uint8_t *lut = (uint8_t *)calloc(REC16_MAXG * (size_t)V, 1);
+        /* Fatal, not a quiet fallback: the caller sized the shared bucket array
+         * for 2-byte records from pipe_rec16_group alone, so a side left at
+         * ngrp == 0 here would write 4-byte records into a half-size array. */
+        if (!cls || !lut) {
+            fprintf(stderr, "pipe_side_init: --rec-bytes 2 host tables: out of memory\n");
+            free(cls); free(lut);
+            goto done;
+        }
+        const uint32_t ng = pipe_rec16_group(fb, cfg->log_region, S->gk, cls, lut);
+        if (ng) {
+            SIDE_INIT_CK(cudaMalloc(&S->lcls, (size_t)fb->n));
+            SIDE_INIT_CK(cudaMemcpy(S->lcls, cls, (size_t)fb->n, cudaMemcpyHostToDevice));
+            SIDE_INIT_CK(cudaMalloc(&S->glut, (size_t)ng * V));
+            SIDE_INIT_CK(cudaMemcpy(S->glut, lut, (size_t)ng * V, cudaMemcpyHostToDevice));
+            S->ngrp = ng;
+        }
+        free(cls); free(lut);
+    }
 
     /* PINNED staging for the per-q small-sieve tables, allocated ONCE. The
      * 2026-08-04 review measured pageable staging here at 6.2 ms per side for
@@ -1211,7 +1276,19 @@ typedef struct {
     int          u2;
     uint32_t     s0_grid;
     uint32_t    *s0_next;
+    /* --rec-bytes 2 (slab.h, rec16_t): 16-bit bucket records. The cursor allocation
+     * then holds REC16_MAXG rows of bstride words: row 0 is the cursors, row 1 + g
+     * the group boundaries (cursors after group g) */
+    int          r16;
+    uint32_t     bstride;
 } pbkt_t;
+
+/* Whether this side's records in this workspace are the 16-bit form. u2's
+ * pairs keep the 32-bit record: they are one 8-byte store. */
+static inline int pipe_use_r16(const pbkt_t *bk, const pside_t *S, int use_u2)
+{
+    return bk->r16 && S->ngrp && !use_u2;
+}
 
 /* Area-dependent work for one side and one slab, ISSUED but not awaited.
  * SLABBED=false compiles to the pre-slab fill and apply kernels; no walk-state
@@ -1385,9 +1462,24 @@ static int pipe_side_sieve_issue(const fb_t *fb, const bench_cfg_t *cfg,
         const int skip57 = pipe_fill_skip57<SLABBED>(cfg);
         const uint32_t rows = xmax >> cfg->logI;
         const uint32_t nband = pipe_row_bands(cfg, rows);
+        /* --rec-bytes 2: the factor base in groups of entries (slab.h, rec16_t),
+         * one pass each over the same cursors; otherwise one group, all of it,
+         * whose entries' records are the 4-byte form (or u2's pairs) */
+        const int r16 = pipe_use_r16(bk, S, use_u2);
+        const uint32_t ng = r16 ? S->ngrp : 1u;
+        const uint8_t *const lg = r16 ? S->lcls : S->logp;
+        for (uint32_t grp = 0; grp < ng; grp++) {
+        const uint32_t kg0 = r16 ? S->gk[grp] : 0u;
+        const uint32_t kg1 = r16 ? S->gk[grp + 1] : fb->n;
+        const uint32_t nr_g = kg0 < nrow ? (kg1 < nrow ? kg1 : nrow) - kg0 : 0u;  /* row-tier entries */
+        const uint32_t kw0 = kg0 > nrow ? kg0 : nrow;                              /* first walk entry */
+        const uint32_t nw_g = kg1 > kw0 ? kg1 - kw0 : 0u;
         if (pipe_fill_one_launch<SLABBED>(cfg, nrow, fb->n)) {
-            const fill_merge_grid_t g = pipe_fill_merge_grid(cfg, nrow, nband, fblocks, fthreads);
-            auto *const merged = bk->index ? k_fill_merged<true> : k_fill_merged<false>;
+            if (nr_g || nw_g) {
+            fill_merge_grid_t g = pipe_fill_merge_grid(cfg, nr_g, nband, fblocks, fthreads);
+            if (!nw_g) g.fwalk = 0;
+            auto *const merged = r16 ? (bk->index ? k_fill_merged<true, true> : k_fill_merged<false, true>)
+                                     : (bk->index ? k_fill_merged<true> : k_fill_merged<false>);
             /* --fill-passes: an ungated fill in row bands, one launch each, so
              * that only a band's append frontier is open in L2 (a gated fill
              * stores too few records for its frontier to matter) */
@@ -1399,36 +1491,35 @@ static int pipe_side_sieve_issue(const fb_t *fb, const bench_cfg_t *cfg,
                 const uint32_t r0 = (uint32_t)((uint64_t)rows * p / np);
                 const uint32_t r1 = (uint32_t)((uint64_t)rows * (p + 1) / np);
                 merged<<<g.rblocks + g.fwalk, g.bt, 0, st>>>(
-                    S->primes, S->rowrt, S->logp, S->plat, nrow, fb->n - nrow, nband, r1 - r0,
+                    S->primes + kg0, S->rowrt + kg0, lg + kg0, S->plat + kw0, nr_g, nw_g, nband, r1 - r0,
                     np > 1 ? (r1 << cfg->logI) : xmax, cfg->logI, log_region, bk->cursor,
                     bk->bucket, lay, bk->overflow,
                     cfg->sieve_skip, gate, gshift, bk->index, bk->icap, bk->index_ovf,
                     g.rblocks, g.fwalk, skip57, cgate, cshift,
-                    r0, p ? S->walk_pass : NULL, p + 1 < np ? S->walk_pass : NULL);
+                    r0, p ? S->walk_pass + (kw0 - nrow) : NULL,
+                    p + 1 < np ? S->walk_pass + (kw0 - nrow) : NULL,
+                    lg + kw0, kg0, kw0);
+            }
             }
         } else {
-            if (nrow) {
-                const uint64_t nthr = (uint64_t)((nrow + 31u) >> 5) * nband * 32u;
-                auto *const rows_kern = bk->index ? k_fill_rows<SLABBED, true>
-                                                  : k_fill_rows<SLABBED, false>;
+            if (nr_g) {
+                const uint64_t nthr = (uint64_t)((nr_g + 31u) >> 5) * nband * 32u;
+                auto *const rows_kern = r16 ? (bk->index ? k_fill_rows<SLABBED, true, true>
+                                                         : k_fill_rows<SLABBED, false, true>)
+                                            : (bk->index ? k_fill_rows<SLABBED, true>
+                                                         : k_fill_rows<SLABBED, false>);
                 rows_kern<<<(unsigned)((nthr + 255) / 256), 256, 0, st>>>(
-                    S->primes, S->rowrt, S->logp, nrow, nband, rows, cfg->logI,
+                    S->primes + kg0, S->rowrt + kg0, lg + kg0, nr_g, nband, rows, cfg->logI,
                     log_region, bk->cursor, bk->bucket, lay, bk->overflow,
                     cfg->sieve_skip, j_base, gate, gshift,
-                    bk->index, bk->icap, bk->index_ovf, skip57, cgate, cshift);
-                /* Only k_resieve_scatter reads the row tier's walk state, and only
-                 * when --resieve-rows is off; nothing else needs it. */
-                if (SLABBED && !cfg->resieve_rows)
-                    k_rows_walk_next<<<(nrow + 255) / 256, 256, 0, st>>>(
-                        S->primes, S->rowrt, nrow, j_base + rows, cfg->logI,
-                        S->walk_cur, S->walk_next);
+                    bk->index, bk->icap, bk->index_ovf, skip57, cgate, cshift, kg0);
             }
             /* The rest by pointer offset: k_fill_atomic indexes every per-entry
              * array by the same k. On slabbed gated side-0 fills with --fill-s0-dyn
              * and unbounded index, run k_fill_s0_dyn (1-wave confined dynamic grid
              * that leaves 512 threads + 24K regs + 100 KB SMEM/SM for concurrent
              * stream-0 TD, with optional interleaved uint2 output). */
-            if (fb->n > nrow) {
+            if (nw_g) {
                 if constexpr (SLABBED) {
                     if (use_s0_dyn) {
                         /* --fill-gate-passes G: G position bands, one launch each,
@@ -1438,7 +1529,8 @@ static int pipe_side_sieve_issue(const fb_t *fb, const bench_cfg_t *cfg,
                         const uint32_t np = (cfg->fill_gate_passes > 1 &&
                                              nregion >= (uint32_t)cfg->fill_gate_passes)
                                             ? (uint32_t)cfg->fill_gate_passes : 1u;
-                        const uint32_t e0 = nrow, e1 = fb->n;
+                        /* --rec-bytes 2: only this group's entries [kw0, kg1) */
+                        const uint32_t e0 = kw0, e1 = kg1;
                         for (uint32_t p = 0; p < np; p++) {
                             const uint32_t last = p + 1 == np;
                             const uint32_t xend = (uint32_t)(((uint64_t)nregion * (p + 1) / np)
@@ -1449,16 +1541,18 @@ static int pipe_side_sieve_issue(const fb_t *fb, const bench_cfg_t *cfg,
                             SLAB_CK(cudaMemsetAsync(bk->s0_next, 0, 4, st));
                             if (use_u2) {
                                 k_fill_s0_dyn<true, true><<<bk->s0_grid, FILL_S0_THREADS, 0, st>>>(
-                                    S->plat + e0, S->logp + e0, e1 - e0, xe, cfg->logI,
+                                    S->plat + e0, lg + e0, e1 - e0, xe, cfg->logI,
                                     log_region, bk->cursor, bk->bucket, (uint2 *)bk->index, lay,
                                     bk->overflow, wc, S->walk_next + e0,
                                     cfg->sieve_skip, j_base, gate, gshift, NULL, e0,
                                     skip57, bk->s0_next, cgate, cshift, xs);
                             } else {
-                                auto *const s0_kern = bk->index ? k_fill_s0_dyn<true, false>
-                                                                : k_fill_s0_dyn<false, false>;
+                                auto *const s0_kern = r16 ? (bk->index ? k_fill_s0_dyn<true, false, true>
+                                                                       : k_fill_s0_dyn<false, false, true>)
+                                                          : (bk->index ? k_fill_s0_dyn<true, false>
+                                                                       : k_fill_s0_dyn<false, false>);
                                 s0_kern<<<bk->s0_grid, FILL_S0_THREADS, 0, st>>>(
-                                    S->plat + e0, S->logp + e0, e1 - e0, xe, cfg->logI,
+                                    S->plat + e0, lg + e0, e1 - e0, xe, cfg->logI,
                                     log_region, bk->cursor, bk->bucket, NULL, lay,
                                     bk->overflow, wc, S->walk_next + e0,
                                     cfg->sieve_skip, j_base, gate, gshift, bk->index, e0,
@@ -1466,8 +1560,10 @@ static int pipe_side_sieve_issue(const fb_t *fb, const bench_cfg_t *cfg,
                             }
                         }
                     } else {
-                        auto *const fill_kern = bk->index ? k_fill_atomic<4, true, true>
-                                                          : k_fill_atomic<4, true, false>;
+                        auto *const fill_kern = r16 ? (bk->index ? k_fill_atomic<2, true, true, true>
+                                                                 : k_fill_atomic<2, true, false, true>)
+                                                    : (bk->index ? k_fill_atomic<4, true, true>
+                                                                 : k_fill_atomic<4, true, false>);
                         /* --fill-passes P: the slab's regions in P consecutive
                          * bands, one launch each, so that only a band's append
                          * frontier is open in L2 at a time. Pass p resumes the
@@ -1481,17 +1577,19 @@ static int pipe_side_sieve_issue(const fb_t *fb, const bench_cfg_t *cfg,
                             const uint32_t xend = (uint32_t)(((uint64_t)nregion * (p + 1) / np)
                                                              << log_region);
                             fill_kern<<<fblocks, fthreads, 0, st>>>(
-                                S->plat + nrow, S->logp + nrow, fb->n - nrow, xend, cfg->logI,
+                                S->plat + kw0, lg + kw0, nw_g, xend, cfg->logI,
                                 log_region, bk->cursor, bk->bucket, lay, bk->overflow,
-                                (p ? S->walk_next : S->walk_cur) + nrow, S->walk_next + nrow,
+                                (p ? S->walk_next : S->walk_cur) + kw0, S->walk_next + kw0,
                                 cfg->sieve_skip, j_base, gate, gshift,
-                                bk->index, bk->icap, nrow, bk->index_ovf, skip57, cgate, cshift,
+                                bk->index, bk->icap, kw0, bk->index_ovf, skip57, cgate, cshift,
                                 p + 1 == np ? xmax : 0u);
                         }
                     }
                 } else {
-                    auto *const fill_kern = bk->index ? k_fill_atomic<4, false, true>
-                                                      : k_fill_atomic<4, false, false>;
+                    auto *const fill_kern = r16 ? (bk->index ? k_fill_atomic<2, false, true, true>
+                                                               : k_fill_atomic<2, false, false, true>)
+                                                : (bk->index ? k_fill_atomic<4, false, true>
+                                                             : k_fill_atomic<4, false, false>);
                     /* --fill-gate-passes on the unmerged one-slab walk: bands
                      * through S->walk_pass (absolute positions) */
                     const uint32_t np = (gate_bits && S->walk_pass &&
@@ -1502,17 +1600,29 @@ static int pipe_side_sieve_issue(const fb_t *fb, const bench_cfg_t *cfg,
                         const uint32_t xend = p + 1 == np ? xmax
                             : (uint32_t)(((uint64_t)nregion * (p + 1) / np) << log_region);
                         fill_kern<<<fblocks, fthreads, 0, st>>>(
-                            S->plat + nrow, S->logp + nrow, fb->n - nrow, xend, cfg->logI,
+                            S->plat + kw0, lg + kw0, nw_g, xend, cfg->logI,
                             log_region, bk->cursor, bk->bucket, lay, bk->overflow,
-                            p ? S->walk_pass + nrow : NULL,
-                            p + 1 < np ? S->walk_pass + nrow : NULL,
+                            p ? S->walk_pass + kw0 : NULL,
+                            p + 1 < np ? S->walk_pass + kw0 : NULL,
                             cfg->sieve_skip, j_base, gate, gshift,
-                            bk->index, bk->icap, nrow, bk->index_ovf, skip57, cgate, cshift,
+                            bk->index, bk->icap, kw0, bk->index_ovf, skip57, cgate, cshift,
                             UINT32_MAX);
                     }
                 }
             }
         }
+        /* the cursors after this group's pass: where its records end in every region */
+        if (r16 && grp + 1 < ng)
+            SLAB_CK(cudaMemcpyAsync(bk->cursor + (size_t)(1 + grp) * bk->bstride, bk->cursor,
+                                    (size_t)nregion * 4, cudaMemcpyDeviceToDevice, st));
+        }
+        /* Only k_resieve_scatter reads the row tier's walk state, and only
+         * when --resieve-rows is off; nothing else needs it. */
+        if (SLABBED && nrow && !cfg->resieve_rows &&
+            !pipe_fill_one_launch<SLABBED>(cfg, nrow, fb->n))
+            k_rows_walk_next<<<(nrow + 255) / 256, 256, 0, st>>>(
+                S->primes, S->rowrt, nrow, j_base + rows, cfg->logI,
+                S->walk_cur, S->walk_next);
     }
     if (!do_apply) {
         SLAB_CK(cudaEventRecord(part->t1, st));
@@ -1583,6 +1693,10 @@ apply:
         const uint32_t *const app_bkt = use_u2
             ? (const uint32_t *)bk->index : (const uint32_t *)bk->bucket;
         const int rec_shift = use_u2 ? 1 : 0;
+        rec16_t rd = {};
+        if (pipe_use_r16(bk, S, use_u2)) {
+            rd.bnd = bk->cursor + bk->bstride; rd.lut = S->glut; rd.stride = bk->bstride; rd.ngrp = S->ngrp;
+        }
         if (sp_mode) {
             const uint32_t nrows = (uint32_t)sp_mode;
             SLAB_CK(cudaMemsetAsync(S->d_novf, 0, 4, st));
@@ -1594,7 +1708,7 @@ apply:
                 S->sp, S->srt, S->sg, S->slp, S->spk,
                 S->nsmall, S->nblk, S->nwrp, S->nsplit,
                 S->survbits, cfg->not_both_even, cfg->sieve_skip,
-                j_base, ngate, S->d_novf, S->d_ovf_rows, rec_shift);
+                j_base, ngate, S->d_novf, S->d_ovf_rows, rec_shift, rd);
             const uint32_t ovf_grid = (nregion < 1024u) ? nregion : 1024u;
             auto *const ovf_kern = pipe_apply_ovf_kern<SLABBED>(tail);
             ovf_kern<<<ovf_grid, 512, S->apply_smem, st>>>(
@@ -1605,7 +1719,7 @@ apply:
                 S->sp, S->srt, S->sg, S->slp, S->spk,
                 S->nsmall, S->nblk, S->nwrp, S->nsplit, S->nfold, S->ntab,
                 S->survbits, cfg->not_both_even, cfg->sieve_skip,
-                j_base, ngate, rec_shift);
+                j_base, ngate, rec_shift, rd);
         } else {
             const int use_interp = (side == 1 && ngate == NULL &&
                                     cfg->norm_mode == NORM_INTERP &&
@@ -1620,7 +1734,7 @@ apply:
                 S->sp, S->srt, S->sg, S->slp, S->spk,
                 S->nsmall, S->nblk, S->nwrp, S->nsplit, S->nfold, S->ntab,
                 0xFFFFFFFFu, NULL, S->survbits, cfg->not_both_even, cfg->sieve_skip,
-                j_base, ngate, rec_shift);
+                j_base, ngate, rec_shift, rd);
         }
     }
     SLAB_CK(cudaEventRecord(S->ev[3], st));
@@ -3204,7 +3318,11 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
     cofq_t Q; cofq_out_t QO;
     uint8_t *d_bucket = NULL;
     double vram_prev = 0;
-    size_t need = 0;
+    size_t need = 0, need_idx = 0;
+    int r16 = 0;                   /* --rec-bytes 2 in force */
+    uint32_t rec16_ng1 = 0, rec16_ng0 = 0;
+    uint32_t rbytes = 4;           /* bucket record bytes */
+    size_t curbytes = 0;           /* a cursor array: with --rec-bytes 2 also the group boundaries */
     uint32_t *d_cursor = NULL, *d_overflow = NULL, *d_two = NULL;
     /* --fill-gate with --fill-gate-shift > 0: side 1's folded bitmap */
     uint32_t *d_gate = NULL, *d_gate_c = NULL;
@@ -3519,11 +3637,28 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         else
             snprintf(capdesc, sizeof capdesc, "%u records each (uniform%s)",
                      cmax, cfg->row_cap ? "" : ", --no-row-cap");
-        need = (size_t)bklay_slots_max(lay, nregion_alloc) * 4;
+        {
+            uint32_t gk_t[REC16_MAXG + 1];
+            if (cfg->rec_bytes == 2) {
+                rec16_ng1 = pipe_rec16_group(fb1, cfg->log_region, gk_t, NULL, NULL);
+                rec16_ng0 = pipe_rec16_group(fb0, cfg->log_region, gk_t, NULL, NULL);
+            }
+            r16 = rec16_ng1 && rec16_ng0;
+            if (cfg->rec_bytes == 2 && !r16)
+                printf("  --rec-bytes 2: not possible here (region %d, or the logs need more"
+                       " than %d groups), 4-byte records\n", cfg->log_region, REC16_MAXG);
+        }
+        rbytes = r16 ? 2u : 4u;
+        need_idx = (size_t)bklay_slots_max(lay, nregion_alloc) * 4;
+        need = need_idx / 4 * rbytes;
         PIPE_CK(cudaMemGetInfo(&freeB, &totalB));
-        printf("  bucket array %u regions, %s, 4 B = %.2f GB, shared by both"
-               " sides (%.2f GB free)\n", nregion_alloc, capdesc,
+        printf("  bucket array %u regions, %s, %u B = %.2f GB, shared by both"
+               " sides (%.2f GB free)\n", nregion_alloc, capdesc, rbytes,
                need / 1073741824.0, freeB / 1073741824.0);
+        if (r16)
+            printf("  --rec-bytes 2: 16-bit records {offset, class}, the log from a table per fill"
+                   " group of the factor base (side 1: %u groups, side 0: %u)\n",
+                   rec16_ng1, rec16_ng0);
         runlog_note("bucket", "%u regions, %s, %.2f GB", nregion_alloc,
                     capdesc, need / 1073741824.0);
         if (need + PIPE_VRAM_MARGIN > freeB) {
@@ -3541,7 +3676,8 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
      * nothing else in the run says. degradecheck.sh reads it from here to tell
      * "this build cannot trigger the ceiling" apart from "the ceiling broke". */
     printf("  large-prime list %d records per survivor (PIPE_K)\n", PIPE_K);
-    PIPE_CK(cudaMalloc(&d_cursor, (size_t)nregion_alloc * 4));
+    curbytes = (size_t)nregion_alloc * 4 * (r16 ? REC16_MAXG : 1);
+    PIPE_CK(cudaMalloc(&d_cursor, curbytes));
     PIPE_CK(cudaMalloc(&d_overflow, 4));
 
     /* ---- one-time setup, hoisted out of the q loop ---- */
@@ -3581,6 +3717,15 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         pipe_side_init<SLABBED>(fb0, fbs0, cfg, bound0, xmax_alloc,
                                 optin_smem_limit, &S0))
         { rc = -1; goto done; }
+    /* The bucket array was sized from rec16_ng1/rec16_ng0 before the sides
+     * existed; pipe_use_r16 decides per side from S->ngrp. They must agree, or
+     * a side would store 4-byte records into a 2-byte-record array. */
+    if (r16 && (S1.ngrp != rec16_ng1 || S0.ngrp != rec16_ng0)) {
+        fprintf(stderr, "  pipeline: --rec-bytes 2 groups disagree (side 1 %u vs %u,"
+                " side 0 %u vs %u)\n", S1.ngrp, rec16_ng1, S0.ngrp, rec16_ng0);
+        rc = -1;
+        goto done;
+    }
     {
         const size_t apply_smem =
             S1.apply_smem > S0.apply_smem ? S1.apply_smem : S0.apply_smem;
@@ -3743,7 +3888,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
          * refuses cleanly instead of dying at the next cudaMalloc, and a
          * check that does not count what the next four lines allocate is
          * the same bug in miniature. */
-        const size_t need2 = need + (size_t)nregion_alloc * 4 + 4;
+        const size_t need2 = need + curbytes + 4;
         size_t f2 = 0, t2 = 0;
         PIPE_CK(cudaMemGetInfo(&f2, &t2));
         if (need2 + PIPE_VRAM_MARGIN > f2) {
@@ -3757,7 +3902,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
             goto done;
         }
         PIPE_CK(cudaMalloc(&d_bucket_c, need));
-        PIPE_CK(cudaMalloc(&d_cursor_c, (size_t)nregion_alloc * 4));
+        PIPE_CK(cudaMalloc(&d_cursor_c, curbytes));
         PIPE_CK(cudaMalloc(&d_overflow_c, 4));
         PIPE_CK(cudaStreamCreate(&st_side[0]));
         PIPE_CK(cudaStreamCreate(&st_side[1]));
@@ -3870,7 +4015,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
     if (cfg->fill_ahead) {
         char why[160] = "";
         /* the second bucket array, and a third transform set per side */
-        size_t extra = need + (size_t)nregion_alloc * 4 + 4;
+        size_t extra = need + curbytes + 4;
         for (int side = 0; side < 2; side++) {
             const pside_t *S = side ? &S1 : &S0;
             extra += (size_t)S->nfb * sizeof(plat_t) + (size_t)S->nrow_fill * 4;
@@ -3888,7 +4033,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         }
         if (!why[0]) {
             cudaError_t e = cudaMalloc(&d_bucket_fa, need);
-            if (e == cudaSuccess) e = cudaMalloc(&d_cursor_fa, (size_t)nregion_alloc * 4);
+            if (e == cudaSuccess) e = cudaMalloc(&d_cursor_fa, curbytes);
             if (e == cudaSuccess) e = cudaMalloc(&d_overflow_fa, 4);
             if (e == cudaSuccess) e = cudaStreamCreateWithFlags(&st_fa, cudaStreamNonBlocking);
             if (e == cudaSuccess) {
@@ -3999,13 +4144,13 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         char why[160] = "";
         rs_icap = cfg->resieve_scan_cap ? cfg->resieve_scan_cap : UINT32_MAX;
         rs_pcap = cfg->resieve_scan_pairs ? cfg->resieve_scan_pairs : PIPE_RS_PAIRS_INIT;
-        size_t ineed = need;
+        size_t ineed = need_idx;
         const size_t pneed = (size_t)rs_pcap * 8 + 8;
         const int can_s0_u2 = SLABBED && cfg->fill_s0_dyn && rs_icap == UINT32_MAX &&
                               S0.nrow_fill == 0 && s0_grid != 0 && d_s0_next != NULL;
         const size_t u2_slack = 16u * 1024u * 1024u;
         const size_t u2_reserve = (SLABBED && cfg->slab_fill_ahead > 0 && qpipe && !fa)
-            ? (need + (size_t)nregion_alloc * 4 + 4 + (size_t)S1.nfb * sizeof(uint64_t) +
+            ? (need + curbytes + 4 + (size_t)S1.nfb * sizeof(uint64_t) +
                u2_slack + 2 * (size_t)PIPE_VRAM_MARGIN)
             : (2 * (size_t)PIPE_VRAM_MARGIN);
         if (concurrent || !cfg->fill_gate) {
@@ -4013,9 +4158,9 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         } else {
             size_t f4 = 0, t4 = 0;
             PIPE_CK(cudaMemGetInfo(&f4, &t4));
-            if (can_s0_u2 && 2 * need + pneed + u2_reserve <= f4) {
+            if (can_s0_u2 && 2 * need_idx + pneed + u2_reserve <= f4) {
                 rs_u2 = 1;
-                ineed = 2 * need;
+                ineed = 2 * need_idx;
             } else if (ineed + pneed + PIPE_VRAM_MARGIN > f4) {
                 snprintf(why, sizeof why, "it needs %.2f GB more and %.2f GB"
                          " is free", (ineed + pneed) / 1073741824.0,
@@ -4043,7 +4188,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                 if (escan0) { cudaEventDestroy(escan0); escan0 = NULL; }
                 if (!rs_u2) break;
                 rs_u2 = 0;
-                ineed = need;
+                ineed = need_idx;
             }
             if (e != cudaSuccess)
                 snprintf(why, sizeof why, "allocating it failed (%s)",
@@ -4086,7 +4231,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
      * --slab-fill-blocks overrides. */
     if (cfg->slab_fill_ahead > 0) {
         char why[160] = "";
-        const size_t extra = need + (size_t)nregion_alloc * 4 + 4 +
+        const size_t extra = need + curbytes + 4 +
                              (size_t)S1.nfb * sizeof(uint64_t);
         int sdev = 0, nsm = 0;
         if (!SLABBED) {
@@ -4115,7 +4260,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
             /* as for --q-pipeline: a failure after the check passed falls
              * back instead of failing the band */
             cudaError_t e = cudaMalloc(&d_bucket_fa, need);
-            if (e == cudaSuccess) e = cudaMalloc(&d_cursor_fa, (size_t)nregion_alloc * 4);
+            if (e == cudaSuccess) e = cudaMalloc(&d_cursor_fa, curbytes);
             if (e == cudaSuccess) e = cudaMalloc(&d_overflow_fa, 4);
             if (e == cudaSuccess)
                 e = cudaMalloc(&S1.walk_x, (size_t)S1.nfb * sizeof(uint64_t));
@@ -4341,6 +4486,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
     bk1.overflow = d_overflow; bk1.lay = lay;
     bk1.index = bk1.index_ovf = NULL; bk1.icap = 0;
     bk1.u2 = 0; bk1.s0_grid = 0; bk1.s0_next = NULL;
+    bk1.r16 = r16; bk1.bstride = nregion_alloc;
     bk1.stream = concurrent ? st_side[1] : 0;
     if (concurrent) {
         bk0.bucket = d_bucket_c; bk0.cursor = d_cursor_c;
@@ -4348,6 +4494,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         bk0.stream = st_side[0];
         bk0.index = bk0.index_ovf = NULL; bk0.icap = 0;
         bk0.u2 = 0; bk0.s0_grid = 0; bk0.s0_next = NULL;
+        bk0.r16 = r16; bk0.bstride = nregion_alloc;
     } else {
         bk0 = bk1;
         /* Redundant today -- bk1.stream is provably 0 on this branch -- and
@@ -5868,7 +6015,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                         bklay_at(bk0.lay, SLABBED ? j_base : 0u), d_ridx,
                         bk0.icap, cfg->log_region,
                         d_two, S0.primes, rp_x, rp_p,
-                        rs_pcap, d_rsc);
+                        rs_pcap, d_rsc, pipe_use_r16(&bk0, &S0, 0));
                 }
                 PIPE_CK(cudaEventRecord(escan, srs));
                 PIPE_CK(cudaMemcpyAsync(C.h_rb->rscan, d_rsc, 8,

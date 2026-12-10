@@ -362,5 +362,24 @@ static inline bklay_t bklay_make(uint32_t cap, int on, int sieve_skip,
     return L;
 }
 
+/* ---- --rec-bytes 2: 16-bit bucket records ----
+ *
+ * A 2-byte record is {offset in the region (log_region bits), class index
+ * (16 - log_region bits)}. The prime's log is not in the record: the fill runs
+ * the factor base in GROUPS of consecutive entries whose logs take at most
+ * 2^(16 - log_region) distinct values (the logs are monotone in the entry
+ * index, so a group is a run), one launch per group, all appending to the same
+ * per-region cursor. After group g the cursor is copied to bnd[g * stride + b],
+ * so region b's records of group g are slots [bnd[(g-1)*stride+b], bnd[g*stride+b])
+ * (the last group ends at the cursor) and their log is lut[g * 2^cbits + class].
+ * Same records, same values added; only the log's source differs. */
+#define REC16_MAXG 16
+typedef struct {
+    const uint32_t *bnd;   /* NULL: records are the 4-byte {offset, log << 16} form */
+    const uint8_t  *lut;   /* ngrp * 2^cbits log values */
+    uint32_t stride;       /* regions per boundary row (the slab's nregion_alloc) */
+    uint32_t ngrp;
+} rec16_t;
+
 #undef SLAB_HD
 #endif

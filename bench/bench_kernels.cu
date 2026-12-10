@@ -214,8 +214,11 @@ __device__ __forceinline__ void fill_store_index(uint32_t *__restrict index,
 
 /* One atomicAdd per record into a 2^log_nbuckets-way split. This is the
  * baseline the design doc says to beat. One thread's share, the entries kk0,
- * kk0 + stride, ...: k_fill_atomic and k_fill_merged differ only in those. */
-template <int RECBYTES, bool SLABBED, bool INDEX>
+ * kk0 + stride, ...: k_fill_atomic and k_fill_merged differ only in those.
+ * walk_cur and walk_next are NOT __restrict here, nor in k_fill_atomic,
+ * k_fill_merged and k_fill_s0_dyn: a middle --fill-passes/--fill-gate-passes
+ * band passes the same walk_pass array as both. */
+template <int RECBYTES, bool SLABBED, bool INDEX, bool R16 = false>
 __device__ __forceinline__ void fill_walk_thread(uint64_t kk0, uint64_t stride,
                                                  const plat_t *__restrict plat,
                                                  const uint8_t *__restrict logp,
@@ -224,8 +227,8 @@ __device__ __forceinline__ void fill_walk_thread(uint64_t kk0, uint64_t stride,
                                                  uint32_t *__restrict cursor,
                                                  uint8_t *__restrict out, bklay_t lay,
                                                  uint32_t *__restrict overflow,
-                                                 const uint64_t *__restrict walk_cur,
-                                                 uint64_t *__restrict walk_next,
+                                                 const uint64_t *walk_cur,
+                                                 uint64_t *walk_next,
                                                  int sieve_skip, uint32_t j_base,
                                                  const uint32_t *__restrict gate,
                                                  int gate_shift,
@@ -310,7 +313,11 @@ __device__ __forceinline__ void fill_walk_thread(uint64_t kk0, uint64_t stride,
             const uint32_t slot = atomicAdd(&cursor[b], 1u);
             if (slot >= capb) { atomicAdd(overflow, 1u); continue; }
             const size_t at = (size_t)(base + slot) * RECBYTES;
-            if (RECBYTES == 2) {
+            if constexpr (R16) {
+                /* --rec-bytes 2 (slab.h, rec16_t): sl is the entry's class index in
+                 * its fill group, not its log */
+                *(uint16_t *)(out + at) = (uint16_t)((xl & offmask) | (sl << log_region));
+            } else if (RECBYTES == 2) {
                 *(uint16_t *)(out + at) = (uint16_t)(xl & offmask);
             } else if (RECBYTES == 4) {
                 *(uint32_t *)(out + at) = (xl & offmask) | (sl << 16);
@@ -327,7 +334,7 @@ __device__ __forceinline__ void fill_walk_thread(uint64_t kk0, uint64_t stride,
     }
 }
 
-template <int RECBYTES, bool SLABBED = false, bool INDEX = false>
+template <int RECBYTES, bool SLABBED = false, bool INDEX = false, bool R16 = false>
 __global__ void k_fill_atomic(const plat_t *__restrict plat,
                               const uint8_t *__restrict logp,
                               uint32_t n, uint32_t xmax, int logI,
@@ -335,8 +342,8 @@ __global__ void k_fill_atomic(const plat_t *__restrict plat,
                               uint32_t *__restrict cursor,
                               uint8_t *__restrict out, bklay_t lay,
                               uint32_t *__restrict overflow,
-                              const uint64_t *__restrict walk_cur,
-                              uint64_t *__restrict walk_next,
+                              const uint64_t *walk_cur,
+                              uint64_t *walk_next,
                               int sieve_skip, uint32_t j_base,
                               const uint32_t *__restrict gate = nullptr,
                               int gate_shift = 0,
@@ -350,7 +357,7 @@ __global__ void k_fill_atomic(const plat_t *__restrict plat,
 {
     /* xsub: what the stored continuation subtracts; UINT32_MAX = xmax (one
      * pass over the slab). */
-    fill_walk_thread<RECBYTES, SLABBED, INDEX>(bench_grid_thread_x(), bench_grid_stride_x(),
+    fill_walk_thread<RECBYTES, SLABBED, INDEX, R16>(bench_grid_thread_x(), bench_grid_stride_x(),
                                                plat, logp, n, xmax, logI, log_region,
                                                cursor, out, lay, overflow, walk_cur, walk_next,
                                                sieve_skip, j_base, gate, gate_shift,
@@ -407,7 +414,7 @@ __device__ __forceinline__ bool fill_s0_skip_gm(uint32_t xl, uint32_t Imask, int
     return false;
 }
 
-template <bool INDEX, bool U2>
+template <bool INDEX, bool U2, bool R16 = false>
 __device__ __forceinline__ void fill_s0_emit(uint32_t xl, uint32_t k, uint32_t sl,
                                              int log_region, uint32_t offmask,
                                              uint32_t *__restrict cursor,
@@ -424,6 +431,11 @@ __device__ __forceinline__ void fill_s0_emit(uint32_t xl, uint32_t k, uint32_t s
     const uint32_t base = bklay_base(lay, b, &capb);
     if (slot >= capb) { atomicAdd(overflow, 1u); return; }
     const uint32_t at = base + slot;
+    if constexpr (R16) {
+        ((uint16_t *)out32)[at] = (uint16_t)((xl & offmask) | (sl << log_region));
+        if constexpr (INDEX) index[at] = ibase + k;
+        return;
+    }
     const uint32_t rec = (xl & offmask) | (sl << 16);
     if constexpr (U2) {
         out_u2[at] = make_uint2(rec, ibase + k);
@@ -433,7 +445,7 @@ __device__ __forceinline__ void fill_s0_emit(uint32_t xl, uint32_t k, uint32_t s
     }
 }
 
-template <bool INDEX, bool U2>
+template <bool INDEX, bool U2, bool R16 = false>
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
 __global__ __launch_bounds__(FILL_S0_THREADS, 8)
 #else
@@ -448,8 +460,8 @@ void k_fill_s0_dyn(const plat_t *__restrict plat,
                    uint2 *__restrict out_u2,
                    bklay_t lay,
                    uint32_t *__restrict overflow,
-                   const uint64_t *__restrict walk_cur,
-                   uint64_t *__restrict walk_next,
+                   const uint64_t *walk_cur,
+                   uint64_t *walk_next,
                    int sieve_skip, uint32_t j_base,
                    const uint32_t *__restrict gate,
                    int gate_shift,
@@ -465,6 +477,7 @@ void k_fill_s0_dyn(const plat_t *__restrict plat,
      * xsub: what the stored continuation subtracts (xmax in the last pass,
      * 0 in an early --fill-gate-passes band, which keeps x absolute). */
     static_assert(!U2 || INDEX, "interleaved uint2 requires INDEX");
+    static_assert(!(U2 && R16), "16-bit records are the non-interleaved form");
     const uint32_t Imask = (1u << logI) - 1u;
     const uint32_t offmask = (1u << log_region) - 1u;
     const uint32_t half = 1u << (logI - 1);
@@ -546,7 +559,7 @@ void k_fill_s0_dyn(const plat_t *__restrict plat,
                 #pragma unroll
                 for (int u = 0; u < 4; u++) {
                     if (gw[u]) {
-                        fill_s0_emit<INDEX, U2>(xs[u], k, sl, log_region, offmask,
+                        fill_s0_emit<INDEX, U2, R16>(xs[u], k, sl, log_region, offmask,
                             cursor, out32, out_u2, lay, overflow, index, ibase);
                     }
                 }
@@ -589,7 +602,7 @@ void k_fill_s0_dyn(const plat_t *__restrict plat,
  * supplies the cursor. j_base counts only under SLABBED, as in pos_row. One
  * warp's share, the warp'th (moduli, band); k_fill_rows and k_fill_merged
  * differ only in how a warp finds that number. */
-template <bool SLABBED, bool INDEX>
+template <bool SLABBED, bool INDEX, bool R16 = false>
 __device__ __forceinline__ void fill_rows_warp(uint64_t warp,
                                                const uint32_t *__restrict primes,
                                                const uint32_t *__restrict rts,
@@ -607,9 +620,12 @@ __device__ __forceinline__ void fill_rows_warp(uint64_t warp,
                                                int skip57,
                                                const uint32_t *__restrict cgate,
                                                int cgate_shift,
-                                               uint32_t roff = 0u)
+                                               uint32_t roff = 0u,
+                                               uint32_t kbase = 0u)
 {
     /* rows: this launch's rows, from slab row roff (one-slab --fill-passes) */
+    /* kbase: the factor-base index of entry 0 here (--rec-bytes 2 launches one
+     * group's entries at a time; the arrays are passed offset by it) */
     const uint32_t I = 1u << logI;
     const uint32_t offmask = (1u << log_region) - 1;
     const uint32_t jb = SLABBED ? j_base : 0u;
@@ -665,17 +681,21 @@ __device__ __forceinline__ void fill_rows_warp(uint64_t warp,
             const uint32_t base = bklay_base(lay, b, &capb);
             if (slot >= capb) atomicAdd(overflow, 1u);
             else {
-                *(uint32_t *)(out + (size_t)(base + slot) * 4) =
-                    (xl & offmask) | (sl << 16);
+                if constexpr (R16)
+                    *(uint16_t *)(out + (size_t)(base + slot) * 2) =
+                        (uint16_t)((xl & offmask) | (sl << log_region));
+                else
+                    *(uint32_t *)(out + (size_t)(base + slot) * 4) =
+                        (xl & offmask) | (sl << 16);
                 /* the row tier is the factor base's first n entries */
-                if constexpr (INDEX) fill_store_index(index, icap, index_ovf, base + slot, slot, k);
+                if constexpr (INDEX) fill_store_index(index, icap, index_ovf, base + slot, slot, kbase + k);
             }
         }
         if (active) { off += rt; if (off >= q) off -= q; }
     }
 }
 
-template <bool SLABBED, bool INDEX = false>
+template <bool SLABBED, bool INDEX = false, bool R16 = false>
 __global__ void k_fill_rows(const uint32_t *__restrict primes,
                             const uint32_t *__restrict rts,
                             const uint8_t *__restrict logp,
@@ -691,13 +711,13 @@ __global__ void k_fill_rows(const uint32_t *__restrict primes,
                             uint32_t *__restrict index_ovf = nullptr,
                             int skip57 = 0,
                             const uint32_t *__restrict cgate = nullptr,
-                            int cgate_shift = 0)
+                            int cgate_shift = 0, uint32_t kbase = 0u)
 {
-    fill_rows_warp<SLABBED, INDEX>(((uint64_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5,
+    fill_rows_warp<SLABBED, INDEX, R16>(((uint64_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5,
                                    primes, rts, logp, n, nbands, rows, logI, log_region,
                                    cursor, out, lay, overflow, sieve_skip, j_base,
                                    gate, gate_shift, index, icap, index_ovf, skip57,
-                                   cgate, cgate_shift);
+                                   cgate, cgate_shift, 0u, kbase);
 }
 
 /* --fill-merge (finding 150): the row tier and the walk as one launch, for a
@@ -712,7 +732,7 @@ __global__ void k_fill_rows(const uint32_t *__restrict primes,
  * the last row block never ran (finding 148). Blocks hold whole warps, so a
  * row warp's ballot stays legal. nrow entries go to the row tier and nwalk to the
  * walk. */
-template <bool INDEX>
+template <bool INDEX, bool R16 = false>
 __global__ void k_fill_merged(const uint32_t *__restrict primes,
                               const uint32_t *__restrict rts,
                               const uint8_t *__restrict logp,
@@ -728,9 +748,14 @@ __global__ void k_fill_merged(const uint32_t *__restrict primes,
                               uint32_t *__restrict index_ovf,
                               uint32_t rblocks, uint32_t nwalkblk, int skip57,
                               const uint32_t *__restrict cgate, int cgate_shift,
-                              uint32_t roff, const uint64_t *__restrict walk_cur,
-                              uint64_t *__restrict walk_next)
+                              uint32_t roff, const uint64_t *walk_cur,
+                              uint64_t *walk_next,
+                              const uint8_t *__restrict logp_w,
+                              uint32_t kb_row, uint32_t kb_walk)
 {
+    /* plat and logp_w are the walk part's own bases (entry nrow's, or a --rec-bytes 2
+     * group's first walk entry); kb_row and kb_walk the factor-base index of the
+     * first row-tier and the first walk entry, which INDEX stores. */
     /* --fill-passes on a one-slab plan: this launch covers rows [roff,
      * roff + rows) and positions below xmax; the walk resumes from walk_cur
      * (NULL: the first lattice point) and leaves its position in walk_next
@@ -738,18 +763,18 @@ __global__ void k_fill_merged(const uint32_t *__restrict primes,
     const uint64_t i = blockIdx.x, nblk = (uint64_t)rblocks + nwalkblk;
     const uint64_t rb = i * rblocks / nblk, ra = (i + 1) * rblocks / nblk;
     if (ra != rb) {
-        fill_rows_warp<false, INDEX>(rb * (blockDim.x >> 5) + (threadIdx.x >> 5),
+        fill_rows_warp<false, INDEX, R16>(rb * (blockDim.x >> 5) + (threadIdx.x >> 5),
                                      primes, rts, logp, nrow, nbands, rows, logI, log_region,
                                      cursor, out, lay, overflow, sieve_skip, 0u,
                                      gate, gate_shift, index, icap, index_ovf, skip57,
-                                     cgate, cgate_shift, roff);
+                                     cgate, cgate_shift, roff, kb_row);
     } else {
-        fill_walk_thread<4, false, INDEX>((i - rb) * blockDim.x + threadIdx.x,
+        fill_walk_thread<R16 ? 2 : 4, false, INDEX, R16>((i - rb) * blockDim.x + threadIdx.x,
                                           bench_grid_product_u64(nwalkblk, blockDim.x),
-                                          plat + nrow, logp + nrow, nwalk, xmax, logI, log_region,
+                                          plat, logp_w, nwalk, xmax, logI, log_region,
                                           cursor, out, lay, overflow, walk_cur, walk_next,
                                           sieve_skip, 0u, gate, gate_shift,
-                                          index, icap, nrow, index_ovf, skip57,
+                                          index, icap, kb_walk, index_ovf, skip57,
                                           cgate, cgate_shift, xmax);
     }
 }
@@ -1520,6 +1545,31 @@ __device__ __forceinline__ void apply_eval_norm(const norm_t &N, int32_t ii, uin
 /* A polynomial degree as a type, for k_apply's init (finding 144). */
 template <int D> struct deg_c { static constexpr int value = D; };
 
+/* --rec-bytes 2: region b's group boundaries (slab.h, rec16_t), clamped to n, for
+ * up to R16_FLAT_G groups; bd[t] is where group t + 1 starts, UINT32_MAX past the
+ * last. A record's group is the number of boundaries at or below its slot, so the
+ * scan is one flat loop instead of one loop per group (whose last iteration is a
+ * partial one each time). */
+#define R16_FLAT_G 8
+__device__ __forceinline__ void rec16_bounds(const rec16_t &r16, uint32_t b, uint32_t n,
+                                             uint32_t (&bd)[R16_FLAT_G - 1])
+{
+    #pragma unroll
+    for (int t = 0; t < R16_FLAT_G - 1; t++) {
+        uint32_t v = 0xFFFFFFFFu;
+        if ((uint32_t)t + 1u < r16.ngrp) { v = r16.bnd[(size_t)t * r16.stride + b]; if (v > n) v = n; }
+        bd[t] = v;
+    }
+}
+
+__device__ __forceinline__ uint32_t rec16_group(uint32_t i, const uint32_t (&bd)[R16_FLAT_G - 1])
+{
+    uint32_t g = 0;
+    #pragma unroll
+    for (int t = 0; t < R16_FLAT_G - 1; t++) g += (i >= bd[t]);
+    return g;
+}
+
 template <int CELLBITS, int ATOMIC, int NORMMODE, bool SLABBED = false,
           bool SSTAIL = true, bool NGATE = false>
 /* NGATE: --norm-gate's instance, which reads ngate (the init comment). A
@@ -1594,7 +1644,8 @@ __device__ __forceinline__ void apply_region_dense(
                         uint32_t *__restrict survbits, int not_both_even,
                         int sieve_skip, uint32_t j_base,
                         const uint32_t *__restrict ngate,
-                        int rec_shift = 0)
+                        int rec_shift = 0,
+                        rec16_t r16 = rec16_t{})
 {
     const uint32_t ncell  = 1u << log_region;
     const uint32_t nword  = ncell / (32 / CELLBITS);
@@ -1918,9 +1969,46 @@ __device__ __forceinline__ void apply_region_dense(
 
     /* ---- apply ---- */
     uint32_t cap;
-    const uint32_t *const rec = buckets + ((size_t)bklay_base(lay, b, &cap) << rec_shift);
+    const size_t rbase = bklay_base(lay, b, &cap);
     uint32_t n = cnt[b];
     if (n > cap) n = cap;
+    if (r16.bnd) {
+        /* --rec-bytes 2: the region's records in runs of one fill group each,
+         * the log from the group's table (slab.h, rec16_t) */
+        const uint16_t *const rec = (const uint16_t *)buckets + rbase;
+        if (r16.ngrp <= R16_FLAT_G) {
+            uint32_t bd[R16_FLAT_G - 1];
+            rec16_bounds(r16, b, n, bd);
+            const int cb = 16 - log_region;
+            for (uint32_t i = tid; i < n; i += nth) {
+                const uint32_t r = rec[i];
+                const uint32_t off = r & (ncell - 1);
+                const uint32_t lp  = r16.lut[(rec16_group(i, bd) << cb) + (r >> log_region)];
+                const uint32_t w   = off / CPW;
+                const uint32_t sh  = (off % CPW) * CELLBITS;
+                if (ATOMIC) atomicAdd(&S[w], lp << sh);
+                else        S[w] += lp << sh;
+            }
+        } else {
+        uint32_t lo = 0;
+        for (uint32_t g = 0; g < r16.ngrp; g++) {
+            uint32_t hi = n;
+            if (g + 1 < r16.ngrp) { hi = r16.bnd[(size_t)g * r16.stride + b]; if (hi > n) hi = n; }
+            const uint8_t *const lut = r16.lut + (g << (16 - log_region));
+            for (uint32_t i = lo + tid; i < hi; i += nth) {
+                const uint32_t r = rec[i];
+                const uint32_t off = r & (ncell - 1);
+                const uint32_t lp  = lut[r >> log_region];
+                const uint32_t w   = off / CPW;
+                const uint32_t sh  = (off % CPW) * CELLBITS;
+                if (ATOMIC) atomicAdd(&S[w], lp << sh);
+                else        S[w] += lp << sh;
+            }
+            lo = hi;
+        }
+        }
+    } else {
+    const uint32_t *const rec = buckets + (rbase << rec_shift);
     for (uint32_t i = tid; i < n; i += nth) {
         const uint32_t r = rec[(size_t)i << rec_shift];
         const uint32_t off = r & (ncell - 1);
@@ -1929,6 +2017,7 @@ __device__ __forceinline__ void apply_region_dense(
         const uint32_t sh  = (off % CPW) * CELLBITS;
         if (ATOMIC) atomicAdd(&S[w], lp << sh);
         else        S[w] += lp << sh;               /* racy: speed-of-light probe */
+    }
     }
     __syncthreads();
 
@@ -2103,7 +2192,8 @@ void k_apply(const uint32_t *__restrict buckets,
              uint32_t *__restrict survbits, int not_both_even,
              int sieve_skip, uint32_t j_base,
              const uint32_t *__restrict ngate,
-             int rec_shift = 0)
+             int rec_shift = 0,
+                        rec16_t r16 = rec16_t{})
 {
     extern __shared__ uint32_t sm[];
     apply_region_dense<CELLBITS, ATOMIC, NORMMODE, SLABBED, SSTAIL, NGATE>(
@@ -2111,7 +2201,7 @@ void k_apply(const uint32_t *__restrict buckets,
         N, CINIT, THRESH, tconst, dump, nsurv, dbg_cells, dbg_region,
         sp, srt, sg, slp, spk, nsmall, nblk, nwrp, nsplit, nfold, ntab,
         probe_x, probe_out, survbits, not_both_even, sieve_skip, j_base, ngate,
-        rec_shift);
+        rec_shift, r16);
 }
 
 /* ---- --sparse-apply (row 53): row-wide sparse side-0 apply + fallback --- *
@@ -2149,7 +2239,8 @@ void k_apply_ovf_dense(const uint32_t *__restrict d_novf,
                        uint32_t *__restrict survbits, int not_both_even,
                        int sieve_skip, uint32_t j_base,
                        const uint32_t *__restrict ngate,
-                       int rec_shift = 0)
+                       int rec_shift = 0,
+                        rec16_t r16 = rec16_t{})
 {
     const uint32_t novf = *d_novf;
     if (!novf) return;
@@ -2165,7 +2256,7 @@ void k_apply_ovf_dense(const uint32_t *__restrict d_novf,
             N, CINIT, THRESH, tconst, nullptr, nsurv, nullptr, 0xFFFFFFFFu,
             sp, srt, sg, slp, spk, nsmall, nblk, nwrp, nsplit, nfold, ntab,
             0xFFFFFFFFu, nullptr, survbits, not_both_even, sieve_skip, j_base, ngate,
-            rec_shift);
+            rec_shift, r16);
         __syncthreads();
     }
 }
@@ -2259,7 +2350,8 @@ void k_apply_sparse(const uint32_t *__restrict buckets,
                     const uint32_t *__restrict ngate,
                     uint32_t *__restrict d_novf,
                     uint32_t *__restrict d_ovf_rows,
-                    int rec_shift = 0)
+                    int rec_shift = 0,
+                        rec16_t r16 = rec16_t{})
 {
     __shared__ uint32_t s_gate[NROWS * 2048];
     __shared__ uint16_t s_rank[NROWS * 2048];
@@ -2598,15 +2690,44 @@ void k_apply_sparse(const uint32_t *__restrict buckets,
             for (uint32_t q = 0; q < rpr; q++) {
                 const uint32_t b = b_start + q;
                 uint32_t cap;
-                const uint32_t *const rec = buckets + ((size_t)bklay_base(lay, b, &cap) << rec_shift);
+                const size_t rbase = bklay_base(lay, b, &cap);
                 uint32_t n = cnt[b];
                 if (n > cap) n = cap;
                 const uint32_t col_base = q << log_region;
+                if (r16.bnd) {
+                    const uint16_t *const rec = (const uint16_t *)buckets + rbase;
+                    if (r16.ngrp <= R16_FLAT_G) {
+                        uint32_t bd[R16_FLAT_G - 1];
+                        rec16_bounds(r16, b, n, bd);
+                        const int cb = 16 - log_region;
+                        for (uint32_t i = tid; i < n; i += nth) {
+                            const uint32_t r  = rec[i];
+                            const uint32_t c  = col_base + (r & (ncell - 1u));
+                            sparse_add(s_gate, s_rank, s_buf.sum, w_off, c,
+                                       (uint32_t)r16.lut[(rec16_group(i, bd) << cb) + (r >> log_region)]);
+                        }
+                    } else {
+                    uint32_t lo = 0;
+                    for (uint32_t g = 0; g < r16.ngrp; g++) {
+                        uint32_t hi = n;
+                        if (g + 1 < r16.ngrp) { hi = r16.bnd[(size_t)g * r16.stride + b]; if (hi > n) hi = n; }
+                        const uint8_t *const lut = r16.lut + (g << (16 - log_region));
+                        for (uint32_t i = lo + tid; i < hi; i += nth) {
+                            const uint32_t r  = rec[i];
+                            const uint32_t c  = col_base + (r & (ncell - 1u));
+                            sparse_add(s_gate, s_rank, s_buf.sum, w_off, c, (uint32_t)lut[r >> log_region]);
+                        }
+                        lo = hi;
+                    }
+                    }
+                } else {
+                const uint32_t *const rec = buckets + (rbase << rec_shift);
                 for (uint32_t i = tid; i < n; i += nth) {
                     const uint32_t r  = rec[(size_t)i << rec_shift];
                     const uint32_t c  = col_base + (r & (ncell - 1u));
                     const uint32_t lp = r >> 16;
                     sparse_add(s_gate, s_rank, s_buf.sum, w_off, c, lp);
+                }
                 }
             }
         }

@@ -929,14 +929,16 @@ __global__ void k_record_scan(const uint32_t *__restrict bucket,
                               const uint32_t *__restrict two,
                               const uint32_t *__restrict primes,
                               uint32_t *__restrict px, uint32_t *__restrict pp,
-                              uint32_t pcap, uint32_t *__restrict npair)
+                              uint32_t pcap, uint32_t *__restrict npair,
+                              int r16 = 0)
 {
     const uint32_t b = blockIdx.x;
     const uint32_t offmask = (1u << log_region) - 1u;
     const uint32_t lane = threadIdx.x & 31u;
     uint32_t cap;
     const uint32_t at = bklay_base(lay, b, &cap);
-    const uint32_t *rec = bucket + at;
+    const uint32_t *rec = bucket + at;   /* r16: 2-byte records, see below */
+    const uint16_t *rec16 = (const uint16_t *)bucket + at;
     const uint32_t *idx = index + at;
     const uint32_t m = min(cursor[b], min(cap, icap));
 
@@ -945,7 +947,7 @@ __global__ void k_record_scan(const uint32_t *__restrict bucket,
         uint32_t x = 0;
         bool hit = false;
         if (k < m) {
-            x = (b << log_region) | (rec[k] & offmask);
+            x = (b << log_region) | ((r16 ? (uint32_t)rec16[k] : rec[k]) & offmask);
             hit = (two[x >> 5] >> (x & 31u)) & 1u;
         }
         const uint32_t mask = __ballot_sync(0xFFFFFFFFu, hit);

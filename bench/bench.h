@@ -750,6 +750,9 @@ typedef struct {
     int      sparse_apply;
     int      sparse_apply_default;
     int      sparse_apply_rows;
+    /* --rec-bytes 4|2 (pipeline): the bucket record, 4 bytes {offset, log << 16}
+     * or 2 bytes {offset, class in a fill group} with the logs from a per-group table (slab.h, rec16_t) */
+    int      rec_bytes;
     /* --row-cap (default; --no-row-cap): each bucket region holds its row
      * class's share of the capacity, by the positions --sieve-skip keeps in
      * its row (slab.h, bklay_t; finding 132). Output-identical. */
