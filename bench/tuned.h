@@ -92,6 +92,16 @@ extern "C" {
  *     (finding 167: RTX 5070 -3.4% to -6.3%; RTX 4080 SUPER -0.54% de222b73
  *     and -3.03% c194; RTX 3060 -3.26% de222b73 and -4.30% c194, all 4/4);
  *     off elsewhere until timed on Turing/Hopper/A100.
+ *   sm_86 at logI 16: --no-fill-s0-dyn. Side 0's fill runs k_fill_atomic on
+ *     the 589824 grid with uint2 records instead of k_fill_s0_dyn's confined
+ *     grid (finding 186: RTX 3060 -8.13% de222b73, -4.16% c194, -3.86%
+ *     AS276, all 4 of 4 rounds); Ada and Blackwell keep k_fill_s0_dyn (the
+ *     5070 lost 2.15% on c194 with k_fill_atomic; Ada untimed with uint2).
+ *     bench_main applies it only when k_fill_atomic's grid is that 589824 x
+ *     32, so an entry's or a flag's other --fill-blocks keeps side 0 where it
+ *     was. Unlike the knobs above, tune.sh cannot win this one back: it is
+ *     not a tuned family, so only --fill-s0-dyn on the command line undoes
+ *     it.
  * 0 means bench.h's constant, as everywhere else. */
 #define TUNED_CARD_SS_WARP_CUT_SM89  1024
 #define TUNED_CARD_FILL_BLOCKS       589824
@@ -105,6 +115,7 @@ typedef struct {
     int sparse_apply;      /* 1 = on by default on sm_86/sm_89/sm_120; bench_main adds conditions */
     int norm_interp;       /* 1 = --norm interp default on sm_86/sm_89/sm_120; bench_main adds shape */
     int fill_gate_shift;   /* -1 = default 3; 2 at logI <= 16 on >= 48 MB L2 (bench_main also checks slab gate <= L2/3) */
+    int fill_s0_atomic;    /* 1 = --no-fill-s0-dyn by default (sm_86 at logI 16); bench_main adds the grid check */
 } tuned_card_defaults_t;
 void tuned_card_defaults(int cc_major, int cc_minor, int logI, int l2_bytes,
                          tuned_card_defaults_t *d);

@@ -323,31 +323,34 @@ static void lookup_tests(void)
 }
 
 /* The built-in defaults by card: exactly the architectures timed, and the
- * fill grid at logI 16 only. */
+ * fill grid and sm_86's k_fill_atomic side-0 fill at logI 16 only. */
 static void card_tests(void)
 {
     const int MB = 1024 * 1024;
-    static const struct { int maj, min, logI, l2_mb, warp, fill, sfa, sp, ni, gs; } t[] = {
-        {  8, 9, 16, 48, 1024, 589824, 0, 1, 1,  2 },   /* 4070 SUPER (48 MB L2) */
-        {  8, 9, 16, 32, 1024, 589824, 0, 1, 1, -1 },   /* 4060 Ti (32 MB L2 -> shift 3) */
-        {  8, 9, 16, 24, 1024, 589824, 0, 1, 1, -1 },   /* 4060 (24 MB L2 -> shift 3) */
-        {  8, 9, 16, 64, 1024, 589824, 0, 1, 1,  2 },   /* 4080 SUPER (64 MB L2) */
-        {  8, 9, 15, 48, 1024,      0, 0, 1, 1,  2 },   /* C183 at logI 15 lost the grid */
-        {  8, 9, 17, 48, 1024,      0, 0, 1, 1, -1 },   /* logI 17 untimed: keep shift 3 */
-        {  8, 9, 14, 48, 1024,      0, 0, 1, 1,  2 },
-        {  8, 6, 16,  3,    0, 589824, 0, 1, 1, -1 },   /* the 3060 (3 MB L2) */
-        {  8, 6, 15,  3,    0,      0, 0, 1, 1, -1 },
-        { 12, 0, 16, 48,    0,      0, 1, 1, 1,  2 },   /* Blackwell: 5070 (48 MB L2) */
-        { 12, 0, 16, 32,    0,      0, 1, 1, 1, -1 },   /* Blackwell: 5060 (32 MB L2) */
-        { 12, 0, 16, 64,    0,      0, 1, 1, 1,  2 },   /* Blackwell: 5080 (64 MB L2) */
-        { 12, 0, 13, 48,    0,      0, 1, 1, 1,  2 },   /* bench adds the plan's conditions */
-        { 12, 0, 17, 64,    0,      0, 1, 1, 1, -1 },   /* logI 17 untimed: keep shift 3 */
-        { 12, 1, 16, 48,    0,      0, 0, 0, 0,  2 },   /* untimed: sm_121 */
-        {  8, 0, 16, 40,    0,      0, 0, 0, 0, -1 },   /* untimed: A100 (40 MB L2) */
-        {  8, 7, 16,  4,    0,      0, 0, 0, 0, -1 },   /* untimed: Orin */
-        {  9, 0, 16, 50,    0,      0, 0, 0, 0,  2 },   /* Hopper (50 MB L2) */
-        {  7, 5, 16,  6,    0,      0, 0, 0, 0, -1 },   /* Turing */
-        { 10, 0, 16, 64,    0,      0, 0, 0, 0,  2 },   /* B200 */
+    static const struct { int maj, min, logI, l2_mb, warp, fill, sfa, sp, ni, gs, s0a; } t[] = {
+        {  8, 9, 16, 48, 1024, 589824, 0, 1, 1,  2, 0 },   /* 4070 SUPER (48 MB L2) */
+        {  8, 9, 16, 32, 1024, 589824, 0, 1, 1, -1, 0 },   /* 4060 Ti (32 MB L2 -> shift 3) */
+        {  8, 9, 16, 24, 1024, 589824, 0, 1, 1, -1, 0 },   /* 4060 (24 MB L2 -> shift 3) */
+        {  8, 9, 16, 64, 1024, 589824, 0, 1, 1,  2, 0 },   /* 4080 SUPER (64 MB L2) */
+        {  8, 9, 15, 48, 1024,      0, 0, 1, 1,  2, 0 },   /* C183 at logI 15 lost the grid */
+        {  8, 9, 17, 48, 1024,      0, 0, 1, 1, -1, 0 },   /* logI 17 untimed: keep shift 3 */
+        {  8, 9, 14, 48, 1024,      0, 0, 1, 1,  2, 0 },
+        {  8, 6, 16,  3,    0, 589824, 0, 1, 1, -1, 1 },   /* the 3060 (3 MB L2) */
+        {  8, 6, 15,  3,    0,      0, 0, 1, 1, -1, 0 },
+        {  8, 6, 14,  3,    0,      0, 0, 1, 1, -1, 0 },   /* side-0 k_fill_atomic at logI 16 only */
+        {  8, 6, 17,  3,    0,      0, 0, 1, 1, -1, 0 },
+        {  8, 6, 16,  6,    0, 589824, 0, 1, 1, -1, 1 },   /* 3090 (6 MB L2): per architecture, not L2 */
+        { 12, 0, 16, 48,    0,      0, 1, 1, 1,  2, 0 },   /* Blackwell: 5070 (48 MB L2) */
+        { 12, 0, 16, 32,    0,      0, 1, 1, 1, -1, 0 },   /* Blackwell: 5060 (32 MB L2) */
+        { 12, 0, 16, 64,    0,      0, 1, 1, 1,  2, 0 },   /* Blackwell: 5080 (64 MB L2) */
+        { 12, 0, 13, 48,    0,      0, 1, 1, 1,  2, 0 },   /* bench adds the plan's conditions */
+        { 12, 0, 17, 64,    0,      0, 1, 1, 1, -1, 0 },   /* logI 17 untimed: keep shift 3 */
+        { 12, 1, 16, 48,    0,      0, 0, 0, 0,  2, 0 },   /* untimed: sm_121 */
+        {  8, 0, 16, 40,    0,      0, 0, 0, 0, -1, 0 },   /* untimed: A100 (40 MB L2) */
+        {  8, 7, 16,  4,    0,      0, 0, 0, 0, -1, 0 },   /* untimed: Orin */
+        {  9, 0, 16, 50,    0,      0, 0, 0, 0,  2, 0 },   /* Hopper (50 MB L2) */
+        {  7, 5, 16,  6,    0,      0, 0, 0, 0, -1, 0 },   /* Turing */
+        { 10, 0, 16, 64,    0,      0, 0, 0, 0,  2, 0 },   /* B200 */
     };
     for (size_t i = 0; i < sizeof t / sizeof t[0]; i++) {
         tuned_card_defaults_t d;
@@ -355,11 +358,13 @@ static void card_tests(void)
         tuned_card_defaults(t[i].maj, t[i].min, t[i].logI, t[i].l2_mb * MB, &d);
         CHECK(d.ss_warp_cut == t[i].warp && d.fill_blocks == t[i].fill &&
               d.slab_fill_ahead == t[i].sfa && d.sparse_apply == t[i].sp &&
-              d.norm_interp == t[i].ni && d.fill_gate_shift == t[i].gs,
-              "card defaults sm_%d%d logI %d L2 %dMB: warp %d fill %d sfa %d sp %d ni %d gs %d, want %d %d %d %d %d %d",
+              d.norm_interp == t[i].ni && d.fill_gate_shift == t[i].gs &&
+              d.fill_s0_atomic == t[i].s0a,
+              "card defaults sm_%d%d logI %d L2 %dMB: warp %d fill %d sfa %d sp %d ni %d gs %d s0a %d, want %d %d %d %d %d %d %d",
               t[i].maj, t[i].min, t[i].logI, t[i].l2_mb, d.ss_warp_cut, d.fill_blocks,
               d.slab_fill_ahead, d.sparse_apply, d.norm_interp, d.fill_gate_shift,
-              t[i].warp, t[i].fill, t[i].sfa, t[i].sp, t[i].ni, t[i].gs);
+              d.fill_s0_atomic,
+              t[i].warp, t[i].fill, t[i].sfa, t[i].sp, t[i].ni, t[i].gs, t[i].s0a);
     }
     CHECK(TUNED_CARD_SS_WARP_CUT_SM89 > TUNED_SS_BLOCK_MAX &&
           TUNED_CARD_SS_WARP_CUT_SM89 <= TUNED_SS_WARP_MAX,

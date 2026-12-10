@@ -667,8 +667,12 @@ typedef struct {
     int      fill_gate_shift_default;  /* 1 = card L2 default (2 on >= 48 MB L2) */
     /* --fill-s0-dyn / --no-fill-s0-dyn: on slabbed gated runs, use the
      * dedicated confined 1-wave dynamic side-0 fill kernel (k_fill_s0_dyn) on
-     * its own grid instead of k_fill_atomic. Default on. */
+     * its own grid instead of k_fill_atomic. -1 until the card and saved
+     * tuning are known: then off on sm_86 at logI 16 when k_fill_atomic runs
+     * the card's 589824 x 32 grid (tuned_card_defaults; finding 186), on
+     * elsewhere. */
     int      fill_s0_dyn;
+    int      fill_s0_dyn_default;  /* 1 = fill_s0_dyn came from the card default */
     /* --fill-u2 / --no-fill-u2: on slabbed runs, let free VRAM upgrade side
      * 0's record index to interleaved uint2 {rec, fbi} records (one 8-byte
      * store per hit; the apply then reads records at an 8-byte stride),

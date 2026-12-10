@@ -24,6 +24,8 @@ void tuned_card_defaults(int cc_major, int cc_minor, int logI, int l2_bytes,
         d->norm_interp = 1;
         if (logI == TUNED_CARD_FILL_LOGI)
             d->fill_blocks = TUNED_CARD_FILL_BLOCKS;
+        if (cc_minor == 6 && logI == TUNED_CARD_FILL_LOGI)
+            d->fill_s0_atomic = 1;
     }
     if (cc_major == 12 && cc_minor == 0) {
         d->slab_fill_ahead = 1;

@@ -4192,7 +4192,9 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                         : (rs_on && !cfg->fill_u2) ? ", no uint2 (--no-fill-u2)"
                         : "");
         } else if (cfg->fill_gate && !concurrent) {
-            const char *why_s0 = !cfg->fill_s0_dyn ? "--no-fill-s0-dyn"
+            const char *why_s0 = !cfg->fill_s0_dyn
+                                   ? (cfg->fill_s0_dyn_default ? "this card's default"
+                                                               : "--no-fill-s0-dyn")
                                : (rs_on && rs_icap != UINT32_MAX) ? "--resieve-scan-cap"
                                : "device query/alloc fallback";
             printf("  --fill-s0-dyn: off (%s); side-0 fill runs k_fill_atomic"

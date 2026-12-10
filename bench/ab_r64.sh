@@ -11,7 +11,8 @@
 # on c194 and AS276, with the apply up on all three (section 7). Section 8:
 # uint2 records are worth 4-12% there and k_fill_s0_dyn without them loses to
 # k_fill_atomic at 589824, so ATOMU2 (STATUS row 71) gives k_fill_atomic the
-# uint2 records too.
+# uint2 records too. Finding 186: ATOMU2 won on the 3060 by 3.9-8.1%, so sm_86
+# at logI 16 now defaults to it; NEW therefore forces k_fill_s0_dyn on.
 #
 # Builds the arms for THIS card (GPU_ARCH=native) in throwaway git worktrees
 # under $AB_DIR (default work/ab_r64 in the repo; cached by commit), so
@@ -21,7 +22,10 @@
 #   OLD    the commit before row 64 (auto: parent of the commit that
 #          introduced k_fill_s0_dyn, cec862e), or -b REV, or -o BINARY.
 #          -b 27f433a (finding 178's NEW) also folds in rows 63 and 50 part 2.
-#   NEW    HEAD, or -n BINARY
+#   NEW    HEAD, or -n BINARY, with --fill-s0-dyn: k_fill_s0_dyn even where
+#          the card's default is k_fill_atomic (sm_86 at logI 16, finding 186),
+#          so every arm below is still measured against it there (NOU2
+#          and G3 carry --fill-s0-dyn too)
 #   NODYN  NEW --no-fill-s0-dyn (and --no-fill-u2 where NEW knows it): side 0
 #          back on k_fill_atomic at this card's grid, with separate record and
 #          index arrays, as before row 64. Run only on jobs where NEW runs
@@ -37,7 +41,9 @@
 #          4080 SUPER yes, the 3060 no).
 #   NEW vs NODYN is row 64's question. NOU2 vs NODYN is the dyn grid alone,
 #   NEW vs NOU2 the uint2 records alone, NEW vs ATOMU2 row 71's question.
-#   OLD vs NEW is everything since row 64.
+#   OLD vs NEW is everything since row 64 with k_fill_s0_dyn forced. On sm_86
+#   at logI 16 the binary's own default is ATOMU2, so where OLD and ATOMU2
+#   both ran the summary also prints ATOMU2 vs OLD.
 #
 # Jobs (-j, default "de222b73 c194 AS276 c135"):
 #   de222b73  /tmp/ggnfs-client/files/de222b73... (skipped if absent),
@@ -71,7 +77,7 @@ while getopts ur:b:o:n:j:h opt; do
     u) U2RUN=1 ;;
     r) ROUNDS=$OPTARG ;; b) BASE=$OPTARG ;; o) OLDBIN=$OPTARG ;;
     n) NEWBIN=$OPTARG ;; j) JOBS=$OPTARG ;;
-    *) sed -n '2,64p' "$0"; exit 2 ;;
+    *) sed -n '2,70p' "$0"; exit 2 ;;
   esac
 done
 if [ -z "$JOBS" ]; then
@@ -210,11 +216,12 @@ job() {
 }
 
 arm_bin()   { case $1 in OLD) echo "$OLDBIN" ;; *) echo "$NEWBIN" ;; esac; }
-arm_flags() { case $1 in NODYN) if [ "$HAS_NOU2" -eq 1 ]; then echo "--no-fill-s0-dyn --no-fill-u2"
+arm_flags() { case $1 in NEW) echo "--fill-s0-dyn" ;;
+                         NODYN) if [ "$HAS_NOU2" -eq 1 ]; then echo "--no-fill-s0-dyn --no-fill-u2"
                                  else echo "--no-fill-s0-dyn"; fi ;;
                          ATOMU2) echo "--no-fill-s0-dyn" ;;
-                         NOU2) echo "--no-fill-u2" ;;
-                         G3) echo "--fill-gate-shift 3" ;; esac; }
+                         NOU2) echo "--fill-s0-dyn --no-fill-u2" ;;
+                         G3) echo "--fill-s0-dyn --fill-gate-shift 3" ;; esac; }
 
 # run JOB ARM ROUND: prints "wall fill apply tdwall rankscan" (ms/q);
 # relations -> $W/rel.JOB.ARM, output -> $W/out.JOB.ARM.ROUND.
@@ -341,6 +348,11 @@ for j in $JOBS; do
         if [[ " ${A[*]} " == *" ATOMU2 "* && " ${A[*]} " == *" NODYN "* ]]; then
           printf '  ATOMU2 vs NODYN (uint2 on k_fill_atomic): %s, ATOMU2 faster in %s\n' \
             "$(pct "$(med NODYN 3)" "$(med ATOMU2 3)")" "$(beats ATOMU2 NODYN)"
+        fi
+        # sm_86 at logI 16 ships ATOMU2 (finding 186): everything since row 64 there
+        if [[ " ${A[*]} " == *" ATOMU2 "* && " ${A[*]} " == *" OLD "* ]]; then
+          printf '  ATOMU2 vs OLD (the default on sm_86 at logI 16): %s, ATOMU2 faster in %s\n' \
+            "$(pct "$(med OLD 3)" "$(med ATOMU2 3)")" "$(beats ATOMU2 OLD)"
         fi)
   printf '%s\n' "$blk" | sed 's/^/==> /'
   summary="$summary$blk"$'\n'
@@ -375,7 +387,7 @@ if [ "$SKIP_PROF" != 1 ] && [ -n "$prof_job" ] && job "$prof_job"; then
 fi
 
 echo
-echo "=== SUMMARY ROW 64 (${GPUNAME:-$(nvidia-smi --query-gpu=name --format=csv,noheader | head -1)}; OLD $OLDREV -> NEW $NEWREV)"
+echo "=== SUMMARY ROW 64 (${GPUNAME:-$(nvidia-smi --query-gpu=name --format=csv,noheader | head -1)}; OLD $OLDREV -> NEW $NEWREV, run with --fill-s0-dyn)"
 printf '%s' "$summary"
 [ -z "$skipped" ] || echo "skipped (files not found):$skipped"
 echo "ab_r64: $fail failed; log $LOG"

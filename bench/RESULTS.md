@@ -21963,7 +21963,7 @@ Replaying unmodified production `k_cofac_ecm<3,1>` and `k_cofac_ecm<4,1>` on rea
 
 *\*On full-flush pipelines (`131k` recs with auto-chunk parked at `73,728` records/launch because `stage ≈ 125–150 ms > COF_CHUNK_TARGET_MS/4`), uniform `L=4` splits `91k`/`105k` post-gate jobs into 2 slices per round (`73,728` + tail), whereas Row 69 splits into `L=3` (`72.5k`/`57.2k < 73,728`) and `L=4` (`18.8k`/`48.2k < 73,728`) with `max_live = hn4`, eliminating the second chunk launch on both streams while co-residing on every SM — pushing real-pipeline algebraic ECM gains to **−33.64%** (`snfs301`) and **−15.37%** (`AS276`, deterministic ECM wall saving `−0.78 ms/q ≈ −0.9%`; the remaining `AS276` wall delta includes load-15 sieve variance). Combined Row 68 + Row 69 (`3f4892a3` → `ee2f296b`) saves ~**−4.8% to −5.2% wall** on `snfs301` and ~**−3.0% deterministic wall** on `AS276` while preserving Row 68's **−0.9% to −11.7%** gains across all 3-limb jobs.*
 
-## Finding 186 — Row 71: `U2` records for `k_fill_atomic` (ported and gated locally, uncommitted; Ampere pricing pending, `work/u2atomic/`, 2026-12-08)
+## Finding 186 — Row 71: `U2` records for `k_fill_atomic` (committed ce0be68; RTX 3060 −3.9 to −8.1% against `k_fill_s0_dyn`, 4 of 4 rounds on three jobs; made sm_86's default at logI 16, uncommitted, gated; `work/u2atomic/`, `work/s0default/`, 2026-12-08/09)
 
 Finding 179 §8 showed that on a 3060 the uint2 layout (`U2`) is worth 4.3-12.5% of wall to `k_fill_s0_dyn`, but that with the same layout `k_fill_s0_dyn` loses 5.7-9.8% to `k_fill_atomic` at the card's 589824. `U2` existed only in `k_fill_s0_dyn`. This gives `k_fill_atomic` the same `U2` form, so a small-L2 card can have both the big grid and the single 8-byte store.
 
@@ -21994,3 +21994,43 @@ Full `make check`, `abcheck.sh` and a fat build were not run. They belong to the
 ### 3. Smoke A/B on the 5070 (48 MB L2, its own 4608 grid; 2 rounds, `work/u2atomic/ab_smoke.log`)
 
 On c194: NEW 80.78, NOU2 81.38, ATOMU2 82.53, NODYN 82.67 ms/q, relations identical. ATOMU2 against NODYN is −0.17%, and `nsys` puts the side-0 kernel at 4.05 against 4.17 ms per slab (−3%). NEW stays best on Blackwell, as expected; this card is not the target. The pricing run is `bash bench/ab_r64.sh -u` on an Ampere rental with `nsys` (ATOMU2 against NEW is the question), and on Ada if one is rented.
+
+### 4. Pricing on an RTX 3060 (Vast.ai, 3 MB L2; NEW = ce0be68, `ab_r64.sh -u`, 4 rounds; `work/ab_r64/summary.3060.20261209-020130.txt`)
+
+`nsys` was unusable on the host again. The `s0 fill` column (§1) gave side 0's fill instead. Relations were identical in 4 of 4 rounds on every job.
+
+| job | NEW (`k_fill_s0_dyn` + `U2`) | ATOMU2 (`k_fill_atomic` 589824 + `U2`) | wall | side-0 fill, NEW → ATOMU2 | ATOMU2 vs NODYN |
+|---|---|---|---|---|---|
+| `de222b73` | 251.99 | 231.51 | **−8.13%**, 4 of 4 | 112.07 → 83.42 (−25.6%) | −12.12%, 4 of 4 |
+| c194 | 415.68 | 398.38 | **−4.16%**, 4 of 4 | 143.01 → 120.42 (−15.8%) | −3.11%, 4 of 4 |
+| AS276 | 424.15 | 407.79 | **−3.86%**, 4 of 4 | 142.80 → 122.64 (−14.1%) | −2.90%, 4 of 4 |
+
+- **ATOMU2 is the best side-0 fill on this card on all three jobs.** It saves 20.5, 17.3 and 16.4 ms/q of wall. That is 72-81% of the side-0 fill it saves (28.6, 22.6, 20.2 ms/q), so most of the fill is on the critical path, as finding 179 §8 found.
+- **Against §8's upper bound** (about 225, 392 and 400 ms/q), the measurement is 231.5, 398.4 and 407.8. That is 68-76% of the room. `U2` is worth about as much to `k_fill_atomic` as to `k_fill_s0_dyn`: ATOMU2 vs NODYN is −12.1/−3.1/−2.9%, and NEW vs NOU2 is −12.6/−4.8/−4.4%.
+- **The apply follows the fill kernel, not `U2`** (§8 again). It is 35.2/71.9/76.0 ms/q under `k_fill_atomic` with or without `U2`, and 38.5/78.4/79.6 under `k_fill_s0_dyn`.
+- **Row 64's baseline reproduced.** NEW vs NODYN is −4.35%, +1.10% and +1.00%, against §8's −3.91/−4.37%, +0.90% and +1.10%.
+
+### 5. sm_86 default at logI 16: side 0 on `k_fill_atomic` (uncommitted)
+
+- **The default.** `tuned_card_defaults` gains `fill_s0_atomic`: 1 on sm_86 at logI 16, which is where the 589824 grid is the card's default and where §4 timed it. `cfg.fill_s0_dyn` starts at −1. After the card and saved tuning are known, `bench_main` sets it to 0 there, but only if `k_fill_atomic` will run exactly the timed 589824 × 32 grid. It sets it to 1 everywhere else. An explicit `--fill-s0-dyn` or `--no-fill-s0-dyn` still wins.
+- **Why the grid check** (from Kyle's `/code-review`). Without it, a saved entry's or a flag's `--fill-blocks N` would also move side 0 onto grid N. Since row 64 that flag affected side 1 only, and no such pairing was timed: on the 3060, side 0 at 4608 would be 18-24% slower. With the check, such runs keep side 0 on `k_fill_s0_dyn`, exactly as under ce0be68. An entry with `--fill-blocks 589824` lands on the timed winner. That is the 3060's November entry, which was tuned before row 64 with side 0 on `k_fill_atomic` at that grid. So `TUNED_POLICY` stays 2. Row 64 changed side 0's kernel on sm_86 without a bump, and this change returns sm_86 to what pre-row-64 entries were timed beside. A bump would decline every card's entries, so it is left to Kyle, as in finding 162.
+- **tune.sh cannot undo this default.** `--fill-s0-dyn` is not a tuned family, so on an untimed sm_86 card where `k_fill_s0_dyn` is faster, only the command-line flag restores it. NFS@Home hosts cannot add one. `tuned.h` says so. Making it a family (a tune.sh arm, `FAMILY`, `TUNED_ALLOWED`) is the fix if a second sm_86 card disagrees. The banner then says `--fill-s0-dyn: off (this card's default); side-0 fill runs k_fill_atomic (589824 x 32, interleaved uint2 records)`, and `--help` says so too.
+- **Why per architecture, not per L2 size.** Like the grid default, it follows what was timed. Every sm_86 GeForce has 2-6 MB of L2. The A100 (sm_80, 40 MB) is untimed and keeps `k_fill_s0_dyn`.
+- **Ada and Blackwell keep `k_fill_s0_dyn`.** On the 5070 it beat `k_fill_atomic` + `U2` by 2.15% on c194 (1 round, §1's run) and by 2.1% in §3. On the 4070 SUPER, NEW beat NODYN by 0.8-2.4% (finding 179 §6), but ATOMU2 is untimed there.
+- **`ab_r64.sh` now forces `k_fill_s0_dyn` in NEW, NOU2 and G3 (`--fill-s0-dyn`).** So on sm_86 it still measures `k_fill_s0_dyn` against the new default (ATOMU2) instead of finding no `k_fill_s0_dyn` to compare. A stub with an sm_86-style default caught that NOU2 (`--no-fill-u2` alone) would otherwise have run `k_fill_atomic` and failed its banner check. Since NEW is no longer the shipped default on sm_86, the summary title says `run with --fill-s0-dyn`, and where OLD and ATOMU2 both ran it prints `ATOMU2 vs OLD (the default on sm_86 at logI 16)` (review finding).
+- **Gates so far.** `tunedtest` 105/105. Its sm_86 rows are logI 14, 15 and 17 (expecting 0) and the 3060 and a 6 MB 3090 at logI 16 (expecting 1); every other row expects 0. Five mutants fail it:
+  - on for sm_86 and sm_89 at logI 16 (101/105)
+  - on for sm_86 at every logI (102/105)
+  - never on (103/105)
+  - `logI >= 16` (104/105)
+  - only at ≤ 4 MB of L2 (104/105)
+
+  The script's stub (rebuilt after a WSL restart wiped the scratchpad) passes with and without an sm_86-style default, with and without OLD. All eight breakage modes exit 1. The sm_86 path itself is the ATOMU2 arm: gated in §2 and run on a 3060 in §4.
+- **Build and GPU gates** (2026-12-09, RTX 5070, `work/s0default/`; REF is ce0be68's code, `work/u2atomic/bench`, whose sources match the commit byte for byte):
+  - **`gates.sh`, 40/40.** On this card (sm_120), NEW's default is unchanged: `k_fill_s0_dyn` + uint2, byte-identical to REF (c194 `--nq 4 --cofactor`, 443 relations). So are `--fill-s0-dyn`, `--no-fill-s0-dyn`, `--fill-blocks 294912` and `--fill-blocks 589824`. `--help` keeps `ab_r64.sh`'s detection phrase and names the default and its grid.
+  - **A test build that takes sm_86's defaults on this card** (`tuned_card_defaults(8, 6, ...)`, `work/s0default/fake86/`). Every run is byte-identical to REF. These runs print `off (this card's default); side-0 fill runs k_fill_atomic (589824 x 32, interleaved uint2 records)`: the default, `--fill-blocks 589824` and `--fill-threads 32`. So does `--no-fill-u2`, but with separate arrays. These keep `k_fill_s0_dyn`: `--fill-blocks 294912`, `--fill-blocks 4608`, `--fill-threads 64` and `--fill-s0-dyn`. `--no-fill-s0-dyn` names the flag, not the default. c135 (logI 13, one slab) is byte-identical across REF, NEW and the test build, with no side-0 card default.
+  - **`make check` (native): all gates passed.**
+  - **`abcheck.sh`:** REF vs NEW, 36 of 36 identical; REF vs the sm_86 test build, 36 of 36 identical. No overflow warnings and nothing skipped. Sets sb, cand, cof and stop, I13 to I16, including the NFS@Home job.
+  - **Fat build** (`GPU_ARCH=all`): builds. Its c194 run is byte-identical to REF, with `k_fill_s0_dyn` + uint2 on this card.
+- **On real sm_86.** Only the next Ampere rental can show it: a plain `--pipeline` run's banner must say `off (this card's default)`, and `--fill-blocks 294912` must run `k_fill_s0_dyn`. `bash bench/ab_r64.sh -u` there also times it (ATOMU2 is the default).
+- **Not timed.** Other sm_86 cards: the 3070, 3080 and 3090 have more SMs and 4-6 MB of L2. And Ada with ATOMU2. `bash bench/ab_r64.sh -u` measures both.

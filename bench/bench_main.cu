@@ -321,8 +321,10 @@ static void usage(void)
 "  --fill-s0-dyn / --no-fill-s0-dyn  --pipeline only; on slabbed gated runs,\n"
 "                   run side 0's fill in k_fill_s0_dyn on its own confined\n"
 "                   1-wave grid (ignoring --fill-blocks/--fill-threads) so\n"
-"                   stream-0 TD co-resides inside it [on; --no-fill-s0-dyn\n"
-"                   restores k_fill_atomic]\n"
+"                   stream-0 TD co-resides inside it [on, but off on sm_86\n"
+"                   at logI 16 when k_fill_atomic runs the card's 589824 x 32\n"
+"                   grid, which wins there; --no-fill-s0-dyn restores\n"
+"                   k_fill_atomic]\n"
 "  --fill-u2 / --no-fill-u2  --pipeline only; on slabbed runs, store side 0's\n"
 "                   records and resieve index interleaved (uint2, 2x the index\n"
 "                   VRAM) when free VRAM allows, under k_fill_s0_dyn or k_fill_atomic\n"
@@ -1338,7 +1340,8 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
     cfg.fill_rows = -1; cfg.fill_row_bands = 0; cfg.resieve_rows = -1;
     cfg.fill_merge = -1; cfg.fill_merge_cut = 0; cfg.fill_skip57 = -1;
     cfg.fill_gate = -1; cfg.fill_gate_shift = FILL_GATE_SHIFT_DEFAULT;
-    cfg.fill_gate_shift_default = 0; cfg.fill_s0_dyn = 1; cfg.fill_u2 = 1;
+    cfg.fill_gate_shift_default = 0; cfg.fill_s0_dyn = -1; cfg.fill_s0_dyn_default = 0;
+    cfg.fill_u2 = 1;
     cfg.resieve_scan = -1; cfg.resieve_scan_cap = 0; cfg.resieve_scan_pairs = 0;
     cfg.norm_gate = -1;
     cfg.sparse_apply = -1; cfg.sparse_apply_default = 0; cfg.sparse_apply_rows = 0;
@@ -2703,6 +2706,27 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
                     cfg.fill_gate_shift_default = 1;
                 }
             }
+        }
+
+        /* --fill-s0-dyn's default, which needs the card and the fill grid
+         * (finding 186): off on sm_86 at logI 16 when k_fill_atomic runs the
+         * timed 589824 x 32 grid, where side 0's fill there with uint2
+         * records beat k_fill_s0_dyn on all three jobs (RTX 3060: -8.13%
+         * de222b73, -4.16% c194, -3.86% AS276, 4 of 4 rounds); on elsewhere
+         * (the 5070 lost 2.15% with k_fill_atomic; Ada untimed with uint2).
+         * Read after saved tuning: an entry's or a flag's other --fill-blocks
+         * or --fill-threads keeps side 0 on k_fill_s0_dyn, as it was when
+         * such an entry was timed (row 64 onward), and does not move side 0
+         * onto an untimed grid. A --fill-s0-dyn flag still wins. tune.sh
+         * cannot time this choice (--fill-s0-dyn is not a tuned family). */
+        if (cfg.fill_s0_dyn < 0) {
+            const int s0_grid_timed =
+                fill_blocks_auto(&cfg) == TUNED_CARD_FILL_BLOCKS &&
+                (cfg.fill_threads ? cfg.fill_threads : FILL_THREADS_DEFAULT) ==
+                    FILL_THREADS_DEFAULT;
+            cfg.fill_s0_dyn_default = 1;
+            cfg.fill_s0_dyn = (cfg.pipeline && card_def.fill_s0_atomic &&
+                               s0_grid_timed) ? 0 : 1;
         }
 
         /* --slab-fill-ahead's default, which needs the card: on only on the
