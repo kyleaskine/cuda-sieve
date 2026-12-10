@@ -101,3 +101,8 @@ bench/bench.*-[0-9]*
 # bench/tune.sh's default output directory, made in the working directory.
 # Untracked, it would set the build stamp's -dirty flag on the next make.
 tune.*/
+
+# bench/optbench: frozen binaries, factor-base caches and run outputs.
+/bench/optbench/bin/
+/bench/optbench/fb/
+/bench/optbench/out/

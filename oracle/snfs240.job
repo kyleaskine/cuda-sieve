@@ -1,0 +1,32 @@
+# SNFS-240 benchmark job: N = 2^797 - 1 (Cunningham 2,797-), 240 digits.
+# Quintic: 8*N = (2^160)^5 - 8, so f(x) = x^5 - 8, g(x) = x - 2^160.
+# SNFS difficulty log10(2^800) = 240.8. No factor below 1e9 (all factors of
+# 2^797-1 are 2k*797+1; scanned in python).
+# Rational norm dominates (~188 bits vs ~140 algebraic at I15, estimate_norms.py),
+# so special-q and the 3LP mfb go on the RATIONAL side: pass --sq-side 0.
+# Bounds: usual SNFS-240 table values (lims 2^27, lpb 32/31), 3LP rational as in
+# the RUNBOOK SNFS-236 job (mfbr 88 at lpbr 31 -> 92 at lpbr 32).
+# Suggested (16e-equivalent, auto-slabbed, fits 8 GB): bench --pipeline --cofactor
+#     --poly snfs240.job --sq-side 0 --logI 16 --qrange 40000000: --target-rels 280000000
+# (--logI 15 for the unslabbed 2^29 geometry). See snfs240.notes.md.
+n: 833501804109981784259981473840157224643094790289488520049532226470504654727204008940179025108944286342866238824179155055736100206764920635045419506541353755761894697439251819807884785738976753091120627016985825247711343504684557661395484671
+skew: 1.516
+c5: 1
+c4: 0
+c3: 0
+c2: 0
+c1: 0
+c0: -8
+Y0: -1461501637330902918203684832716283019655932542976
+Y1: 1
+type: snfs
+
+rlim: 134217727
+alim: 134217727
+lpbr: 32
+lpba: 31
+mfbr: 92
+mfba: 62
+rlambda: 3.6
+alambda: 2.6
+lss: 0

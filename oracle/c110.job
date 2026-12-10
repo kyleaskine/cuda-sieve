@@ -1,0 +1,28 @@
+# c110 GNFS benchmark job: N = p55 * p55 (random primes, see c110.factors.txt).
+# Poly: CADO-NFS 3.x (692ecb7) polyselect + rootsieve, params.c110 with
+# admax=2e4, 6 threads, 5m22s wall, 2026-12-04. Best of 30 root-optimized.
+# MurphyE (Bf=1.342e+08,Bg=6.711e+07,area=2.013e+12) = 5.407e-06
+# Bounds: CADO params.c110 (lim0/lim1, lpb0/lpb1, mfb0/mfb1; side 0 = rational).
+# CADO: I=12, qmin=240000 (side-1 special-q), rels_wanted=8000000,
+#       lambda0 1.88 / lambda1 1.92, ncurves0 10 / ncurves1 12.
+# Suggested: bench --pipeline --cofactor --poly c110.job --logI 12 --region 12 \
+#            --qrange 240000: --target-rels 10000000   (see c110.notes.md)
+n: 42010812328572716404298791953203839793129192569662929299678498546074741392951902561191510693910707061817252201
+skew: 25547.104
+c0: 6317787249334250162763120
+c1: 3618485137234218402706
+c2: -254259529085205687
+c3: -16157611416798
+c4: 221576360
+c5: 1200
+Y0: -2802282974666678208035
+Y1: 197619040913401
+
+rlim: 1300000
+alim: 2000000
+lpbr: 26
+lpba: 27
+mfbr: 50
+mfba: 52
+rlambda: 2.5
+alambda: 2.5

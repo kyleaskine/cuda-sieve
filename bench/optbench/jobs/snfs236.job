@@ -1,0 +1,26 @@
+# snfs236: Phi_11(p) for p = 376364081347875370546831, i.e. the primitive part
+# of p^11 - 1 (RUNBOOK.md "SNFS, special-q on the rational side"), difficulty
+# 235.76. RECONSTRUCTED for bench/optbench: the original snfs236.job is not in
+# the repo. Polynomial: t^5+t^4-4t^3-3t^2+3t+1 at t = p + 1/p (Y1 = p,
+# Y0 = -(p^2+1)); f(m) = 0 mod n checked. rlim 134.2M, lpbr 31, mfbr 88 as
+# documented; alim/lpba/mfba were NOT documented and are assumed here
+# (67.1M / 31 / 62). n is unreduced (small factors not divided out); only
+# matters for the sieve's sanity checks, not for relation validity.
+# Run with --sq-side 0 --logI 14.
+n: 57027153500148057338624517436936771122016578273708273196947957755852063449746743604875719968581470116266611365270423498312520628427773524755815796979055774663045327274324355356603357282038125700566325501459990317181100945284229744474161
+skew: 1.0
+c5: 1
+c4: 1
+c3: -4
+c2: -3
+c1: 3
+c0: 1
+Y1: 376364081347875370546831
+Y0: -141649921728830149397802306987716973203964142562
+type: snfs
+rlim: 134200000
+alim: 67100000
+lpbr: 31
+lpba: 31
+mfbr: 88
+mfba: 62

@@ -1,0 +1,30 @@
+# bench/optbench suite. TAB-separated; '#' lines and blank lines ignored.
+# Paths are relative to the repository root. Columns:
+#   name     short job name (used by --jobs)
+#   job      .job (GGNFS) or .poly (CADO; then state rlim/alim/lpb/mfb in flags)
+#   logI     --logI
+#   flags    extra bench flags ('-' for none). --maxbits here also sets the FB cache's maxbits
+#   qstart   first special-q (--qrange qstart:)
+#   qspec    N  -> --nq N from qstart;   MIN:MAX -> --qrange MIN:MAX (qstart ignored)
+#   fbcache  native roots file passed as --fb1 ('-' = generate in-process every run).
+#            Missing caches are built by `run.sh prep` with fbgen_gpu (alim from the job or --alim).
+# Every run also gets: --pipeline --cofactor --no-tuned --relations <fresh file>.
+# nq values were sized for ~60-150 s wall on an RTX 3070 (8 GB); see README.md.
+#
+#name	job	logI	flags	qstart	qspec	fbcache
+c135	oracle/c135.job	13	--J 4096 --region 13 --maxbits 13 --sq-side 1 --lambda0 1.89 --lambda1 1.94	6000000	25000	bench/optbench/fb/c135.roots1.m13
+c143	oracle/c143.job	14	--J 4096 --region 13 --maxbits 13 --sq-side 1 --lambda0 1.905 --lambda1 1.94	8000000	15000	bench/optbench/fb/c143.roots1.m13
+c147	oracle/c147.job	14	--maxbits 14	22000000	8000	oracle/c147.roots1
+c183	oracle/c183.poly	15	--rlim 67100000 --alim 134200000 --lpb0 31 --lpb 32 --mfb0 60 --mfb 92 --maxbits 15	120000000	1100	oracle/c183.fb1
+c194	oracle/c194.job	16	--maxbits 16	150000000	300	oracle/c194.roots1.m16
+AS276	oracle/AS276.job	17	--J 32768 --maxbits 17	200000000	90	bench/optbench/fb/AS276.roots1.m17
+snfs236	bench/optbench/jobs/snfs236.job	14	--sq-side 0 --maxbits 14	60000000	4500	bench/optbench/fb/snfs236.roots1.m14
+c110	oracle/c110.job	13	--region 13 --maxbits 13	240000	240000:700000	bench/optbench/fb/c110.roots1.m13
+snfs240	oracle/snfs240.job	15	--sq-side 0 --maxbits 15	60000000	1000	bench/optbench/fb/snfs240.roots1.m15
+c220	oracle/c220.job	16	--J 32768 --maxbits 16	400000000	300	bench/optbench/fb/c220.roots1.m16
+# c110: the whole job (240k-700k at I13 = ~7.4M unique, CADO's ~7M-unique target; c110.notes.md).
+#   I13 beat CADO's I12 to the same uniques: I12 240k-1.6M 7.37M uniq in 129.8 s vs I13 240k-700k
+#   7.38M uniq in 109.6 s (-15.5%), bench.base, RTX 3070. At equal q I12 is cheaper per relation, but
+#   I12 needs 2x the q span and duplicates rise (30% raw dups at I12 vs 20% at I13).
+# snfs240: I15 (1 slab, peak 4.76 GB) beat I16 (4 slabs, peak 4.45 GB) per unique relation at q=60M:
+#   0.549 vs 0.730 ms/urel (I16 yields 2.4x per q, at 3.16x the ms/q); both fit 8 GB.
