@@ -318,6 +318,15 @@ static void usage(void)
 "                   [on, off under --fill-concurrent, which refuses it]\n"
 "  --fill-gate-shift N  positions per gate bit = 2^N, 0..5\n"
 "                   [2 at logI <= 16 on >= 48 MB L2 when gate <= L2/3, else 3]\n"
+"  --fill-gate-coarse D  probe a coarse gate of 2^(shift+D) positions per bit\n"
+"                   before the gate, so only positions under a coarse\n"
+"                   survivor read the fine gate. Same records. 0 = off, 0..5\n"
+"                   [auto: the least D that fits the coarse gate in L2/4,\n"
+"                   when the slab's gate itself is over L2/2; else off]\n"
+"  --fill-passes P  slabbed side fills (k_fill_atomic) in P region bands, one\n"
+"                   launch each, so one band's append frontier stays in L2.\n"
+"                   Same records. 0 = auto: a band's 128 B/region frontier\n"
+"                   at most L2/2 (2 on a 4 MB-L2 card at 32,768 regions) [0]\n"
 "  --fill-s0-dyn / --no-fill-s0-dyn  --pipeline only; on slabbed gated runs,\n"
 "                   run side 0's fill in k_fill_s0_dyn on its own confined\n"
 "                   1-wave grid (ignoring --fill-blocks/--fill-threads) so\n"
@@ -1325,6 +1334,7 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
     cfg.fill_merge = -1; cfg.fill_merge_cut = 0; cfg.fill_skip57 = -1;
     cfg.fill_gate = -1; cfg.fill_gate_shift = FILL_GATE_SHIFT_DEFAULT;
     cfg.fill_gate_shift_default = 0; cfg.fill_s0_dyn = 1;
+    cfg.fill_gate_coarse = -1; cfg.fill_passes = 0;
     cfg.resieve_scan = -1; cfg.resieve_scan_cap = 0; cfg.resieve_scan_pairs = 0;
     cfg.norm_gate = -1;
     cfg.sparse_apply = -1; cfg.sparse_apply_default = 0; cfg.sparse_apply_rows = 0;
@@ -1546,6 +1556,14 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
             if (parse_int_range_arg("--fill-gate-shift", argv[++i], 0, 5,
                                     &cfg.fill_gate_shift)) return 1;
             fill_gate_shift_set = 1;
+        }
+        else if (!strcmp(argv[i], "--fill-gate-coarse") && i + 1 < argc) {
+            if (parse_int_range_arg("--fill-gate-coarse", argv[++i], 0, 5,
+                                    &cfg.fill_gate_coarse)) return 1;
+        }
+        else if (!strcmp(argv[i], "--fill-passes") && i + 1 < argc) {
+            if (parse_int_range_arg("--fill-passes", argv[++i], 0, 16,
+                                    &cfg.fill_passes)) return 1;
         }
         else if (!strcmp(argv[i], "--fill-s0-dyn")) { cfg.fill_s0_dyn = 1; }
         else if (!strcmp(argv[i], "--no-fill-s0-dyn")) { cfg.fill_s0_dyn = 0; }
@@ -2689,6 +2707,46 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
             }
         }
 
+        /* --fill-gate-coarse auto: only when the slab's gate outgrows a
+         * half of L2, where its random probes miss to DRAM (RTX 3070,
+         * 4 MB L2: 8 MB gate at 2^29 positions and shift 3; c183 -6.5%,
+         * c194 -11.9%), with the coarse gate in a quarter. A 2 MB gate there
+         * (c147) is better probed alone (+1-2% with any D). */
+        if (cfg.pipeline && cfg.fill_gate && cfg.fill_gate_coarse < 0) {
+            cfg.fill_gate_coarse = 0;
+            slab_plan_t cplan;
+            if (prop.l2CacheSize > 0 &&
+                slab_make_plan(cfg.logI, cfg.log_region, cfg.J, 0u,
+                               cfg.slab_j, &cplan) == 0) {
+                const uint64_t xmax_b = ((uint64_t)1u << cfg.logI) * (uint64_t)cplan.jmax;
+                const uint64_t gbytes = (xmax_b >> cfg.fill_gate_shift) >> 3;
+                const uint64_t lim = (uint64_t)prop.l2CacheSize / 4u;
+                if (gbytes > 2u * lim) {
+                    int d = 1;
+                    while (d < 5 && (gbytes >> d) > lim) d++;
+                    cfg.fill_gate_coarse = d;
+                }
+            }
+        }
+        if (cfg.fill_gate_coarse < 0) cfg.fill_gate_coarse = 0;
+
+        /* --fill-passes auto: enough region bands that one band's append
+         * frontier (a 128-byte L2 line per region) takes at most half of L2.
+         * RTX 3070 (4 MB): 2 passes at 32,768 regions/slab, c194 -6.3%. */
+        if (cfg.fill_passes <= 0) {
+            cfg.fill_passes = 1;
+            slab_plan_t pplan;
+            if (cfg.pipeline && prop.l2CacheSize > 0 &&
+                slab_make_plan(cfg.logI, cfg.log_region, cfg.J, 0u,
+                               cfg.slab_j, &pplan) == 0) {
+                const uint64_t nreg = (((uint64_t)1u << cfg.logI) * (uint64_t)pplan.jmax)
+                                      >> cfg.log_region;
+                const uint64_t half = (uint64_t)prop.l2CacheSize / 2u;
+                const uint64_t np = (nreg * 128u + half - 1u) / half;
+                cfg.fill_passes = np < 1u ? 1 : (np > 4u ? 4 : (int)np);
+            }
+        }
+
         /* --slab-fill-ahead's default, which needs the card: on only on the
          * architecture where it won, sm_120 (tuned_card_defaults: the RTX
          * 5070 -7.2% on the I16 NFS@Home job, finding 160; the 5060 -4.44%,
@@ -2920,7 +2978,7 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
             "--no-q-pipeline", "--q-prep", "--fill-ahead", "--no-fill-ahead",
             "--slab-fill-ahead", "--no-slab-fill-ahead", "--slab-fill-blocks",
             "--td-ahead", "--no-td-ahead",
-            "--fill-gate-shift", "--fill-s0-dyn", "--no-fill-s0-dyn",
+            "--fill-gate-shift", "--fill-gate-coarse", "--fill-passes", "--fill-s0-dyn", "--no-fill-s0-dyn",
             "--resieve-scan", "--no-resieve-scan",
             "--resieve-scan-cap", "--resieve-scan-pairs", "--no-row-cap",
             "--norm-gate", "--no-norm-gate",

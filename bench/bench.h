@@ -665,6 +665,15 @@ typedef struct {
     int      fill_gate;
     int      fill_gate_shift;
     int      fill_gate_shift_default;  /* 1 = card L2 default (2 on >= 48 MB L2) */
+    /* --fill-gate-coarse D: a second, coarser gate at 2^(fill_gate_shift + D)
+     * positions per bit (the OR of 2^D gate bits), probed before the gate
+     * itself so that only positions under a coarse survivor touch the
+     * (L2-missing) fine gate. Same records stored as the fine gate alone.
+     * 0 = off, -1 = auto (resolved in bench_main by L2 size). */
+    int      fill_gate_coarse;
+    /* --fill-passes P: slabbed k_fill_atomic in P region bands, one launch
+     * each (smaller open append frontier per launch). 1 = one pass. */
+    int      fill_passes;
     /* --fill-s0-dyn / --no-fill-s0-dyn: on slabbed gated runs, use the
      * dedicated confined 1-wave dynamic side-0 fill kernel (k_fill_s0_dyn) on
      * its own grid instead of k_fill_atomic. Default on. */

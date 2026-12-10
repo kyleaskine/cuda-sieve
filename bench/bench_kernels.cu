@@ -177,9 +177,17 @@ __device__ __forceinline__ int pos_gcd_57(uint32_t j, uint32_t o, uint32_t ih5, 
  * the second side's sum is, so the records that matter are all still written
  * and the relations are unchanged. gate == NULL is the ungated fill. */
 __device__ __forceinline__ int fill_gate_drops(const uint32_t *__restrict gate,
-                                               int gate_shift, uint32_t x)
+                                               int gate_shift, uint32_t x,
+                                               const uint32_t *__restrict cgate = nullptr,
+                                               int cgate_shift = 0)
 {
     if (!gate) return 0;
+    /* --fill-gate-coarse: the OR of 2^D gate bits, small enough to stay in L2;
+     * a clear coarse bit means every gate bit under it is clear. */
+    if (cgate) {
+        const uint32_t c = x >> cgate_shift;
+        if (!((cgate[c >> 5] >> (c & 31u)) & 1u)) return 1;
+    }
     const uint32_t g = x >> gate_shift;
     return !((gate[g >> 5] >> (g & 31u)) & 1u);
 }
@@ -223,7 +231,10 @@ __device__ __forceinline__ void fill_walk_thread(uint64_t kk0, uint64_t stride,
                                                  uint32_t *__restrict index,
                                                  uint32_t icap, uint32_t ibase,
                                                  uint32_t *__restrict index_ovf,
-                                                 int skip57)
+                                                 int skip57,
+                                                 const uint32_t *__restrict cgate,
+                                                 int cgate_shift,
+                                                 uint32_t xsub)
 {
     const uint32_t Imask = (1u << logI) - 1;
     const uint32_t offmask = (1u << log_region) - 1;
@@ -276,7 +287,7 @@ __device__ __forceinline__ void fill_walk_thread(uint64_t kk0, uint64_t stride,
          * reachable slab count.) */
         uint64_t x;
         if constexpr (SLABBED) x = walk_cur[k];   /* may already be past xmax */
-        else                   x = pl_first64(&P, logI);
+        else                   x = walk_cur ? walk_cur[k] : pl_first64(&P, logI);
         for (; x < xmax; x = pl_next64(x, &P, Imask)) {
             const uint32_t xl = (uint32_t)x;
             /* --sieve-skip: a position k_intersect_compact's gcd(i,j) test will
@@ -291,7 +302,7 @@ __device__ __forceinline__ void fill_walk_thread(uint64_t kk0, uint64_t stride,
                 if (skip57 && pos_gcd_57(j, xl & Imask, ih5, ih7))
                     continue;
             }
-            if (fill_gate_drops(gate, gate_shift, xl)) continue;
+            if (fill_gate_drops(gate, gate_shift, xl, cgate, cgate_shift)) continue;
             const uint32_t b = xl >> log_region;
             uint32_t capb;
             const uint32_t base = bklay_base(lay, b, &capb);
@@ -307,8 +318,11 @@ __device__ __forceinline__ void fill_walk_thread(uint64_t kk0, uint64_t stride,
             }
             if constexpr (INDEX) fill_store_index(index, icap, index_ovf, base + slot, slot, ibase + k);
         }
-        /* x is already the exact first hit at/after the slab end. */
-        if constexpr (SLABBED) walk_next[k] = x - xmax;
+        /* x is already the exact first hit at/after the slab end (or, in
+         * an early --fill-passes pass, at/after this pass's end xmax, kept
+         * absolute with xsub = 0 for the next pass to resume). */
+        if constexpr (SLABBED) walk_next[k] = x - xsub;
+        else if (walk_next)    walk_next[k] = x;   /* one-slab --fill-passes */
     }
 }
 
@@ -328,13 +342,20 @@ __global__ void k_fill_atomic(const plat_t *__restrict plat,
                               uint32_t *__restrict index = nullptr,
                               uint32_t icap = 0, uint32_t ibase = 0,
                               uint32_t *__restrict index_ovf = nullptr,
-                              int skip57 = 0)
+                              int skip57 = 0,
+                              const uint32_t *__restrict cgate = nullptr,
+                              int cgate_shift = 0,
+                              uint32_t xsub = UINT32_MAX)
 {
+    /* xsub: what the stored continuation subtracts; UINT32_MAX = xmax (one
+     * pass over the slab). */
     fill_walk_thread<RECBYTES, SLABBED, INDEX>(bench_grid_thread_x(), bench_grid_stride_x(),
                                                plat, logp, n, xmax, logI, log_region,
                                                cursor, out, lay, overflow, walk_cur, walk_next,
                                                sieve_skip, j_base, gate, gate_shift,
-                                               index, icap, ibase, index_ovf, skip57);
+                                               index, icap, ibase, index_ovf, skip57,
+                                               cgate, cgate_shift,
+                                               xsub == UINT32_MAX ? xmax : xsub);
 }
 
 /* ---- dedicated gated slabbed side-0 fill (k_fill_s0_dyn) --------------- *
@@ -434,7 +455,9 @@ void k_fill_s0_dyn(const plat_t *__restrict plat,
                    uint32_t *__restrict index,
                    uint32_t ibase,
                    int skip57,
-                   uint32_t *__restrict d_next)
+                   uint32_t *__restrict d_next,
+                   const uint32_t *__restrict cgate,
+                   int cgate_shift)
 {
     static_assert(!U2 || INDEX, "interleaved uint2 requires INDEX");
     const uint32_t Imask = (1u << logI) - 1u;
@@ -487,6 +510,19 @@ void k_fill_s0_dyn(const plat_t *__restrict plat,
                     xs[u] = v;
                 }
                 uint32_t gw[4];
+                if (cgate) {
+                    /* --fill-gate-coarse: the L2-resident coarse gate first,
+                     * then the fine gate only under a set coarse bit */
+                    #pragma unroll
+                    for (int u = 0; u < 4; u++) {
+                        const uint32_t xl = xs[u];
+                        if (xl != NONE) {
+                            const uint32_t c = xl >> cgate_shift;
+                            if (!((__ldcg(cgate + (c >> 5)) >> (c & 31u)) & 1u))
+                                xs[u] = NONE;
+                        }
+                    }
+                }
                 #pragma unroll
                 for (int u = 0; u < 4; u++) {
                     const uint32_t xl = xs[u];
@@ -555,8 +591,12 @@ __device__ __forceinline__ void fill_rows_warp(uint64_t warp,
                                                uint32_t *__restrict index,
                                                uint32_t icap,
                                                uint32_t *__restrict index_ovf,
-                                               int skip57)
+                                               int skip57,
+                                               const uint32_t *__restrict cgate,
+                                               int cgate_shift,
+                                               uint32_t roff = 0u)
 {
+    /* rows: this launch's rows, from slab row roff (one-slab --fill-passes) */
     const uint32_t I = 1u << logI;
     const uint32_t offmask = (1u << log_region) - 1;
     const uint32_t jb = SLABBED ? j_base : 0u;
@@ -568,8 +608,8 @@ __device__ __forceinline__ void fill_rows_warp(uint64_t warp,
     if (warp >= (uint64_t)((n + 31u) >> 5) * nbands) return;
     const uint32_t band = (uint32_t)(warp % nbands);
     const uint32_t k = (uint32_t)(warp / nbands) * 32u + lane;
-    const uint32_t r0 = (uint32_t)((uint64_t)band * rows / nbands);
-    const uint32_t r1 = (uint32_t)((uint64_t)(band + 1) * rows / nbands);
+    const uint32_t r0 = roff + (uint32_t)((uint64_t)band * rows / nbands);
+    const uint32_t r1 = roff + (uint32_t)((uint64_t)(band + 1) * rows / nbands);
 
     uint32_t q = 1, rt = 0, sl = 0;
     const bool active = k < n && rts[k] != ROWRT_NONE;
@@ -589,7 +629,7 @@ __device__ __forceinline__ void fill_rows_warp(uint64_t warp,
             else if (skip57 && pos_gcd_57(j, off, ih5, ih7)) hit = false;
         }
         const uint32_t xl = (r << logI) + off;
-        if (hit && fill_gate_drops(gate, gate_shift, xl)) hit = false;
+        if (hit && fill_gate_drops(gate, gate_shift, xl, cgate, cgate_shift)) hit = false;
         /* every lane runs every row (the band is warp-uniform), so the
          * full-mask ballot is legal */
         const uint32_t mask = __ballot_sync(0xFFFFFFFFu, hit);
@@ -636,12 +676,15 @@ __global__ void k_fill_rows(const uint32_t *__restrict primes,
                             uint32_t *__restrict index = nullptr,
                             uint32_t icap = 0,
                             uint32_t *__restrict index_ovf = nullptr,
-                            int skip57 = 0)
+                            int skip57 = 0,
+                            const uint32_t *__restrict cgate = nullptr,
+                            int cgate_shift = 0)
 {
     fill_rows_warp<SLABBED, INDEX>(((uint64_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5,
                                    primes, rts, logp, n, nbands, rows, logI, log_region,
                                    cursor, out, lay, overflow, sieve_skip, j_base,
-                                   gate, gate_shift, index, icap, index_ovf, skip57);
+                                   gate, gate_shift, index, icap, index_ovf, skip57,
+                                   cgate, cgate_shift);
 }
 
 /* --fill-merge (finding 150): the row tier and the walk as one launch, for a
@@ -670,22 +713,31 @@ __global__ void k_fill_merged(const uint32_t *__restrict primes,
                               const uint32_t *__restrict gate, int gate_shift,
                               uint32_t *__restrict index, uint32_t icap,
                               uint32_t *__restrict index_ovf,
-                              uint32_t rblocks, uint32_t nwalkblk, int skip57)
+                              uint32_t rblocks, uint32_t nwalkblk, int skip57,
+                              const uint32_t *__restrict cgate, int cgate_shift,
+                              uint32_t roff, const uint64_t *__restrict walk_cur,
+                              uint64_t *__restrict walk_next)
 {
+    /* --fill-passes on a one-slab plan: this launch covers rows [roff,
+     * roff + rows) and positions below xmax; the walk resumes from walk_cur
+     * (NULL: the first lattice point) and leaves its position in walk_next
+     * (NULL: last pass). */
     const uint64_t i = blockIdx.x, nblk = (uint64_t)rblocks + nwalkblk;
     const uint64_t rb = i * rblocks / nblk, ra = (i + 1) * rblocks / nblk;
     if (ra != rb) {
         fill_rows_warp<false, INDEX>(rb * (blockDim.x >> 5) + (threadIdx.x >> 5),
                                      primes, rts, logp, nrow, nbands, rows, logI, log_region,
                                      cursor, out, lay, overflow, sieve_skip, 0u,
-                                     gate, gate_shift, index, icap, index_ovf, skip57);
+                                     gate, gate_shift, index, icap, index_ovf, skip57,
+                                     cgate, cgate_shift, roff);
     } else {
         fill_walk_thread<4, false, INDEX>((i - rb) * blockDim.x + threadIdx.x,
                                           bench_grid_product_u64(nwalkblk, blockDim.x),
                                           plat + nrow, logp + nrow, nwalk, xmax, logI, log_region,
-                                          cursor, out, lay, overflow, nullptr, nullptr,
+                                          cursor, out, lay, overflow, walk_cur, walk_next,
                                           sieve_skip, 0u, gate, gate_shift,
-                                          index, icap, nrow, index_ovf, skip57);
+                                          index, icap, nrow, index_ovf, skip57,
+                                          cgate, cgate_shift, xmax);
     }
 }
 

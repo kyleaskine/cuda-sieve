@@ -187,6 +187,9 @@ typedef struct {
      * the two pointers after the slab; under --q-pipeline the three buffers
      * (with walk_spare) turn at the issue point instead (pside_rotate_walk). */
     uint64_t *walk_cur, *walk_next;
+    /* One-slab --fill-passes: the walk's position between k_fill_merged
+     * passes (entries past the row tier). NULL unless used. */
+    uint64_t *walk_pass;
     /* --fill-rows: the first nrow bucketed entries (q < fill_rows * I) are
      * filled by k_fill_rows from their transformed roots, written here by
      * k_transform; k_fill_atomic walks the rest. nrow == 0 is the old fill.
@@ -306,7 +309,7 @@ static void pside_release_sets(pside_t *S)
 static void pside_free(pside_t *S)
 {
     cudaFree(S->primes); cudaFree(S->roots); cudaFree(S->plat);
-    cudaFree(S->walk_cur); cudaFree(S->walk_next);
+    cudaFree(S->walk_cur); cudaFree(S->walk_next); cudaFree(S->walk_pass);
     cudaFree(S->rowrt);
     cudaFree(S->plat_alt); cudaFree(S->rowrt_alt); cudaFree(S->walk_spare);
     cudaFree(S->walk_x);
@@ -531,6 +534,8 @@ static int pipe_side_init(const fb_t *fb, const fb_t *fbs,
     if constexpr (SLABBED) {
         SIDE_INIT_CK(cudaMalloc(&S->walk_cur,  (size_t)fb->n * sizeof(uint64_t)));
         SIDE_INIT_CK(cudaMalloc(&S->walk_next, (size_t)fb->n * sizeof(uint64_t)));
+    } else if (cfg->fill_passes > 1 && cfg->fill_merge) {
+        SIDE_INIT_CK(cudaMalloc(&S->walk_pass, (size_t)fb->n * sizeof(uint64_t)));
     }
     SIDE_INIT_CK(cudaMalloc(&S->survbits, (size_t)nbitword * 4));
     if (cfg->fill_rows) {
@@ -1246,7 +1251,8 @@ static int pipe_side_sieve_issue(const fb_t *fb, const bench_cfg_t *cfg,
                                  pside_t *S, const uint32_t *gate_bits = NULL,
                                  uint32_t *gate_fold = NULL,
                                  const pipe_part_t *part = NULL,
-                                 double s1_mean_row = -1.0)
+                                 double s1_mean_row = -1.0,
+                                 uint32_t *gate_coarse = NULL)
 {
     const int log_region = cfg->log_region;
     const uint32_t nregion = xmax >> log_region;
@@ -1315,6 +1321,19 @@ static int pipe_side_sieve_issue(const fb_t *fb, const bench_cfg_t *cfg,
                                                              gshift, ngword, nbw);
             gate = gate_fold;
         }
+        /* --fill-gate-coarse: the gate folded once more, 2^D gate bits per
+         * coarse bit, probed first (fill_gate_drops) */
+        const uint32_t *cgate = NULL;
+        int cshift = 0;
+        if (gate_bits && gate_coarse && cfg->fill_gate_coarse > 0) {
+            const int d = cfg->fill_gate_coarse;
+            const uint32_t nbw = xmax >> 5;
+            const uint32_t nfw = (nbw + (1u << gshift) - 1) >> gshift;
+            const uint32_t ncw = (nfw + (1u << d) - 1) >> d;
+            k_gate_fold<<<(ncw + 255) / 256, 256, 0, st>>>(gate, gate_coarse, d, ncw, nfw);
+            cgate = gate_coarse;
+            cshift = gshift + d;
+        }
         const uint32_t nrow = S->nrow_fill;
         const int skip57 = pipe_fill_skip57<SLABBED>(cfg);
         const uint32_t rows = xmax >> cfg->logI;
@@ -1322,11 +1341,23 @@ static int pipe_side_sieve_issue(const fb_t *fb, const bench_cfg_t *cfg,
         if (pipe_fill_one_launch<SLABBED>(cfg, nrow, fb->n)) {
             const fill_merge_grid_t g = pipe_fill_merge_grid(cfg, nrow, nband, fblocks, fthreads);
             auto *const merged = bk->index ? k_fill_merged<true> : k_fill_merged<false>;
-            merged<<<g.rblocks + g.fwalk, g.bt, 0, st>>>(
-                S->primes, S->rowrt, S->logp, S->plat, nrow, fb->n - nrow, nband, rows,
-                xmax, cfg->logI, log_region, bk->cursor, bk->bucket, lay, bk->overflow,
-                cfg->sieve_skip, gate, gshift, bk->index, bk->icap, bk->index_ovf,
-                g.rblocks, g.fwalk, skip57);
+            /* --fill-passes: an ungated fill in row bands, one launch each, so
+             * that only a band's append frontier is open in L2 (a gated fill
+             * stores too few records for its frontier to matter) */
+            const uint32_t np = (!gate_bits && S->walk_pass && cfg->fill_passes > 1 &&
+                                 rows >= (uint32_t)cfg->fill_passes)
+                                ? (uint32_t)cfg->fill_passes : 1u;
+            for (uint32_t p = 0; p < np; p++) {
+                const uint32_t r0 = (uint32_t)((uint64_t)rows * p / np);
+                const uint32_t r1 = (uint32_t)((uint64_t)rows * (p + 1) / np);
+                merged<<<g.rblocks + g.fwalk, g.bt, 0, st>>>(
+                    S->primes, S->rowrt, S->logp, S->plat, nrow, fb->n - nrow, nband, r1 - r0,
+                    np > 1 ? (r1 << cfg->logI) : xmax, cfg->logI, log_region, bk->cursor,
+                    bk->bucket, lay, bk->overflow,
+                    cfg->sieve_skip, gate, gshift, bk->index, bk->icap, bk->index_ovf,
+                    g.rblocks, g.fwalk, skip57, cgate, cshift,
+                    r0, p ? S->walk_pass : NULL, p + 1 < np ? S->walk_pass : NULL);
+            }
         } else {
             if (nrow) {
                 const uint64_t nthr = (uint64_t)((nrow + 31u) >> 5) * nband * 32u;
@@ -1336,7 +1367,7 @@ static int pipe_side_sieve_issue(const fb_t *fb, const bench_cfg_t *cfg,
                     S->primes, S->rowrt, S->logp, nrow, nband, rows, cfg->logI,
                     log_region, bk->cursor, bk->bucket, lay, bk->overflow,
                     cfg->sieve_skip, j_base, gate, gshift,
-                    bk->index, bk->icap, bk->index_ovf, skip57);
+                    bk->index, bk->icap, bk->index_ovf, skip57, cgate, cshift);
                 /* Only k_resieve_scatter reads the row tier's walk state, and only
                  * when --resieve-rows is off; nothing else needs it. */
                 if (SLABBED && !cfg->resieve_rows)
@@ -1359,7 +1390,7 @@ static int pipe_side_sieve_issue(const fb_t *fb, const bench_cfg_t *cfg,
                                 log_region, bk->cursor, bk->bucket, (uint2 *)bk->index, lay,
                                 bk->overflow, S->walk_cur + nrow, S->walk_next + nrow,
                                 cfg->sieve_skip, j_base, gate, gshift, NULL, nrow,
-                                skip57, bk->s0_next);
+                                skip57, bk->s0_next, cgate, cshift);
                         } else {
                             auto *const s0_kern = bk->index ? k_fill_s0_dyn<true, false>
                                                             : k_fill_s0_dyn<false, false>;
@@ -1368,17 +1399,30 @@ static int pipe_side_sieve_issue(const fb_t *fb, const bench_cfg_t *cfg,
                                 log_region, bk->cursor, bk->bucket, NULL, lay,
                                 bk->overflow, S->walk_cur + nrow, S->walk_next + nrow,
                                 cfg->sieve_skip, j_base, gate, gshift, bk->index, nrow,
-                                skip57, bk->s0_next);
+                                skip57, bk->s0_next, cgate, cshift);
                         }
                     } else {
                         auto *const fill_kern = bk->index ? k_fill_atomic<4, true, true>
                                                           : k_fill_atomic<4, true, false>;
-                        fill_kern<<<fblocks, fthreads, 0, st>>>(
-                            S->plat + nrow, S->logp + nrow, fb->n - nrow, xmax, cfg->logI,
-                            log_region, bk->cursor, bk->bucket, lay, bk->overflow,
-                            S->walk_cur + nrow, S->walk_next + nrow,
-                            cfg->sieve_skip, j_base, gate, gshift,
-                            bk->index, bk->icap, nrow, bk->index_ovf, skip57);
+                        /* --fill-passes P: the slab's regions in P consecutive
+                         * bands, one launch each, so that only a band's append
+                         * frontier is open in L2 at a time. Pass p resumes the
+                         * walk where pass p-1 left it in walk_next (absolute);
+                         * the last stores the continuation as one pass does. */
+                        const uint32_t np = (cfg->fill_passes > 1 &&
+                                             nregion >= (uint32_t)cfg->fill_passes)
+                                            ? (uint32_t)cfg->fill_passes : 1u;
+                        for (uint32_t p = 0; p < np; p++) {
+                            const uint32_t xend = (uint32_t)(((uint64_t)nregion * (p + 1) / np)
+                                                             << log_region);
+                            fill_kern<<<fblocks, fthreads, 0, st>>>(
+                                S->plat + nrow, S->logp + nrow, fb->n - nrow, xend, cfg->logI,
+                                log_region, bk->cursor, bk->bucket, lay, bk->overflow,
+                                (p ? S->walk_next : S->walk_cur) + nrow, S->walk_next + nrow,
+                                cfg->sieve_skip, j_base, gate, gshift,
+                                bk->index, bk->icap, nrow, bk->index_ovf, skip57, cgate, cshift,
+                                p + 1 == np ? xmax : 0u);
+                        }
                     }
                 } else {
                     auto *const fill_kern = bk->index ? k_fill_atomic<4, false, true>
@@ -1388,7 +1432,8 @@ static int pipe_side_sieve_issue(const fb_t *fb, const bench_cfg_t *cfg,
                         log_region, bk->cursor, bk->bucket, lay, bk->overflow,
                         NULL, NULL,
                         cfg->sieve_skip, j_base, gate, gshift,
-                        bk->index, bk->icap, nrow, bk->index_ovf, skip57);
+                        bk->index, bk->icap, nrow, bk->index_ovf, skip57, cgate, cshift,
+                        UINT32_MAX);
                 }
             }
         }
@@ -3086,7 +3131,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
     size_t need = 0;
     uint32_t *d_cursor = NULL, *d_overflow = NULL, *d_two = NULL;
     /* --fill-gate with --fill-gate-shift > 0: side 1's folded bitmap */
-    uint32_t *d_gate = NULL;
+    uint32_t *d_gate = NULL, *d_gate_c = NULL;
     /* --resieve-scan as GRANTED (finding 118): side 0's record index, the
      * scan's pair list and its two counters {pairs, index overflow}. rs_on
      * can turn off mid-band (a pair list that could not grow); rs_granted
@@ -3557,6 +3602,12 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         PIPE_CK(cudaMalloc(&d_gate, (size_t)((nbitword_alloc +
                            (1u << cfg->fill_gate_shift) - 1) >>
                            cfg->fill_gate_shift) * 4));
+    if (cfg->fill_gate && cfg->fill_gate_coarse > 0) {
+        const uint32_t nfw = (nbitword_alloc + (1u << cfg->fill_gate_shift) - 1) >>
+                             cfg->fill_gate_shift;
+        PIPE_CK(cudaMalloc(&d_gate_c, (size_t)(((nfw + (1u << cfg->fill_gate_coarse) - 1) >>
+                                                cfg->fill_gate_coarse) * 4)));
+    }
     PIPE_CK(cudaMalloc(&d_n, 8));   /* {survivors, row-0 points dropped} */
     PIPE_CK(cudaMalloc(&d_pre, 8));
     /* Untimed warm-up, n = 0 so it touches nothing. Everything above this line
@@ -4113,6 +4164,12 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                " survivors, 1 gate bit per %u positions%s\n",
                1u << cfg->fill_gate_shift,
                cfg->fill_gate_shift_default ? ", this card's default" : "");
+    if (cfg->fill_gate && cfg->fill_gate_coarse > 0)
+        printf("  --fill-gate-coarse: probed first, 1 coarse bit per %u positions\n",
+               1u << (cfg->fill_gate_shift + cfg->fill_gate_coarse));
+    if (SLABBED && cfg->fill_passes > 1)
+        printf("  --fill-passes: k_fill_atomic in %d region bands per slab\n",
+               cfg->fill_passes);
     s0_dyn = SLABBED && cfg->fill_s0_dyn && cfg->fill_gate && !concurrent &&
              s0_grid != 0 && d_s0_next != NULL &&
              (!rs_on || rs_icap == UINT32_MAX);
@@ -4452,7 +4509,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                                              fblocks, fthreads, &S0,
                                              cfg->fill_gate ? S1.survbits : NULL,
                                              d_gate, NULL,
-                                             s1_mean_for_slab(slab_idx));
+                                             s1_mean_for_slab(slab_idx), d_gate_c);
     };
     /* --slab-fill-ahead: slab sl's side-1 fill, on st_sfa into the workspace
      * the slab just issued on st_sv is not using, released by S1.ev[2]. The
@@ -7345,7 +7402,7 @@ done:
     cudaFree(d_bucket_c); cudaFree(d_cursor_c); cudaFree(d_overflow_c);
     if (st_side[0]) cudaStreamDestroy(st_side[0]);
     if (st_side[1]) cudaStreamDestroy(st_side[1]);
-    cudaFree(d_two); cudaFree(d_n); cudaFree(d_pre); cudaFree(d_gate);
+    cudaFree(d_two); cudaFree(d_n); cudaFree(d_pre); cudaFree(d_gate); cudaFree(d_gate_c);
     cudaFree(d_ridx); cudaFree(rp_x); cudaFree(rp_p); cudaFree(d_rsc);
     cudaFree(d_s0_next);
     if (escan) cudaEventDestroy(escan);
