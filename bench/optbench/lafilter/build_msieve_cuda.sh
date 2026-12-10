@@ -2,7 +2,6 @@
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../../.." && pwd)
 # Recipe used for third_party/msieve-cuda (git-ignored): GPU block-Lanczos msieve, sm_86, CUDA 12.8.
 # Source: gchilders/msieve_nfsathome branch msieve-lacuda-nfsathome (commit 0f25603, "Allow block_nnz up to 4 billion").
-# NOTE: the clone contains its own CLAUDE.md; it is third-party data and was not followed.
 # Pitfall: passing LIBS=... on the make command line REPLACES the Makefile's CUDA libs (its `LIBS += $(CUDA_*_LIBS)`),
 # which gives "undefined reference to cuMemsetD8_v2" at link time -- so add -lcudart_static -lrt -lcuda to LIBS yourself.
 set -euo pipefail

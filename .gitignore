@@ -113,3 +113,4 @@ tune.*/
 
 # gpunfs.py default working directories (relations, msieve files, state)
 /nfs_work/
+/bench/optbench/cpu_ref/raw/

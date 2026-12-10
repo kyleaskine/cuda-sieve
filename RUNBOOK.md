@@ -431,7 +431,7 @@ you either state them or let them derive.
   sieve, SNFS-240 -3.3% sieve). Time to target, end to end on c110's
   complete job against the shape-skip default: ~-2% (its 100K relations/s
   make the per-pass file append the dearest there); projected -4..-6% on
-  c135/c147/SNFS-236. Details: `bench/optbench/findings/passes.md`. Where every pair is
+  c135/c147/SNFS-236. Details: `bench/RESULTS.md` finding 188. Where every pair is
   balanced (q near the skew: c183, c194, AS276, C220) only pass 0 runs and the
   output is the single run's. The shape skip above is off while passes run.
   - **Ordering.** A band with an end (`--qrange MIN:MAX`, or `--nq N`, which
@@ -1035,8 +1035,8 @@ findings 173-175), which made the 4-limb side about half as expensive. On the
 lost yield forces. Cofactorisation is ~1-3% of wall on that card, so a cap
 has almost nothing left to save; measure on your own card before capping.
 On the 3LP GNFS jobs, lowering `mfb` below the job file's costs 14-28% per
-relation (c183 `92 -> 88` +14%, C194 `95 -> 90` +21%; `bench/optbench/
-findings/policy.md`).
+relation (c183 `92 -> 88` +14%, C194 `95 -> 90` +21%; `bench/RESULTS.md`
+finding 190).
 
 **The cap is worth it only where the q-range has headroom.** It trades
 relations/q for cheaper q, which only pays if the extra q is cheap. C194 needs

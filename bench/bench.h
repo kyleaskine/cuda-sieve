@@ -564,8 +564,7 @@ static inline unsigned cof_parts(unsigned mfb, unsigned lpb)
  * that is larger (0 = sieve every pair).
  *
  * The sieve rectangle is fixed, so such a lattice maps it onto a stretched
- * (a, b) region with larger norms. Measured per pair (bench/optbench/findings/
- * policy.md), relative to the mean pair at the same q, the yield falls with
+ * (a, b) region with larger norms. Measured per pair (RESULTS.md finding 187), relative to the mean pair at the same q, the yield falls with
  * the excess ratio the same way on c135, c147 and snfs236: log2 0-1 1.09,
  * 2-3 0.91, 3-4 0.71-0.79, 4-5 0.66, 5-6 0.51, >6 0.30-0.40, at an unchanged
  * cost per pair. Whether skipping pays depends on the UNIQUE yield of the

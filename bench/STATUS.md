@@ -4,13 +4,86 @@
 the order they were discovered, including the ones later refuted, because the
 refutations are the most useful part. That makes them bad at answering "what
 does this thing do today". This file answers only that, and holds nothing that
-is not current. **Last updated 2026-11-10.**
+is not current. **Last updated 2026-12-05** (RTX 3070 optimisation round,
+findings 182-191: see "RTX 3070 round" below; the rest of the file is as of
+2026-11-10 unless it says otherwise).
 
 **Pruned 2026-11-10.** Closed items are cut to their outcome, their finding and
 whatever they left open; superseded measurements are gone, and the finding in
 `RESULTS.md` has the rest. The text as it stood before the prune is
 `git show eaba635:bench/STATUS.md` (and before the 2026-10-29 prune,
 `git show cadcf3c:bench/STATUS.md`).
+
+## Research round (2026-12-05)
+
+A series of measured experiments, summarised in `bench/RESEARCH_SUMMARY.md` (what was tried and
+the verdicts). Two changes were kept, both byte-identical in output and re-measured independently:
+
+- **Banded gated side-0 fill** (`--fill-gate-passes`, auto G = ceil(gate bytes / (L2/2)),
+  cap 8; coarse gate off when banded; `--fill-gate-rmin 28` guard). The
+  side-0 fill was bound by random reads of the 8 MB survivor gate missing the 4 MB L2.
+  Suite vs `bench.final.fcef0e9` (3 reps): **c183 -15.6%, snfs240 -18.2%, c194 -3.8%**
+  sec/urel, the other seven jobs within 0.3%, geomean -4.0%. Measured on the 3070 only;
+  the rule turns itself off on cards with >= 16 MB L2.
+- **Opt-in VRAM switches** `--rec-bytes 2` (16-bit bucket records) and `--no-resieve-scan`
+  (no side-0 record/index pairs): peak VRAM -42% (c183), -38% (snfs240)
+  with identical output, but 12-25% slower on small one-slab jobs and 5-8% on slabbed
+  plans, so **not** defaults.
+
+Refuted with numbers (see `bench/RESEARCH_SUMMARY.md`): sort-based bucket fill (the
+fill is L2-atomic-latency bound on this card), one-sided sieving with GPU batch smoothness
+(keeps 72% of relations at best, model 2-16x over break-even), tensor-core norm
+initialisation (ceiling 1.01-1.05x), MNFS as a siever change, polynomial skew varying with q.
+
+## RTX 3070 round (2026-12-04/05, findings 182-191)
+
+Optimisation on one RTX 3070 (sm_86, 46 SM, 4 MB L2, 8 GB), from `8bba396`.
+Per-job result vs `8bba396` and the c110 end-to-end factorisation:
+`bench/optbench/SUMMARY.md` (its numbers include two tuning items that are not in this
+tree, see the note at its top). Harness:
+`bench/optbench/run.sh` (finding 182). **Everything below was measured on the
+3070 only.**
+
+**Default changes (output-identical unless marked):**
+
+- **Fill on small L2** (finding 183): `--fill-gate-coarse D` (two-level side-0
+  gate; auto when the slab's gate > L2/2, D least with coarse <= L2/4) and
+  `--fill-passes P` (ungated fill in region bands; auto least P with
+  nregion x 128 B / P <= L2/2, cap 4). Both key on the L2 size: on the 3070 they
+  switch on at 2^29-position slabs / 32,768 regions (c183, c194, AS276, c220),
+  and stay off on >= 16 MB-L2 cards at current sizes.
+- **Warp meeting points** (findings 185-186): warp-uniform trip + `__syncwarp()`
+  per entry in the `k_apply`/`k_apply_sparse` thread tier, `k_resieve_scatter[_coarse]`
+  and `k_fill_s0_dyn`; `pl_reduce` runs its final half-step once.
+- **Packed small-sieve table** (finding 186): one uint4 `{m, rt, magic,
+  g|lp<<24}` per entry; J must be < 2^24 (refused above). `k_build_summary_g`:
+  one warp per summary word.
+- **Special-q shape skip** (finding 187, relation-changing): `--q-shape-skip 4`
+  by default (`--no-q-shape-skip` = old output); off while shape passes run.
+- **Shape passes** (finding 188, relation-changing): `--q-shape-passes auto` by
+  default in standalone runs: a `--qrange` band with `--relations` is sieved in
+  N in-process passes (N = 3 at logI <= 14, 2 at logI 15, off at >= 16; needs
+  J <= I/2), pass K at `--logI L+K --J J>>K` on the pairs whose lattice wants that
+  shape, merged into one file with per-pass resume; chunked by q-span under
+  `--target-rels`. Off under a managed BOINC launch (opt in on the work-unit
+  command line). `--q-shape-passes off` restores the single-run output.
+
+**Refuted on the 3070** (finding 190 has the table): gate shift 2 and 4,
+`--slab-fill-ahead`, slab targets 2^28/2^30, big grid below lims 2^26,
+`--fill-threads 64`, `--no-fill-merge`, Montgomery batch inversion in
+`k_transform`, more MLP per thread in the fill walk/row tier, `--resieve-rows`
+at I14, allowance tightening, cheaper cofactor effort, lower mfb / mfb cap 96,
+q-shape skip threshold 3, shape passes N = 4, `--td-stream` as default.
+
+**Open after this round** (ranked list in `bench/optbench/SUMMARY.md`):
+cache factor bases across shape passes (per-pass setup 0.07-2.3 s); shape
+passes at logI 16 (large SNFS) and per-job B/width; per-q rectangle adaptation
+inside one run (CADO `adjust-strategy`); `k_apply` thread tier still 49% of AS276
+(8 B entries or a row-walk fill for m > region width); `k_fill_merged` is
+latency-bound on its atomics (47-80% of one-slab jobs); dynamic work stealing in
+non-coarse `k_resieve_scatter`; a rule for TD/resieve stream priority by
+job; slab 2^28 + gate 4 at logI 16 only; mid-size fill grids for lims 16-64M;
+transform batching across two q; cross-card confirmation of every rule above.
 
 ## Architecture
 
@@ -134,7 +207,8 @@ and the confirmed winner is saved per card and logI to
 `~/.config/cuda-sieve/tuned.txt`, which every `--pipeline` run on that
 machine applies (RUNBOOK, "tune.sh saves what wins"). The defaults above
 were chosen on the 5070 (sm_120). Since finding 162, pipeline runs on sm_89
-take a warp cut of 1024, on sm_86 and sm_89 at logI 16 a fill grid of 589824,
+take a warp cut of 1024, on sm_86 and sm_89 at logI 16 a fill grid of 589824
+(sm_86 also at any logI when max(rlim, alim) >= 2^26, finding 184),
 on every sm_120 card the ahead fill, and (finding 179) at logI <= 16 on cards
 with >= 48 MB L2 (when slab gate <= L2/3) `--fill-gate-shift 2`
 (`tuned_card_defaults`); row 44 has what each card wanted.

@@ -5,7 +5,7 @@
  * above the rectangle's own I/2J) maps the fixed I x J rectangle onto a
  * stretched (a, b) region of large norms and yields 0.3-0.9x its neighbours.
  * Given a rectangle 4^K times wider at the same area (logI + K, J >> K) it
- * yields like the balanced ones (findings/policy2.md section 2). The pipeline
+ * yields like the balanced ones (RESULTS.md finding 188). The pipeline
  * fixes logI at setup (factor-base split, slab plan, norm setup, small-sieve
  * tiers), so a pass is a whole band: --q-shape-pass K/N sieves only the pairs
  * of shape class K at logI + K. This driver runs those bands one after the
@@ -129,7 +129,7 @@ static int passes_scan(int argc, char **argv, passes_args_t *A)
 
 /* auto: N = 3 up to logI 14 (passes at I+1, I+2 <= I16), 2 at logI 15 (the
  * second pass at I16, 4 slabs), off above: I17's 16 slabs cost more per pair
- * than a wider rectangle recovers (findings/passes.md). */
+ * than a wider rectangle recovers (RESULTS.md finding 188). */
 static uint32_t passes_auto_n(int logI)
 {
     if (logI <= 14) return 3;

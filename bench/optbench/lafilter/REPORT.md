@@ -1,6 +1,6 @@
 # After the GPU siever: msieve filter / LA / sqrt vs sieve time (RTX 3070 host, 2026-12-06)
 
-Host: 16 hw threads, 62 GB RAM, one RTX 3070 (8 GB). Siever: a build of the final suite binary, `--pipeline --cofactor`, suite flags, consecutive 1M-q chunks (`sieve_range.sh`), GPU lock per chunk. msieve CPU = `third_party/msieve` (059b79e, CUDA only in poly-select stage 1). msieve GPU LA = `third_party/msieve-cuda` (branch msieve-lacuda-nfsathome, 0f25603, CUDA=86; recipe `build_msieve_cuda.sh`). Raw: `stages.tsv`, `sieve_times.tsv`, `scal_partial.tsv`, `logs/`. Load recorded in every row. A niced 4-thread CADO polyselect and the agent's own sieve chunks ran during the c110/c135/c143 CPU runs (load 6-9 on 16 threads). The c110 "quiet" numbers are from the earlier SUMMARY.md run.
+Host: 16 hw threads, 62 GB RAM, one RTX 3070 (8 GB). Siever: a build of the final suite binary, `--pipeline --cofactor`, suite flags, consecutive 1M-q chunks (`sieve_range.sh`), GPU lock per chunk. msieve CPU = `third_party/msieve` (059b79e, CUDA only in poly-select stage 1). msieve GPU LA = `third_party/msieve-cuda` (branch msieve-lacuda-nfsathome, 0f25603, CUDA=86; recipe `build_msieve_cuda.sh`). Raw: `stages.tsv`, `sieve_times.tsv`, `scal_partial.tsv`, `logs/`. Load recorded in every row. A niced 4-thread CADO polyselect and our own sieve chunks ran during the c110/c135/c143 CPU runs (load 6-9 on 16 threads). The c110 "quiet" numbers are from the earlier SUMMARY.md run.
 
 ## 1. Measured (seconds)
 

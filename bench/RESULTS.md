@@ -21705,3 +21705,246 @@ Ported into `bench/plattice.cuh`, `bench/bench_kernels.cu`, `bench/pipeline.cuh`
 Installed **2026-12-03 15:11**, Kyle's call (`work/port-hp-e14/install.sh`): fat **`3f4892a3`** (`7d95c4a6-dirty`, all 6 archs `sm_75..sm_120`, `make -q all` clean; prior installed `a5a9abfc` preserved at `work/port-hp-e14/bench_base`, new binary archived at `work/port-hp-e14/bench.installed.3f4892a3`).
 
 
+
+## Finding 182 — RTX 3070 optimisation round (2026-12-04/05): harness, suite, and what was measured
+
+All of findings 182-191 were measured on **one RTX 3070** (sm_86, 46 SM, 4 MB L2, 8 GB,
+power-capped ~250 W), CUDA 12.8, `GPU_ARCH=native`, as single-change experiments, each merged
+after a harness A/B and `make check`. The consolidated summary is `bench/optbench/SUMMARY.md`.
+Commit ids in findings 182-191 are those of the development branch these changes were taken
+from, not of this repository's history. **Nothing here was re-measured on the 5070 or any
+other card**: rules that key on L2 size or SM count say so. **Findings 184 and 189 describe
+two tuning items (an sm_86 fill-grid rule, the opt-in `--td-stream`) that are not in this tree;
+the numbers in 190-191 that include them are marked there.**
+
+- **Harness** (`1911a47`): `bench/optbench/run.sh` — fixed suite (`suite.tsv`), ABBA A/B with
+  warm-up, medians, spread, geomean, relation-set comparison (identical / same-set / DIFFER) and
+  a CPU re-verification of B's relations by the baseline's `--check-relations`. All GPU work
+  serialised by `flock -o` on one lock. Noise floor 0.3-0.6% per job on a quiet host with
+  `--warmup 1` (`baseline_profile.md`). Baseline binary `bench.base` = `8bba396`.
+- **Suite**: c135, c143, c147, c183, c194, AS276 (C208), snfs236 (reconstructed), plus
+  c110 (`6819334`: the whole job 240K-700K at I13; I13 beat CADO's I12 to the same uniques by
+  -15.5%), snfs240 (I15 `--sq-side 0`; I15 0.549 vs I16 0.730 ms/urel) and **c220**
+  (a 220-digit GNFS on our own generated number, see `oracle/c220.notes.md`, with `params.c220`
+  bounds at I16 J32768, 6.8 GB peak). c220 is the largest GNFS that fits 8 GB at CADO-style
+  bounds; a C250 at CADO's lims needs ~9-10 GB of factor base + bitmaps (~47.6 B/entry).
+- **Where the time went at base** (nsys): GPU 98.5-100% busy on every job; fill 47-74% of wall,
+  apply 23-49%, resieve 4-30%, TD 5-12%, transform 0.4-13%, cofactor 0.6-8.6%. On the 3070's 4 MB
+  L2 the fill gate (8 MB at 2^29-position slabs) and the 32,768-region append frontier (4 MB) do
+  not fit L2: the causes behind findings 183-184.
+- **Method lesson**: an A/B at fixed `--nq` mis-states any change that alters which q are sieved
+  (skip, passes): the B arm sieves further for the same pair count and the duplicates of the
+  extension are invisible. Such changes were judged by time to a unique-relation target, measured
+  end to end on c110 (real duplicates) and projected elsewhere (findings 187-188).
+
+## Finding 183 — Fill on a 4 MB L2: two-level side-0 gate and region-band fill passes (WIN, `01bca01`, `2ca44b8`)
+
+- **Coarse gate** (`--fill-gate-coarse D`, `01bca01`): side-0's gate probe goes first to an OR-fold
+  of 2^D gate bits that fits L2, the fine gate only under a set coarse bit. Records stored are
+  exactly the fine gate's -> byte-identical. Auto: on when the slab's gate > L2/2, D least with
+  coarse <= L2/4 (3070: D = 3 at 2^29 positions; off at <= 2^27; off on >= 16 MB-L2 cards at these
+  sizes). c194 `k_fill_s0_dyn` 17.4 -> 7.5-8.8 ms/slab (DRAM read 4.1 -> 1.2-1.5 GB), c194 30 q
+  -11.9%, c183 -6.5%; c147 (2 MB gate, fits) would lose 1-2%, hence the rule.
+- **Fill passes** (`--fill-passes P`, `2ca44b8`): the ungated fill runs in P launches over region
+  bands, so one band's append frontier fits L2 (bucket lines were written to DRAM 3.8-4.4x).
+  Auto: least P with nregion x 128 B / P <= L2/2, cap 4 (3070: P = 2 at 32,768 regions).
+  c194 -6.3%, c183 -7.2% on top of the coarse gate; side-1 DRAM writes 2.75 -> 1.78 GB per slab.
+- Harness (`out/20261204-141121-ab`, vs base): c183 -6.4%, c194 -17.5%, AS276 -7.1%, identical.
+- Refuted/neutral here: evict-first loads of walk state (0), batched gated walk for one-slab
+  plans (-0.6%, below the bar; not kept).
+- Risk: both rules key on `cudaDevAttrL2CacheSize`, not the architecture; they switch on only
+  where the gate/frontier outgrows L2 (3070, 3060, likely 3080/3090). Measured on the 3070 only.
+
+## Finding 184 — sm_86 per-card default: big fill grid by factor-base bound (WIN, `3f554e0`, `d7d65e4`; NOT in this tree)
+
+*This is a per-card tuning default, not new capability, and it is not part of this pull request;
+the measurement is kept as a record. The final-suite figures in finding 191 and in
+`bench/optbench/SUMMARY.md` include it.*
+
+`tuned_card_defaults()` gives sm_86 `--fill-blocks 589824` whenever max(rlim, alim) >= 2^26
+(before: only at logI 16). The deciding variable is factor-base size (~one walk thread per
+entry), not logI: big grid at lims >= 2^26 -5.6..-12.7% (snfs236, c183, snfs240 I15, AS276),
+below it +7.7% (c147), +14% (c110). On top of the fill work (`efca836`): c183 -7.5%, AS276 -17.1%,
+snfs240 -8.1%, snfs236 -5.6%. Output-identical. The same commit's gate-shift-4 rule (c194 -6.8%,
+AS276 -4.4% on base) became +3.6% on c183 once the coarse gate existed and was dropped
+(`d7d65e4`). Full-suite tune86 A/B vs base (`out/20261204-171428-ab`, 1 rep): geomean -8.6%.
+Risk: sm_86 rule, measured on the 3070 only; Ada unchanged (its C183 lost +2.1% with the big grid).
+
+## Finding 185 — Warp meeting points: pl_reduce, small-sieve thread tier, resieve (WIN, `a42bdb6`, `cc13f2b`, `02f995b`)
+
+- `pl_reduce` (`a42bdb6`): nvcc kept CADO's four in-loop return blocks in the loop, so the final
+  half-step ran ~4.3x per warp at 3 active lanes. The loop now records which test stopped it and
+  runs the half-step once. 106M host cases identical. snfs236 rational-side `k_transform`
+  1.43 -> 1.23 ms (-14%).
+- `k_apply` thread tier (`cc13f2b`): lanes drifted apart over the per-entry hit loop (0-1 trips
+  above the region width), so each setup load went out once per lane subset: 14 of 32 active
+  lanes, 2.3x the ideal sectors, 37.5 GB of L2 reads per AS276 slab. Warp-uniform trip count +
+  `__syncwarp()` per entry (same entries, same order -> identical cells): AS276 `k_apply` 37.0 ->
+  18.9 ms/slab, L2 reads 37.5 -> 9.4 GB. Same fix in `k_resieve_scatter[_coarse]` and
+  `k_apply_sparse` (`02f995b`).
+- Harness vs `e9b4c79` (`out/20261204-191646-ab`, 2 reps): c183 -7.4%, c194 -15.3%,
+  **AS276 -29.8%**, snfs236 -7.7%, all identical.
+- Refuted: Montgomery's trick in `k_transform` (block version +2% wall: a shared-memory transform
+  block cannot start beside k_apply's blocks; warp version slower); the same meeting point in
+  `fill_walk_thread` (neutral, -0.2%).
+- Risk: architecture-neutral control-flow fixes (Independent Thread Scheduling, Volta+); size of
+  the win depends on L2 bandwidth. Measured on the 3070 only.
+
+## Finding 186 — Packed small-sieve table, warp-synced `k_fill_s0_dyn`, coalesced summary build (WIN, `ceb8cc5`, `868da5c`, `74378b7`)
+
+- P1 (`ceb8cc5`): `ss_pack` stores `{m, rt, magic, min(g, 2^24-1) | lp << 24}` as one uint4,
+  one 16 B load per entry instead of five (18 B). Clamping g is exact for J < 2^24 (both callers
+  refuse larger J). AS276 apply stage -5.4%, c194 -4.1%.
+- F1 (`868da5c`): `k_fill_s0_dyn`'s entry loop gets the finding-185 meeting point
+  (structured if/else, `__syncwarp()` per entry): c194 fill -3%, AS276 -1.7%. Slabbed plans only.
+- S1 (`74378b7`): `k_build_summary_g` (3.9-4.5% of AS276/c194) read 64 consecutive words per
+  thread; now one warp per summary word, lane b ORs bit b's words, `__ballot_sync`. c194 -2.6%,
+  c147 -1.3%.
+- Harness vs r3 (`out/20261204-223034-ab`, `out/20261205-013920-ab`, 2 reps): c147 -2.1%,
+  c183 -1.4%, c194 -5.1%, AS276 -5.7%, snfs236 -1.0%, c143 -1.2%, c110 -1.5%, c135 -0.3%,
+  snfs240 -0.9%; all identical, min/max disjoint on every job.
+- Refuted: two rows / two lattice points per trip in the fill row tier and walk (+3%, then worse:
+  more live state moved the stall rather than shrinking it); `--resieve-rows` at I14 (neutral).
+- Risk: architecture-neutral; measured on the 3070 only.
+
+## Finding 187 — Special-q lattice-shape skip, threshold 4 (small WIN, relation-changing, `46d413c`..`9bb9009`)
+
+`sqgen_next` passes over a (q, rho) whose Gauss-reduced q-lattice (skewed metric, as `qlat_build`)
+has log2(|long|/|short|) > max(log2(I/2J), log2(skew/q)) + R (`--q-shape-skip R`, default 4;
+one-sided; never below the skew/q floor; `--qlist` never filtered; resume winds forward
+unfiltered). Why: per-pair yields are 2.4-3.4x over-dispersed vs Poisson on c135/c147/snfs236 and
+the basis ratio explains it (pairs at log2 r > 4 yield 0.3-0.66 of the band mean at the same cost
+per pair). Threshold 3 looked like -3% in a duplicate-blind projection but **loses 0.4-2.9% on
+c110's real-duplicate replay**, so R = 4. Time to target: c135/c147/snfs236 about -1.2..-1.5%
+(calibrated projection), c110 0..-0.24% (replay), c143 0; c183/c194/AS276/c220 skip nothing
+(byte-identical). Skip-run relations are a strict subset of the unskipped run's; verifier and
+msieve accept them. Not card-specific. **Superseded where finding 188's passes run** (the skip is
+off while passes run).
+Doc-only results from the same series (user parameters, RUNBOOK updated, `e50729a`): lowering mfb
+on 3LP GNFS sides costs 14-28% per relation (c183/c194); the RUNBOOK's "cap mfb at 96" now costs
+AS276 +19% per relation on the 3070 (cofactorisation is 1.3% of its wall); snfs236's rational 2LP
+(`mfbr 62`) is 4.4% cheaper per relation at q = 60M but needs ~13% more q (inside the uncertainty).
+
+## Finding 188 — Shape passes: widen the rectangle for stretched q-lattices, in one invocation, default auto (WIN, relation-changing, `c4f0bd8`, `ef6a5b7`, `32c0df1`, `9b9106d`, `76c8de7`)
+
+Instead of skipping stretched lattices (finding 187), sieve them with a rectangle that matches:
+pass K runs `--logI L+K --J J>>K` (same area) on only the pairs whose excess
+e = log2(|long|/|short|) - max(log2(I/2J), log2(skew/q)) puts them in class K (class 0 for e < B = 1,
+then 1 + floor((e-B)/2), capped at N-1). c135 per-class: pairs with e > 4 yield 51.5 urel/pair at
+I13 but 97.9 at I15 J1024, at lower ms/pair; I16 costs +37% per pair at c135 (4 slabs), so N = 3.
+- `--q-shape-pass K/N[@B]` (`c4f0bd8`): one class per run. `--q-shape-passes auto|off|N[@B]`
+  (`ef6a5b7`..`76c8de7`): one invocation re-enters `bench_main_impl` per pass with a rewritten argv
+  (`--maxbits` pinned to the base logI so the FB is unchanged) and merges into the one relation
+  file; under `--target-rels` the range is cut into chunks of <= 10% of their first q, each chunk
+  runs all its passes; resume is per pass (SIGTERM/SIGKILL mid-run -> byte-identical final file);
+  fingerprint carries `qpass`. auto: N = 3 at logI <= 14, N = 2 at logI 15 (snfs240 2@1: I16 J8192
+  is one slab and 5% cheaper per pair than I15), off at logI >= 16, needs J <= I/2 and a class-0
+  pair in the first chunk; off under a managed BOINC launch (hosts are validated against each other).
+- Fixed range, all pairs (steady s/urel): c135 -7.3..-7.4%, c147 -7.3..-7.9%, snfs236 -5.8%,
+  snfs240 -3.3%, c143 -3.7% (+4-8% uniques per pair at equal cost). Short fixed bands at SNFS
+  size pay (N-1) FB loads (~1.3-2.3 s each): snfs236 80-s band 0.0% wall.
+- **Time to target, c110 complete job (real duplicates)**: vs the round-1 default (skip 4),
+  ~-1.7..-2.2% (passes reach the base's 7.25M uniques at q ~669K instead of 700K); see finding
+  191 for the final measurement vs bench.base. Projected: c135/c147/snfs236 -4..-6%, snfs240 and
+  c143 -2..-3%. c183 (q ~ skew: every pair class 0), c194/c220 (I16) and AS276 (I17): one pass,
+  byte-identical (harness `out/20261205-023900-ab`).
+- Correctness: merged file equals the three separate runs (sorted-identical); 30,127 sampled
+  relations across all passes rebuild both norms; msieve reads them without error; `make check`
+  passes with the default on (it caught three driver bugs, fixed in `32c0df1`).
+- Risk: the yield gain is geometry (any card); the per-pair cost of the wider shapes and the
+  per-pass setup were measured on the 3070 only.
+
+## Finding 189 — Trial division on a greatest-priority stream (`--td-stream`, opt-in, MIXED, `0fe3dd4`, `7dfadda`; NOT in this tree)
+
+*Marginal (+-1.5%, default off), so not part of this pull request; the measurement is kept as a record.*
+
+On the small jobs the sieve stream idled 22% of the wall because the host issued the intersect
+late: it was blocked in TD's waits (E[14] 1.88 ms/q, phase-1 sync 0.78 ms/q) while TD's ~25 small
+launches per q sat at priority 0 behind fill/apply blocks. `--td-stream` moves all of TD to a
+created **blocking** stream at the greatest priority (blocking keeps every legacy-stream op ordered
+against it both ways). c135 3.11 -> 3.08 ms/q (the same stream at least priority: 3.12), E[14]
+wait 1.88 -> 1.35 ms/q, sieve-stream idle 22 -> 11.6%. Harness rep 0 vs r3: c135 -1.3%,
+c143 -1.5%, but c147 +0.4%, c183 +0.9%, c110 +1.4% (TD or resieve large enough to take SMs from
+the sieve chain). **Committed opt-in, default off** (output-identical either way). Resieve back at
+low priority: c135 -2.6% more but c147 +2.6%: needs a rule. Small-geometry knobs (fill grid
+2304, merge cut 4/16, `--fill-skip57`, bkthresh 2I, gate shift 1-2, 368 blocks): no win.
+
+## Finding 190 — Refuted or neutral on the RTX 3070 (do not retry without a new reason)
+
+(The per-experiment records named in the last column, `tune86`, `fill`, `xform`, `apply2`,
+`policy`, `policy2` and `small`, are not part of this tree; their numbers are quoted here.)
+
+| line of work | result | source |
+|---|---|---|
+| `--fill-gate-shift 2` (any job) | +0.8..+10.4% at base; level after finding 183 | tune86 |
+| `--fill-gate-shift 4` on sm_86 | won at base (c194 -6.8%), +3.6% c183 after the coarse gate: dropped | tune86 `d7d65e4` |
+| `--slab-fill-ahead` on sm_86 | c194 +14..+23%, snfs240 I16 +9.7%, AS276 +12.8% | tune86 |
+| slab target 2^30 / 2^28 | 2^30 +9.6% AS276, 6.3 GB; 2^28 c194 +9.1%, AS276 +7.7% (snfs240 I16 -3.7% only) | tune86 |
+| big fill grid below lims 2^26 | c147 +7.7%, c110 +14% | tune86 |
+| `--fill-threads 64` | neutral at I16/I17, c183 +6.0% | tune86 |
+| `--no-fill-merge` | c143 +6.6% | tune86 |
+| evict-first walk-state loads; batched gated one-slab walk | 0 / -0.6% | fill |
+| Montgomery batch inverse in `k_transform` | +2% wall (block), slower kernel (warp) | xform |
+| warp meeting point in `fill_walk_thread` | neutral | xform |
+| two rows / two lattice points per trip (fill MLP) | +3% fill, then worse | apply2 |
+| `--resieve-rows` at I14 | neutral/loss | apply2 |
+| side-0 allowance tightening (old MASTER D5) | 0 on c183/AS276/c194 with norm gate + sparse apply | policy |
+| side-1 allowance slack 0 | +0.4-1.3% rel/s, inside noise: not adopted | policy |
+| `--cof-abort 1`, ECM one step lower, 3 rounds | worse or 0 after extension | policy |
+| mfb cap 96 / lower mfb on 3LP sides | +14..+28% per relation (AS276 +19%) | policy |
+| q-shape skip threshold 3 | loses 0.4-2.9% on c110 replay | policy |
+| shape passes N = 4 at I13; whole-job I14 for c135 | I16 +37%/pair; +3% per urel on balanced lattices | policy2 |
+| `--td-stream` as default | c147/c183/c110 +0.4..+1.4% | small |
+| TD stream-priority lead on large jobs | card 97.8-99.9% busy, no idle gaps to fill | apply2 |
+
+## Finding 191 — Final full-suite A/B (bench.base vs development tip `fcef0e9`) and an end-to-end c110 factorisation
+
+**Caveat for this tree:** `fcef0e9` included the sm_86 fill-grid rule of finding 184 (it applies when
+max(rlim, alim) >= 2^26: c183, c194, AS276, snfs236, snfs240, c220), which this tree does not have, and the
+banded gated fill and the opt-in VRAM flags came later. c110, c135, c143 and c147 (lims below 2^26) are
+not affected by the grid rule. Read the large-job rows as an upper bound for this tree.
+
+Run `bench/optbench/run.sh ab bench.base bench.final.fcef0e9 --reps 3 --warmup 1`, all 10 suite
+jobs, nothing else on the GPU or host (`bench/optbench/out/20261205-030801-ab/report.txt`). `make
+check` on `fcef0e9`: all gates passed (the same 3 SKIPs and the must-FAIL controller control as
+the baseline). Ordered by GNFS-equivalent size (SNFS: 0.56 x difficulty + 30):
+
+| job (GNFS-eq) | base ms/urel | final ms/urel | delta (wall) | delta (steady) | spread A / B | relations |
+|---|---:|---:|---:|---:|---:|---|
+| c110 (whole job 240K-700K) | 0.0147 | 0.0133 | -9.4% | -12.0% | 0.53 / 0.54% | differ by design: 7,380,743 -> 7,673,899 uniq, verify PASS |
+| c135 | 0.0353 | 0.0302 | -14.4% | -16.0% | 0.61 / 0.15% | differ: 2,380,796 -> 2,579,226, PASS |
+| c143 | 0.0512 | 0.0449 | -12.4% | -13.6% | 0.23 / 0.26% | differ: 1,743,903 -> 1,787,493, PASS |
+| c147 | 0.1040 | 0.0848 | -18.4% | -19.9% | 0.16 / 0.17% | differ: 840,272 -> 912,823, PASS |
+| snfs236 (~162) | 0.3379 | 0.2883 | -14.7% | -19.8% | 0.20 / 0.14% | differ: 265,197 -> 286,937, PASS |
+| snfs240 (~164) | 0.5486 | 0.4334 | -21.0% | -22.5% | 0.07 / 0.04% | differ: 173,381 -> 184,564, PASS |
+| c183 | 1.6586 | 1.2212 | -26.4% | -27.0% | 0.30 / 0.09% | identical, PASS |
+| c194 | 3.2033 | 2.1536 | -32.8% | -34.3% | 0.04 / 0.06% | identical, PASS |
+| AS276 (C208) | 9.2954 | 4.7963 | **-48.4%** | -51.0% | 0.21 / 0.20% | identical, PASS |
+| c220 | 11.1513 | 7.9763 | -28.5% | -33.7% | 0.06 / 0.06% | differ: 11,531 -> 11,863 (skip), PASS |
+
+Geomean -23.5% (steady -26.0%). Every job's min/max ranges are disjoint; B's relation files
+were identical across its 3 reps on every job. The relation-changing rows are fixed-`--nq` (or
+fixed-range) numbers, which overstate time-to-target for the skip/passes share (finding 187-188).
+**c220 is not byte-identical**: at q = 400M the shape skip passes over 18 of the first 318 pairs
+(its lattices are stretched there, unlike c183/c194/AS276), so B sieves 18 further pairs;
+only-A 366 / only-B 698 relations, +2.9% uniques per sieved pair, all verified. c183/c194/AS276
+are byte-identical (shape passes: auto off at logI >= 16, one pass at c183; skip: nothing skipped).
+
+**c110 time to target, measured end to end** (`--qrange 240000: --target-rels`, same flags as the
+suite row, one run each, wall from launch to exit, unique by (a,b)):
+
+| | target-rels | raw | unique | wall | to 7,388,363 uniq |
+|---|---:|---:|---:|---:|---:|
+| bench.base | 9,226,835 | 9,238,159 | 7,388,363 | 108.45 s | 108.45 s |
+| bench.final (passes auto, 8 chunks x 3 passes, q to 672,521) | 9,450,000 | 9,469,061 | 7,352,223 | 99.35 s | ~99.97 s |
+
+The final run stopped 36,140 uniques short of the base's; its last chunk added 788,364 uniques in
+13.51 s, so the shortfall is ~0.62 s: **-7.8% time to the same unique count** (vs -9.4% from the
+fixed-range A/B).
+
+**End-to-end factorisation (CPU msieve, `third_party/work/c110-final`, `-t 8`)**: the final
+run's 9,469,061 relations, unmodified, first attempt: `-nc1` 51 s (2,116,838 duplicates, 7,413,156
+unique incl. msieve's free relations; 263,398 cycles, need 253,815), `-nc2` 43 s (matrix
+**253,378 x 253,604**, 90.6 MB, 94.59/col; 29 dependencies), `-nc3` 11 s: both p55 factors equal
+`oracle/c110.factors.txt`. No relation was rejected. Total c110 on this box: ~100 s GPU sieve +
+~105 s CPU post-processing.
