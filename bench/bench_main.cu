@@ -164,7 +164,29 @@ static void usage(void)
 "                   log2(skew/q) if larger, the least a q < skew allows): such a\n"
 "                   lattice maps the sieve rectangle onto a stretched region\n"
 "                   of large norms and yields well below its neighbours\n"
-"                   [4]; 0 or --no-q-shape-skip = sieve every pair\n"
+"                   [4; 0 under --q-shape-pass and while the default\n"
+"                   --q-shape-passes runs]; 0 or --no-q-shape-skip =\n"
+"                   sieve every pair\n"
+"  --q-shape-pass K/N[@B]  with --qrange, sieve the range in N runs (2..4),\n"
+"                   this being run K: pass the run logI + K and J >> K (same\n"
+"                   area, rectangle 4^K times wider) and only the pairs whose\n"
+"                   basis ratio excess over the BASE rectangle (the one of run\n"
+"                   0) is in class K: 0 below B [1], then steps of 2 (class\n"
+"                   N-1 takes the rest). The N runs partition the pairs.\n"
+"  --q-shape-passes auto|off|N[@B]  with --pipeline --qrange --relations,\n"
+"                   sieve every pair of the band at the rectangle its lattice\n"
+"                   wants, in one invocation: the range is cut into chunks and\n"
+"                   each chunk is sieved in N passes (the --q-shape-pass runs\n"
+"                   above, in-process), appended to the one relation file.\n"
+"                   --nq counts pairs of all passes; --target-rels is checked\n"
+"                   after every pass. auto: N 3 at logI <= 14, 2 at logI 15,\n"
+"                   off above, off under a BOINC client, with --qlist,\n"
+"                   --candidates, an explicit --q-shape-skip or --q-shape-pass\n"
+"                   [auto]\n"
+"  --q-shape-chunk S|Np  with --q-shape-passes and --target-rels, aim for\n"
+"                   chunks of about S seconds, or of exactly N pairs (all\n"
+"                   passes; reproducible) [auto: 10%% of the chunk's first q,\n"
+"                   or more where the passes' setup would exceed 2%% of it]\n"
 "  --target-rels N  stop once N relations have been collected. Checked at\n"
 "                   flush boundaries, so it overshoots by under a flush.\n"
 "                   Pair with --qrange MIN: to sieve upward until satisfied.\n"
@@ -1800,8 +1822,25 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
         else if (!strcmp(argv[i], "--q-shape-skip") && i + 1 < argc) {
             if (parse_nonnegative_double_arg("--q-shape-skip", argv[++i],
                                              &cfg.q_shape_skip)) return 1;
+            cfg.q_shape_skip_set = 1;
         }
-        else if (!strcmp(argv[i], "--no-q-shape-skip")) cfg.q_shape_skip = 0.0;
+        else if (!strcmp(argv[i], "--no-q-shape-skip")) { cfg.q_shape_skip = 0.0; cfg.q_shape_skip_set = 1; }
+        /* Handled by the driver in main() (bench_passes_main); reaching here
+         * means it declined, so the value was validated there. */
+        else if ((!strcmp(argv[i], "--q-shape-passes") ||
+                  !strcmp(argv[i], "--q-shape-chunk")) && i + 1 < argc) ++i;
+        else if (!strcmp(argv[i], "--q-shape-pass") && i + 1 < argc) {
+            const char *a = argv[++i];
+            unsigned k = 0, n = 0; double b = 1.0; int used = 0;
+            if (sscanf(a, "%u/%u%n", &k, &n, &used) != 2 ||
+                (a[used] && (a[used] != '@' || sscanf(a + used + 1, "%lf", &b) != 1)) ||
+                n < 2 || n > 4 || k >= n || !(b >= 0.0 && b <= 8.0)) {
+                fprintf(stderr, "--q-shape-pass wants K/N[@B] with 0 <= K < N,"
+                                " 2 <= N <= 4, 0 <= B <= 8\n");
+                return 1;
+            }
+            cfg.q_shape_pass_k = k; cfg.q_shape_pass_n = n; cfg.q_shape_pass_b = b;
+        }
         else if (!strcmp(argv[i], "--qlist") && i + 1 < argc) {
             if (bench_boinc_resolve_path("--qlist", argv[++i], &cfg.qlist)) return 1;
         }
@@ -1958,6 +1997,7 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
      * assignment after polynomial loading meant --logI 17 was validated with
      * logI 17 but the stale I15 J=16384, then silently changed to 65536 later. */
     if (!J_set) cfg.J = 1u << (cfg.logI - 1);
+    if (cfg.q_shape_pass_n && !cfg.q_shape_skip_set) cfg.q_shape_skip = 0.0;
     if (cfg.cofgate && !cfg.td_verify) {
         fprintf(stderr, "--cofgate requires TD verification; remove"
                         " --no-td-verify\n");
@@ -2863,7 +2903,10 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
              * `return run_cofac(...)`, and each of them reaches main() and
              * exit() -- which tears down stdio and runs atexit handlers while
              * a live watchdog thread may be mid-report. */
-            atexit(wd_stop);
+            {   /* once: the --q-shape-passes driver re-enters this */
+                static int wd_atexit = 0;
+                if (!wd_atexit) { atexit(wd_stop); wd_atexit = 1; }
+            }
             wd_phase("setup");
         }
 #ifdef HAVE_BOINC
@@ -2995,7 +3038,8 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
             "--resieve-scan-cap", "--resieve-scan-pairs", "--no-row-cap",
             "--norm-gate", "--no-norm-gate",
             "--sparse-apply", "--no-sparse-apply", "--sparse-apply-rows",
-            "--q-shape-skip", "--no-q-shape-skip",
+            "--q-shape-skip", "--no-q-shape-skip", "--q-shape-pass",
+            "--q-shape-passes", "--q-shape-chunk",
             "--tuned", "--no-tuned", NULL
         };
         int nbad = 0;
@@ -3162,7 +3206,10 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
                 ckpt_lock_held[0] = 0;
                 return 1;
             }
-            atexit(ckpt_unlock_held);
+            {   /* once: the --q-shape-passes driver re-enters this */
+                static int unlock_atexit = 0;
+                if (!unlock_atexit) { atexit(ckpt_unlock_held); unlock_atexit = 1; }
+            }
         }
         if (cfg.relations) {
             char part[CKPT_PATH_MAX], cpath[CKPT_PATH_MAX];
@@ -3606,12 +3653,19 @@ resume_artifacts_ready:
              * stop early and report "q range exhausted" on a range that is
              * nowhere near it, so when resuming the count limit is enforced by
              * run_pipeline's own nqdone check instead. */
+            /* The base rectangle's own ratio: a shape pass K runs with
+             * logI + K and J >> K, i.e. log2(I/2J) + 2K. */
+            const double shape_c0 =
+                log2((double)(1u << cfg.logI) / (2.0 * (double)cfg.J)) -
+                2.0 * (double)cfg.q_shape_pass_k;
             qgen = sqgen_create(&POLY, cfg.sq_side, cfg.qmin, cfg.qmax,
                                 cfg.resume ? 0 : cfg.nq_max);
             if (!qgen) return 1;
-            if (!cfg.resume)
-                sqgen_set_shape_skip(qgen, POLY.skew, cfg.q_shape_skip,
-                                     log2((double)(1u << cfg.logI) / (2.0 * (double)cfg.J)));
+            if (!cfg.resume) {
+                sqgen_set_shape_skip(qgen, POLY.skew, cfg.q_shape_skip, shape_c0);
+                sqgen_set_shape_pass(qgen, cfg.q_shape_pass_k, cfg.q_shape_pass_n,
+                                     cfg.q_shape_pass_b);
+            }
             ql = (qsel_t *)malloc(sizeof(*ql));
             if (!ql) { sqgen_free(qgen); return 1; }
             qr = sqgen_next(qgen, ql);
@@ -3662,14 +3716,21 @@ resume_artifacts_ready:
             }
             /* Set AFTER the resume wind-forward: the checkpointed pair is
              * sieved even if a changed threshold would now pass over it. */
-            if (cfg.resume)
-                sqgen_set_shape_skip(qgen, POLY.skew, cfg.q_shape_skip,
-                                     log2((double)(1u << cfg.logI) / (2.0 * (double)cfg.J)));
+            if (cfg.resume) {
+                sqgen_set_shape_skip(qgen, POLY.skew, cfg.q_shape_skip, shape_c0);
+                sqgen_set_shape_pass(qgen, cfg.q_shape_pass_k, cfg.q_shape_pass_n,
+                                     cfg.q_shape_pass_b);
+            }
             if (cfg.q_shape_skip > 0.0)
                 printf("band: special-q whose reduced lattice has log2(long/short)"
                        " more than %.2f above max(log2(I/2J) = %.2f, log2(skew/q)) are passed over"
-                       " (--q-shape-skip)\n", cfg.q_shape_skip,
-                       log2((double)(1u << cfg.logI) / (2.0 * (double)cfg.J)));
+                       " (--q-shape-skip)\n", cfg.q_shape_skip, shape_c0);
+            if (cfg.q_shape_pass_n)
+                printf("band: shape pass %u of %u: only pairs of class %u (excess over"
+                       " the base rectangle's log2(I/2J) = %.2f, first boundary %.2f,"
+                       " width 2) are sieved (--q-shape-pass)\n",
+                       cfg.q_shape_pass_k, cfg.q_shape_pass_n, cfg.q_shape_pass_k,
+                       shape_c0, cfg.q_shape_pass_b);
             if (cfg.qmax)
                 printf("band: generated prime special-q roots on side %d in"
                        " [%llu, %llu]\n", cfg.sq_side,
@@ -4257,6 +4318,8 @@ resume_artifacts_ready:
     return rc;
 }
 
+#include "passes.cuh"
+
 int main(int argc, char **argv)
 {
     int rc;
@@ -4280,7 +4343,10 @@ int main(int argc, char **argv)
     if (*runlog_build_defs())
         fprintf(stderr, "*** PRICING BUILD: %s -- relations from this binary"
                 " are NOT production output ***\n", runlog_build_defs());
-    rc = bench_main_impl(argc, argv, &outcome);
+    /* --q-shape-passes (default auto): the band as N in-process passes, or
+     * the single band when the driver does not apply. */
+    if (!bench_passes_main(argc, argv, &outcome, &rc))
+        rc = bench_main_impl(argc, argv, &outcome);
     if (rc != 0 && outcome == BENCH_OUTCOME_OK) outcome = BENCH_OUTCOME_FAILED;
     /* BEFORE bench_boinc_finish, because that one does not come back:
      * boinc_finish() ends in _exit()/TerminateProcess(), which skips atexit,

@@ -635,7 +635,17 @@ ROWS="$TMP/rows.txt"; : > "$ROWS"
 # neither number should be trusted.
 report_memory() {   # $@ = this geometry's bench output files
     awk '
-      FNR == 1 { stage_done = (nstage > 0) }
+      # One figure per file: the largest steady state in it. Under
+      # --q-shape-passes a file holds one band per pass, at different
+      # geometries, so their spread is not contention -- and the widest pass
+      # is the one to size the card from.
+      function fold() {
+          if (!fhave) return
+          if (nuse == 0 || fmax < lo) lo = fmax
+          if (nuse == 0 || fmax > hi) { hi = fmax; last_free = ffree }
+          nuse++; fhave = 0
+      }
+      FNR == 1 { fold(); stage_done = (nstage > 0) }
       /device memory by stage/ { inb = 1; next }
       inb && / GB   \(/ {
           if (stage_done) next
@@ -651,11 +661,12 @@ report_memory() {   # $@ = this geometry's bench output files
       /steady state/ {
           inb = 0
           u = $5 + 0; card = $10; f = $12; gsub(/\(/, "", f)
-          if (nuse == 0 || u < lo) lo = u
-          if (nuse == 0 || u > hi) hi = u
-          nuse++; last_free = f
+          if (!fhave || u > fmax) { fmax = u; ffree = f }
+          fhave = 1
+          if (nstage > 0) stage_done = 1   # stages of the first band only
       }
       END {
+          fold()
           if (nuse == 0) { print "  memory: not reported (no sample completed)"; exit }
           spread = hi - lo
           if (spread > 0.05)
@@ -746,20 +757,32 @@ for geom in "${GEOMS[@]}"; do
         # they must report the same memory; disagreement is the contention
         # signal, and it is free to collect since the runs already happened.
         grep -q 'steady state' "$TMP/$tag.out" && MEM_SRCS+=("$TMP/$tag.out")
-        pairs=$(grep -oP -- '--- band of \K[0-9]+' "$TMP/$tag.out" | head -1)
+        # tail, not head: under --q-shape-passes (default auto at logI <= 15)
+        # every pass prints its own band summary and the driver's summary of
+        # all of them comes LAST; a single band prints one.
+        pairs=$(grep -oP -- '--- band of \K[0-9]+' "$TMP/$tag.out" | tail -1)
         rel=$(grep -oP 'total relations\s+\K[0-9]+' "$TMP/$tag.out" | tail -1)
         # Pairs the generator passed over for lattice shape (--q-shape-skip)
         # are part of the q-interval: they count as observed for the yield
         # normalization, and as costing nothing for the time projection.
         skipped=$(grep -oP 'passed over for lattice shape \K[0-9]+' "$TMP/$tag.out" | tail -1)
+        # Shape passes sieve every pair (each pass leaves the others' pairs to
+        # them, which is not a skip), so the driver's pair count is the whole
+        # interval.
+        grep -q -- '--- band of [0-9]* special-q (all passes)' "$TMP/$tag.out" && skipped=0
         # COMPLETE, not the plain 'wall clock per q'. The plain line excludes
         # cofac_tail, the final flush after the band -- and a sample this short
         # never reaches an in-loop flush (CQ_FLUSH is 131072 candidates, ~67
         # special-q), so on these windows that tail IS the whole
         # cofactorisation. Reading the exclusive number understated the C194
         # projection by about 30%. Falls back for a run without --cofactor.
-        ms=$(grep -oP 'wall clock per q, COMPLETE\s+\K[0-9.]+' "$TMP/$tag.out" | head -1)
-        [ -n "$ms" ] || ms=$(grep -oP 'wall clock per q\s+\K[0-9.]+' "$TMP/$tag.out" | head -1)
+        #
+        # tail for the same reason as the pair count: the passes' driver
+        # prints the all-pass COMPLETE last (the sum of the passes' complete
+        # band times over all their pairs; each pass's setup is excluded like
+        # a single band's, and is <= 1% of a chunk in a long run).
+        ms=$(grep -oP 'wall clock per q, COMPLETE\s+\K[0-9.]+' "$TMP/$tag.out" | tail -1)
+        [ -n "$ms" ] || ms=$(grep -oP 'wall clock per q\s+\K[0-9.]+' "$TMP/$tag.out" | tail -1)
         bw=$(grep -oP 'board=\K[0-9.]+' "$TMP/$tag.log" 2>/dev/null |
              awk '{s+=$1;n++} END{if(n)printf "%.1f",s/n}')
         if [ -z "${pairs:-}" ] || [ -z "${rel:-}" ] || [ -z "${ms:-}" ]; then

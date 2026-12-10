@@ -273,12 +273,26 @@ extern "C" int bench_boinc_resolve_path(const char *option,
     return 0;
 }
 
+/* The --q-shape-passes driver runs several bands in one task; each reports
+ * its own 0..1, which this maps into the share of the task it stands for. */
+static double fraction_offset = 0.0, fraction_scale = 1.0;
+
+extern "C" void bench_boinc_fraction_map(double offset, double scale)
+{
+    if (!std::isfinite(offset) || !std::isfinite(scale) || scale < 0.0) {
+        offset = 0.0; scale = 1.0;
+    }
+    fraction_offset = offset;
+    fraction_scale = scale;
+}
+
 extern "C" void bench_boinc_fraction_done(double fraction_done)
 {
 #ifdef HAVE_BOINC
     int rc;
 
     if (boinc_state != BOINC_READY || !std::isfinite(fraction_done)) return;
+    fraction_done = fraction_offset + fraction_scale * fraction_done;
     if (fraction_done < 0.0) fraction_done = 0.0;
     if (fraction_done > 1.0) fraction_done = 1.0;
     /* BOINC requires successive values to be nondecreasing. Keep that

@@ -837,7 +837,7 @@ cat >$TMP/q3 <<EOF
 120000103 21725368
 EOF
 gout=$(./bench --pipeline --cadofb $FB --poly $POLY \
-       --qrange 120000000:120000200 --nq 3 --target-rels 999999 $PIN \
+       --qrange 120000000:120000200 --nq 3 --target-rels 999999 $PIN --q-shape-passes off \
        --relations $TMP/qgen.txt 2>&1 || true)
 lout=$(./bench --pipeline --cadofb $FB --poly $POLY --qlist $TMP/q3 --nq 10 $PIN \
        --relations $TMP/qlist.txt 2>&1 || true)
@@ -887,7 +887,7 @@ fi
 # (ECM both sides, 4 rounds of 8 curves, B1/B2 100/3000 on side 0 and
 # 140/4200 on side 1), so a change of default does not move ROW0_WANT.
 ROW0_WANT=365
-C135="--pipeline --cofactor --poly ../oracle/c135.job --logI 13 --J 4096 --region 13 --maxbits 13 --sq-side 1 --lambda0 1.89 --lambda1 1.94 --allowance 58.2 --allowance0 54.81 --cof-ecm --cof-rounds 4 --ecm-curves 8 --ecm-b1-0 100 --ecm-b2-0 3000 --ecm-b1-1 140 --ecm-b2-1 4200 --qrange 1866083:1866084 --no-q-shape-skip"
+C135="--pipeline --cofactor --poly ../oracle/c135.job --logI 13 --J 4096 --region 13 --maxbits 13 --sq-side 1 --lambda0 1.89 --lambda1 1.94 --allowance 58.2 --allowance0 54.81 --cof-ecm --cof-rounds 4 --ecm-curves 8 --ecm-b1-0 100 --ecm-b2-0 3000 --ecm-b1-1 140 --ecm-b2-1 4200 --qrange 1866083:1866084 --no-q-shape-skip --q-shape-passes off"
 if ./bench $C135 --relations $TMP/row0.txt > $TMP/row0.out 2>&1; then
     got=$(grep -vc '^#' $TMP/row0.txt || true)
     nab=$(grep -c '^43551,2:' $TMP/row0.txt || true)

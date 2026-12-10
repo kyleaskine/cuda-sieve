@@ -212,6 +212,13 @@ static inline void ckpt_job_text(const poly_t *P, const bench_cfg_t *cfg,
                 cfg->ecm_b1[0], cfg->ecm_b1[1], cfg->ecm_b2[0], cfg->ecm_b2[1],
                 cfg->ecm_curves, cfg->cof_abort_side[0], cfg->cof_abort_side[1],
                 cfg->cof_rounds, cfg->cof_budget);
+    /* A shape pass sieves only its class of the band's pairs: resuming its
+     * .part as a whole-band run (or as another pass) would mix pair sets.
+     * Appended only when a pass is set, so every other run's fingerprint is
+     * unchanged. */
+    if (cfg->q_shape_pass_n)
+        ckpt_fp_cat(out, n, &k, " qpass=%u/%u@%.17g", cfg->q_shape_pass_k,
+                    cfg->q_shape_pass_n, cfg->q_shape_pass_b);
     /* Norm mode (horner vs interp) is deliberately excluded: relations from
      * both are valid and exact-verified, so checkpoints written before or
      * across the --norm interp default switch resume seamlessly. */

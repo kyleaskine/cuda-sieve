@@ -490,6 +490,8 @@ struct sqgen {
     double skew, max_log2_ratio;        /* shape skip; max_log2_ratio 0 = off */
     double center_log2_ratio;           /* the rectangle's own ratio, log2(I/2J) */
     uint64_t skipped;
+    uint32_t pass_k, pass_n;            /* shape pass K of N; pass_n 0 = off  */
+    double pass_b;                      /* first class boundary (excess)     */
 };
 
 /* log2 of |long| / |short| for the Gauss-reduced q-lattice of (q, rho), in
@@ -536,6 +538,28 @@ void sqgen_set_shape_skip(sqgen_t *G, double skew, double max_log2_ratio,
     G->skew = skew;
     G->center_log2_ratio = center_log2_ratio;
     G->max_log2_ratio = (skew > 0.0 && max_log2_ratio > 0.0) ? max_log2_ratio : 0.0;
+}
+
+void sqgen_set_shape_pass(sqgen_t *G, uint32_t k, uint32_t n, double first)
+{
+    if (!G) return;
+    G->pass_k = k;
+    G->pass_n = (G->skew > 0.0 && n > 1 && k < n) ? n : 0;
+    G->pass_b = first;
+}
+
+int sqgen_shape_class(double excess, uint32_t n, double first)
+{
+    double c;
+    if (n < 2 || !(excess >= first)) return 0;
+    c = 1.0 + floor((excess - first) / 2.0);
+    return c >= (double)(n - 1) ? (int)(n - 1) : (int)c;
+}
+
+double sqgen_pair_excess(const sqgen_t *G, uint64_t q, uint64_t rho)
+{
+    if (!G || !(G->skew > 0.0)) return 0.0;
+    return sq_basis_log2_ratio(q, rho, G->skew) - sq_shape_floor(G, q);
 }
 
 uint64_t sqgen_skipped(const sqgen_t *G)
@@ -596,11 +620,15 @@ int sqgen_next(sqgen_t *G, qsel_t *out)
         while (G->iroot < G->nroot) {
             out->q = G->current_q;
             out->rho = G->roots[G->iroot++];
-            if (G->max_log2_ratio > 0.0 &&
-                sq_basis_log2_ratio(out->q, out->rho, G->skew) >
-                    sq_shape_floor(G, out->q) + G->max_log2_ratio) {
-                G->skipped++;
-                continue;
+            if (G->max_log2_ratio > 0.0 || G->pass_n) {
+                const double ex = sq_basis_log2_ratio(out->q, out->rho, G->skew) -
+                                  sq_shape_floor(G, out->q);
+                if ((G->max_log2_ratio > 0.0 && ex > G->max_log2_ratio) ||
+                    (G->pass_n && (uint32_t)sqgen_shape_class(ex, G->pass_n,
+                                                              G->pass_b) != G->pass_k)) {
+                    G->skipped++;
+                    continue;
+                }
             }
             G->emitted++;
             return 1;

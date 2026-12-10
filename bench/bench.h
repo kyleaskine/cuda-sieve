@@ -453,6 +453,10 @@ int  bench_boinc_gpu_device(void);
 int  bench_boinc_resolve_path(const char *option, const char *logical_name,
                               const char **resolved_name);
 void bench_boinc_fraction_done(double fraction_done);
+/* Every later fraction reported is offset + scale * fraction (still clamped
+ * to [0, 1] and kept nondecreasing): for a driver running several bands in
+ * one task. (0, 1) is the identity. */
+void bench_boinc_fraction_map(double offset, double scale);
 /* `status` is the process exit status; `outcome` is what the run actually did,
  * and it is the one that decides how BOINC is told. They are separate because
  * a clean stop exits 0 for the shell -- unattended scripts have always read it
@@ -892,6 +896,9 @@ typedef struct {
     uint32_t nq_max;        /* stop after this many q (0 = all)                 */
     double   q_shape_skip;  /* --qrange: pass over (q,rho) whose reduced lattice has
                              * log2(|long|/|short|) above this; 0 = off          */
+    int      q_shape_skip_set;
+    uint32_t q_shape_pass_k, q_shape_pass_n; /* --q-shape-pass K/N; n 0 = off   */
+    double   q_shape_pass_b;                 /* its first class boundary       */
     int      td_verify;     /* run the factors x cofactor == norm reconstruction */
     double   scale0, allowance0;
     uint32_t lim0, lpb0, mfb0;
@@ -1326,6 +1333,21 @@ void sqgen_free(sqgen_t *G);
  * over. 0 turns it off. sqgen_skipped counts the pairs passed over. */
 void sqgen_set_shape_skip(sqgen_t *G, double skew, double max_log2_ratio,
                           double center_log2_ratio);
+/* Shape passes (--q-shape-pass K/N[@B]): the q-range is sieved in N runs,
+ * run K with the rectangle widened 2^K-fold (logI + K, J >> K, so the area is
+ * unchanged and log2(I/2J) grows by 2K) and only the pairs of class K, where
+ * the class of a pair is 0 for an excess (log2(|long|/|short|) over the BASE
+ * rectangle's max(log2(I/2J), log2(skew/q))) below B and 1 + floor((excess -
+ * B) / 2) above, capped at N - 1. Every run classifies against the base
+ * rectangle (center_log2_ratio given to sqgen_set_shape_skip must be the
+ * base's), so the N runs partition the pairs. Call after
+ * sqgen_set_shape_skip. Passed-over pairs count in sqgen_skipped. */
+void sqgen_set_shape_pass(sqgen_t *G, uint32_t k, uint32_t n, double first);
+int sqgen_shape_class(double excess, uint32_t n, double first);
+/* The excess sqgen_next classifies a pair by: log2(|long|/|short|) of its
+ * reduced lattice over max(center, log2(skew/q)), as set by
+ * sqgen_set_shape_skip (0 when no skew is set). */
+double sqgen_pair_excess(const sqgen_t *G, uint64_t q, uint64_t rho);
 uint64_t sqgen_skipped(const sqgen_t *G);
 
 /* Both sides in one process, over a band of special-q: sieve, intersect,
@@ -1351,6 +1373,19 @@ int run_pipeline(const fb_t *fb1, const fb_t *fbs1,
                  const fb_t *fb0, const fb_t *fbs0,
                  const qsel_t *qlist, uint32_t nq, sqgen_t *qgen,
                  const poly_t *P, const bench_cfg_t *cfg);
+/* For a driver that calls the pipeline several times in one process (the
+ * --q-shape-passes driver in bench_main.cu): while on, the clean-stop hook is
+ * the driver's, installed once for the whole run, and a stop requested
+ * between or during the setup of two bands is not cleared at the next band's
+ * start, so it stops that band at its first special-q (drained and
+ * checkpointed) instead of being lost. pipe_stop_pending says whether one has
+ * been requested. */
+void pipe_driver_begin(void);
+void pipe_driver_end(void);
+int  pipe_stop_pending(void);
+/* The last band's complete wall clock in ms and its special-q count (both 0
+ * if it printed no summary); reading them clears them. */
+void pipe_last_band(double *ms, uint32_t *nq);
 
 /* Cofactorise a batch written by --candidates and emit the relations it
  * yields. A separate entry point on purpose: the emitted corpus is a far

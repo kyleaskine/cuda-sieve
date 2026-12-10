@@ -68,6 +68,40 @@ static void pipe_request_stop(void)
  * only the cap ever reads. Reset at the top of every band. */
 static int g_pipe_need_limbs = 0;
 
+/* --q-shape-passes driver mode; see pipe_driver_begin in bench.h. */
+static int g_pipe_driver = 0;
+static int g_pipe_driver_hooked = 0;
+
+extern "C" void pipe_driver_begin(void)
+{
+    g_pipe_driver = 1;
+    g_pipe_stop = 0;
+    g_pipe_driver_hooked = bench_stop_hook_install(pipe_request_stop) == 0;
+}
+
+extern "C" void pipe_driver_end(void)
+{
+    if (g_pipe_driver_hooked) bench_stop_hook_remove();
+    g_pipe_driver_hooked = 0;
+    g_pipe_driver = 0;
+}
+
+/* The last band's complete wall clock (ms, the band summary's "wall clock
+ * per q, COMPLETE" times its q count) and q count, for the driver's total. */
+static double g_pipe_last_ms = 0.0;
+static uint32_t g_pipe_last_nq = 0;
+
+extern "C" void pipe_last_band(double *ms, uint32_t *nq)
+{
+    *ms = g_pipe_last_ms; *nq = g_pipe_last_nq;
+    g_pipe_last_ms = 0.0; g_pipe_last_nq = 0;
+}
+
+extern "C" int pipe_stop_pending(void)
+{
+    return g_pipe_stop != 0;
+}
+
 /* Record a resume point.
  *
  * THE PRECONDITION IS THE WHOLE DESIGN: the caller must guarantee that the
@@ -4397,8 +4431,10 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
          * handler, because signal(SIGTERM) is never delivered there. A task
          * stopped with TerminateProcess still runs nothing at all, so
          * --stop-file remains the only reliable managed stop on Windows. */
-        stop_hooked = bench_stop_hook_install(pipe_request_stop) == 0;
-        g_pipe_stop = 0;
+        if (!g_pipe_driver) {
+            stop_hooked = bench_stop_hook_install(pipe_request_stop) == 0;
+            g_pipe_stop = 0;
+        }
     }
 
     /* ---- the band ---- */
@@ -6813,7 +6849,9 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                     " --target-rels %llu was not reached",
                     base_nq + cfg->nq_max, base_nq + nqdone, have,
                     (unsigned long long)cfg->target_rels);
-        } else if (source_exhausted) {
+        } else if (source_exhausted && !g_pipe_driver) {
+            /* Under --q-shape-passes a pass ends at its chunk's end by
+             * design; the driver reports the target itself. */
             runlog_warn(
                     "\n  WARNING: special-q source exhausted after %llu q with"
                     " %llu relations; --target-rels %llu was NOT reached",
@@ -7014,7 +7052,12 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         const double ovl_pr = pipe_ovl_credit(acc_ovl);
         const double acc_sieve = acc_tr + acc_fi + acc_ap - ovl_pr;
         printf("\n\n  --- band of %u special-q ---\n", nqdone);
-        if (qgen && sqgen_skipped(qgen))
+        if (qgen && sqgen_skipped(qgen) && cfg->q_shape_pass_n)
+            printf("  special-q left to the other shape passes %llu"
+                   " (--q-shape-pass %u/%u)\n",
+                   (unsigned long long)sqgen_skipped(qgen),
+                   cfg->q_shape_pass_k, cfg->q_shape_pass_n);
+        else if (qgen && sqgen_skipped(qgen))
             printf("  special-q passed over for lattice shape %llu"
                    " (--q-shape-skip %.2f)\n",
                    (unsigned long long)sqgen_skipped(qgen), cfg->q_shape_skip);
@@ -7342,6 +7385,8 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
              * ms/q against a 112 ms/q process wall clock. */
             printf("  %-34s %8.2f ms\n", "wall clock per q, COMPLETE",
                    (acc_wall + cofac_tail) / N);
+            g_pipe_last_ms = acc_wall + cofac_tail;
+            g_pipe_last_nq = nqdone;
         }
     }
 
