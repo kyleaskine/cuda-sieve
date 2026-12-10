@@ -1330,15 +1330,26 @@ __device__ void sieve_small(uint32_t *S, uint32_t region, int logI, int log_regi
     if constexpr (!SSTAIL) {
         if (nsplit < nsmall) __trap();
     }
-    for (uint32_t e = nwrp + tid; e < nsmall; e += nth) {
-        const uint32_t lp = slp[e];
-        uint32_t mm;
-        const uint32_t c0 = (SSTAIL && e >= nsplit)
-            ? ss_setup<true>(e, sp, srt, sg, smag, j, ilo, kshift, evenrow, &mm)
-            : SS_SETUP(e, mm);
-        if (!mm) continue;
-        for (uint32_t c = c0; c < width; c += mm)
-            ss_add<CELLBITS,ATOMIC>(S, c, lp);
+    /* The trip count is warp-uniform and the warp meets at the end of each
+     * entry: with the plain `e < nsmall` loop the lanes drifted apart over the
+     * hit loop's 0-or-1 trips (m above the region width), and the warp then
+     * ran the setup and its five loads once per lane subset -- ncu on AS276
+     * (I17, RTX 3070): 14 of 32 lanes per setup, 2.3x the L2 sectors of a
+     * coalesced load, 36 of the kernel's 42 GB of L2 reads per slab. Same
+     * entries per thread in the same order, so the same cells. */
+    for (uint32_t eb = nwrp + (tid & ~31u); eb < nsmall; eb += nth) {
+        const uint32_t e = eb + lane;
+        if (e < nsmall) {
+            const uint32_t lp = slp[e];
+            uint32_t mm;
+            const uint32_t c0 = (SSTAIL && e >= nsplit)
+                ? ss_setup<true>(e, sp, srt, sg, smag, j, ilo, kshift, evenrow, &mm)
+                : SS_SETUP(e, mm);
+            if (mm)
+                for (uint32_t c = c0; c < width; c += mm)
+                    ss_add<CELLBITS,ATOMIC>(S, c, lp);
+        }
+        __syncwarp();
     }
     #undef SS_SETUP
 }
@@ -2484,7 +2495,9 @@ void k_apply_sparse(const uint32_t *__restrict buckets,
         const uint32_t tid_rev = ((15u - warp) << 5) | lane;
         for (uint32_t base = nwrp_sp; base < nsmall; base += nth) {
             const uint32_t e = base + ((base == nwrp_sp) ? tid_rev : tid);
-            if (e >= nsmall) continue;
+            /* the warp meets at the end of each stripe (sieve_small's thread
+             * tier says why); `continue` would skip the meeting */
+            if (e < nsmall) {
             const uint32_t lp = slp[e];
             const uint32_t m = sp[e], g = sg[e], rt = srt[e];
             const uint32_t mg = smag ? smag[e] : 0u;
@@ -2541,6 +2554,8 @@ void k_apply_sparse(const uint32_t *__restrict buckets,
                         sparse_add(s_gate, s_rank, s_buf.sum, wpr, c, lp);
                 }
             }
+            }
+            __syncwarp();
         }
     }
 

@@ -736,11 +736,18 @@ __global__ void k_resieve_scatter(const plat_t *__restrict plat,
     const uint64_t stride = bench_grid_stride_x();
     unsigned long long ovf = 0;
 
-    for (uint64_t kk = bench_grid_thread_x(); kk < n; kk += stride) {
-        ovf += rs_walk_one<UNROLL, SLABBED, false>(
-            (uint32_t)kk, plat, primes, ispow, xmax, logI, Imask,
-            summary, bits, gbase, plist, pcnt, K, log_gran, walk_cur,
-            nullptr, 0);
+    /* Warp-uniform trip count and a meeting point per entry, so the lanes'
+     * plat/walk_cur loads stay one coalesced request (see sieve_small's
+     * thread tier: lanes left free drift apart over walks of unequal length). */
+    const uint64_t lane = threadIdx.x & 31u;
+    for (uint64_t kb = bench_grid_thread_x() - lane; kb < n; kb += stride) {
+        const uint64_t kk = kb + lane;
+        if (kk < n)
+            ovf += rs_walk_one<UNROLL, SLABBED, false>(
+                (uint32_t)kk, plat, primes, ispow, xmax, logI, Imask,
+                summary, bits, gbase, plist, pcnt, K, log_gran, walk_cur,
+                nullptr, 0);
+        __syncwarp();
     }
     if (ovf) atomicAdd(noverflow, ovf);
 }
@@ -809,6 +816,7 @@ void k_resieve_scatter_coarse(const plat_t *__restrict plat,
                 summary, bits, gbase, plist, pcnt, K, log_gran, walk_cur,
                 s_coarse, cshift);
         }
+        __syncwarp();    /* lanes meet per warp-row: one coalesced plat load */
     }
     if (ovf) atomicAdd(noverflow, ovf);
 }

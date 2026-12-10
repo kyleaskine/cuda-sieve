@@ -86,54 +86,67 @@ PL_FN void pl_reduce_with_vertical_vector(pl_basis_t *B, uint32_t I)
     B->j0  = j2;
 }
 
-/* CADO's reduce_plattice_simplistic, verbatim in structure. */
+/* CADO's reduce_plattice_simplistic, same steps and results; the shape is
+ * rearranged for the GPU (k_transform). CADO returns from inside the loop, in
+ * four places; nvcc kept those exit blocks inside the loop body, so a warp ran
+ * the final half-step once per group of lanes leaving on the same iteration:
+ * ncu on snfs236 (RTX 3070) counted that tail 4.3 times per warp at 3 active
+ * lanes, 246 of k_transform's 1035 instructions per entry. Here the loop only
+ * records which half-step stopped it (`top`: the i1 test at the top, else the
+ * mi0 test in the middle), and the final half-step runs once, converged, on
+ * the (small, big) pair that exit names. The zero-remainder exits -- the
+ * reduction reached gcd 0, which needs a prime power or r == 0 -- keep their
+ * own rare branch. The basis that comes out is CADO's, step for step; fbtest's
+ * gates and verify_cpu share this source. */
 PL_FN void pl_reduce(pl_basis_t *B, uint32_t I)
 {
+    uint32_t mi0 = B->mi0, j0 = B->j0, i1 = B->i1, j1 = B->j1;
+    int top;
     /* needs_special_treatment: i1 == 0 || (j1 > 1 && mi0 < I).
      * On the initial basis j1 == 1, so this is exactly r == 0. */
-    if (B->i1 == 0 || (B->j1 > 1 && B->mi0 < I)) {
+    if (i1 == 0 || (j1 > 1 && mi0 < I)) {
         pl_reduce_with_vertical_vector(B, I);
         return;
     }
     for (;;) {
-        if (B->i1 < I) {
-            if (B->i1 == 0) {
-                B->j0 = B->j1 - B->j0;
-                pl_reduce_with_vertical_vector(B, I);
-                return;
+        if (i1 < I) { top = 1; break; }
+        {
+            const uint32_t k = mi0 / i1;
+            mi0 -= k * i1;
+            j0  += k * j1;
+        }
+        if (mi0 < I) { top = 0; break; }
+        {
+            const uint32_t k = i1 / mi0;
+            i1 -= k * mi0;
+            j1 += k * j0;
+        }
+    }
+    {
+        /* top: reduce mi0 by i1 (CADO's first exit); else i1 by mi0. */
+        const uint32_t sm = top ? i1 : mi0;
+        if (sm == 0) {
+            if (top) {
+                B->mi0 = mi0; B->i1 = i1; B->j1 = j1;
+                B->j0 = j1 - j0;
+            } else {
+                B->mi0 = i1; B->i1 = 0;
+                B->j0 = j1; B->j1 = j0;
             }
-            {
-                uint32_t a = (B->mi0 + B->i1 - I) / B->i1;
-                B->mi0 -= a * B->i1;
-                B->j0  += a * B->j1;
-            }
+            pl_reduce_with_vertical_vector(B, I);
             return;
         }
         {
-            uint32_t k = B->mi0 / B->i1;
-            B->mi0 -= k * B->i1;
-            B->j0  += k * B->j1;
-        }
-        if (B->mi0 < I) {
-            if (B->mi0 == 0) {
-                uint32_t t = B->i1;
-                B->mi0 = t;
-                B->i1  = B->j0; B->j0 = B->j1; B->j1 = B->i1;
-                B->i1  = 0;
-                pl_reduce_with_vertical_vector(B, I);
-                return;
-            }
-            {
-                uint32_t a = (B->mi0 + B->i1 - I) / B->mi0;
-                B->i1 -= a * B->mi0;
-                B->j1 += a * B->j0;
-            }
-            return;
-        }
-        {
-            uint32_t k = B->i1 / B->mi0;
-            B->i1 -= k * B->mi0;
-            B->j1 += k * B->j0;
+            uint32_t bg = top ? mi0 : i1;
+            uint32_t jb = top ? j0 : j1;
+            const uint32_t js = top ? j1 : j0;
+            const uint32_t a = (mi0 + i1 - I) / sm;
+            bg -= a * sm;
+            jb += a * js;
+            B->mi0 = top ? bg : mi0;
+            B->j0  = top ? jb : j0;
+            B->i1  = top ? i1 : bg;
+            B->j1  = top ? j1 : jb;
         }
     }
 }
