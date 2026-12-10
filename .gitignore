@@ -106,3 +106,10 @@ tune.*/
 /bench/optbench/bin/
 /bench/optbench/fb/
 /bench/optbench/out/
+
+# Local CPU-side NFS tools (CADO-NFS, msieve, GMP). Built in place, never committed;
+# see oracle/EXTERNAL_TOOLS.md.
+/third_party/
+
+# gpunfs.py default working directories (relations, msieve files, state)
+/nfs_work/

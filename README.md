@@ -231,6 +231,13 @@ write one on the way out — use `--stop-file` for a clean stop there.
 
 ## Repository map
 
+- [`gpunfs.py`](gpunfs.py) factors one number end to end, like cado-nfs.py.
+  It runs CADO polyselect, picks parameters by size, sieves on the GPU in
+  resumable chunks, then runs msieve filtering, GPU or CPU linear algebra and
+  a parallel square root (`./gpunfs.py N -t 8`; a c110 takes about 4-5 min
+  on an RTX 3070, 30 s of them polyselect). See [RUNBOOK.md, "One-command
+  factoring"](RUNBOOK.md#one-command-factoring-gpunfspy) and
+  `bench/nfsdriver_tests/`.
 - [`bench/`](bench/) contains the implementation, build, and test programs.
 - [`bench/testsieve.sh`](bench/testsieve.sh) test-sieves a job at several q,
   normalizes each yield to the expected special-q-pair count, and projects the

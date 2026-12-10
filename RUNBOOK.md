@@ -3,6 +3,265 @@
 Every command here was run end to end on a c123 (factored) and a c151 (sieved
 and verified), 2026-08-05. Nothing in it is from memory.
 
+## One-command factoring: gpunfs.py
+
+`gpunfs.py` (repo root, Python 3; uses gmpy2 if present) chains the whole of
+this page for one number:
+
+```sh
+./gpunfs.py N [-t 8] [--gpu-lock FILE] [--workdir DIR] [--dry-run]
+```
+
+1. **Sanity:** trial division to 10^6, perfect powers, 40-round probable-prime
+   test. Below 90 digits it says NFS is the wrong tool and exits 2. Above what
+   the card's VRAM holds (8 GB: about c225) it refuses.
+2. **Polynomial selection:** CADO's stage 1 + size optimisation under
+   `cado-nfs.py`, then our own `polyselect_ropt` on the best candidates. The
+   budget is 12% of the job's projected total run time (see "Polynomial
+   selection budget" below): 34 s at c110, 8 min at c135, 18 h at c183.
+   `--polyselect-budget S` overrides it. `--poly-from FILE` takes the
+   polynomial from a `.job`/`.poly` instead.
+3. **Parameters:** the nearest row of a table in the script, covering c90 to
+   c230. It is built from CADO's `params.cNNN` and this repo's measured jobs
+   (c110, c135, c143, c147, c183, c194, c220, and the suite flags). Each row
+   sets lims, lpb, mfb, logI/J/region, the CADO lambdas (c125-c170), qmin on
+   the algebraic side, and a raw relation target. The script writes
+   `nfs.job`, `msieve.fb` and `worktodo.ini`.
+4. **Sieving:** `bench --pipeline --cofactor ... --qrange a:b` in chunks. Each
+   chunk is sized to about 60-1200 s and kept short near the filtering point.
+   A finished chunk is appended to `msieve.dat`. The factor base is built once
+   with `fbgen_gpu`.
+5. **Filtering:** msieve `-nc1` starts at 0.9x the target and runs on the CPU
+   while the next chunk sieves. If msieve asks for more relations, the next
+   attempt comes after `max(wanted, 4% of target)` more. After the first
+   success it oversieves `--oversieve` % (default 5) and filters again.
+6. **Linear algebra:** `-nc2` uses `third_party/msieve-cuda` when the matrix
+   (about 7 B per nonzero) fits in free VRAM. Otherwise, or with
+   `--no-gpu-la`, it runs on the CPU with `-t`.
+7. **Square root:** `-nc3` runs one dependency per process, in parallel
+   batches of up to 8. The first split wins; the other dependency processes
+   are stopped (SIGTERM, then SIGKILL) and the log says they are confirmed
+   gone. Composite parts go back through step 1: NFS again, or msieve SIQS
+   below c90.
+
+**Telemetry and diagnostics** (added after the 148-digit run, whose sieve
+passes lost about a third of their rate for the first minute with nothing in
+the logs to say why):
+
+- `WORKDIR/telemetry.tsv` gets one row per sample: SM and memory clock,
+  temperature, power, utilisation, VRAM used, the decoded
+  `clocks_throttle_reasons.active` bits, host 1-minute load and any GPU
+  compute process that is not ours. The sieve samples every 3 s for the first
+  90 s of each chunk (where the drop was) and every 10 s after that; LA
+  samples each heartbeat. The console prints the same figures in every sieve
+  heartbeat and one `chunk telemetry:` summary per chunk (min-mean-max,
+  throttle reasons seen, other GPU processes).
+- While sieving waits for a running `-nc1` the log says `sieving idle` and
+  gives the idle time (also in the `-nc1` heartbeats).
+- After a verified factorisation the cleanup deletes only the relation set,
+  the `msieve.dat*` work files, the factor-base cache, `chunks/` and any other
+  file over 8 MiB. State, console log, telemetry, polynomial, job, msieve /
+  sqrt / CADO logs and the raw tool logs stay (typically 3-6 MB).
+  `--keep-raw-logs` keeps everything. `factors.txt` holds N, the prime
+  factors, and the total time.
+- GPU linear algebra prints the peak VRAM next to the pre-flight estimate
+  (see "Matrix VRAM: measured against the 7 B/nonzero rule" below).
+- The sieve-time projection models the fall of the yield per unit q
+  (y ~ q^-0.35, fitted on the c147 run: 5.2 rel/q at q=22M, 4.4 at 34.8M) at
+  a flat 0.573 ms of bench time per unit q, and lands the c147 row within 6%
+  of that run (projected 7329 s, measured 7311 s of bench for 60.7M raw
+  relations; sieve + filter stage 8303 s projected, 7854 s measured). Other
+  rows still use a flat us/rel. Polynomial quality is not in the model (it
+  runs before polyselect finishes); the run's polynomial was not worse than
+  the oracle one (exp_E 38.45 vs 38.73), so the old 87 us/rel for c147 was
+  simply too optimistic: the table now says 120.
+
+### Matrix VRAM: measured against the 7 B/nonzero rule
+
+The pre-flight rule for GPU LA is `7 B x weight x 1.3 + 512 MiB`. The 148-digit
+run said "matrix ~3175 MiB" while msieve reported a 1227.6 MB matrix. The
+driver now prints the peak of `nvidia-smi` `memory.used` during `-nc2`
+(sampled every second, minus the baseline before the launch) next to the
+estimate and stores it in `state.json` (`la.vram`). First data, our own
+numbers (`c100_telemetry_run.txt`, `c110_telemetry_run.txt`):
+
+| N | weight | msieve matrix | estimate | measured peak - baseline | measured/estimate |
+|---|---|---|---|---|---|
+| c100 | 11.1M | 41.4 MB | 605 MiB | 245 MiB | 0.40 |
+| c110 | 21.0M | 77.9 MB | 684 MiB | 317 MiB | 0.46 |
+
+The rule is conservative at these sizes, but they say little about c147: the
+solves last 0.2-4 s, a 1 s poll can miss the peak, and about 245 MiB is
+CUDA context, so B per nonzero is not meaningful. The solve uses about 4-6
+times the matrix size msieve prints. The rule is unchanged; recalibrate it
+from the `la.vram` of a c135-c150 run (matrix 1-3 GB), where the estimate
+matters.
+
+### Polynomial selection budget
+
+Polynomial selection gets **12% of the projected total wall time** of the job
+(a rule of 10-15% was the aim), with a 15 s floor. The floor is a choice, and it
+binds only below about c101. Below c100 it makes the share 20-40%, by a
+model that is not validated there. `expected_total_seconds(digits,
+threads, gpu_la)` in `gpunfs.py` adds sieve, two serial `-nc1` attempts, LA
+(GPU if msieve-cuda is built and the matrix fits, else CPU at `-t`) and
+square root. Its inputs are the measured c100/c110 driver runs and the
+lafilter c135-c147 jobs. Beyond c147 it is extrapolated, with an error of 2-3x.
+The budget is `0.12 x total`, which is `rest x 0.12/0.88`. The stage prints
+the derivation, and `--dry-run` shows it with the CADO effort it implies
+(`bench/nfsdriver_tests/dryruns_polybudget.txt`):
+
+| N | projected total (polyselect included, -t 8, GPU LA) | polyselect budget |
+|---|---|---|
+| c100 | 2.0 min | 15 s (floor; 12.6%) |
+| c110 | 4.7 min | 34 s |
+| c120 | 11.5 min | 83 s |
+| c135 | 69 min | 8.3 min |
+| c143 | 2.3 h | 17 min |
+| c147 | 3.7 h | 27 min (the c148 run: 3.6 h total, polyselect 23 min) |
+| c150 | 9.4 h | 68 min |
+| c165 | 39 h | 4.6 h |
+| c183 | 6.3 d | 18 h |
+| c194 | 22 d (CPU LA) | 2.7 d |
+| c220 | 281 d (CPU LA) | 34 d |
+
+How the budget is spent (`cado_plan`, `CadoMonitor`, `_root_opt`):
+
+- **Effort that fits the budget.** About a quarter of the budget goes to root
+  optimisation: `nrkeep` is cut below CADO's default if needed, with at least
+  6 candidates. Next come about 4 s of CADO start-up and teardown. The rest is
+  stage 1, so `admax = admin + (seconds x threads / cost per leading
+  coefficient) x incr`. Measured costs are 2.6 (c100), 6 (c110), 55 (c135),
+  123 (c150), 350 (c165), 26 (c183) and 17 (c220) thread-seconds per value.
+  The cost changes this much because CADO's `P`/`nq` change from one params file
+  to the next. `adrange` gives at least 3 rounds of work units over the
+  clients (CADO runs one client per 2 threads).
+- **Stopping stage 1.** The driver stops CADO and kills its clients by
+  workdir as soon as one of these holds:
+  - CADO has finished its range;
+  - the stage-1 share of the budget is spent;
+  - the search has reached a plateau. That needs at least 40% of the budget
+    spent and at least two rounds of work units in the last 30% of the
+    elapsed time, during which the mean exp_E of the root-opt pool (the best
+    `nrkeep` size-optimised candidates) has improved by less than 0.02.
+
+  No Murphy E exists before root optimisation, so the signal is CADO's
+  exp_E, parsed from the uploaded `*.polyselect1.*` files. exp_E is a weak
+  proxy, so the rule is deliberately conservative. A first version watched
+  only the best 4 candidates. Replayed over the default runs' upload times,
+  that version stopped c110 at 22-33 of 50 work units (budgets 60-90 s, Murphy
+  E 5.407e-06 instead of 6.009e-06) and c135 at 28 of 70 (budget 1000 s,
+  1.825e-06 instead of 1.988e-06). In both cases the winning candidate entered
+  the pool below the top 4. Replayed the same way at budgets of 1-4 times
+  the default, the pool rule never fires on the c100, c110 or c135 searches:
+  those searches were still improving. With these budgets stage 1 normally
+  ends at its planned range or its time share. The plateau rule matters only
+  where a long search saturates. It has unit tests but has not yet fired in
+  a real run.
+- **Root optimisation is always ours.** CADO's own root-opt phase never runs.
+  The driver takes the best `nrkeep` candidates by exp_E and runs
+  `polyselect_ropt` with CADO's `ropteffort`/area/Bf/Bg in batches: the first
+  holds `threads` candidates (8), later ones 2 x threads. A later batch is
+  skipped when the observed seconds per candidate say it would end more than
+  5% of the budget past it. A batch still running `max(5 s, 10% of the
+  budget)` past the budget is killed, but only once a root-optimised
+  polynomial exists (this run's, or a block the batch itself has already
+  printed: `polyselect_ropt` flushes one block per finished candidate, so a
+  killed batch keeps what it finished). Until a polynomial exists nothing is
+  killed, so one always exists when stage 1 has produced any candidate. It is
+  checked with F(-Y0,Y1) = 0 mod N. Before this rule the first batch was
+  unbounded and the root-opt cost model was 2x low at c120: the stage took
+  108 s, 102 s and 86 s against an 83 s budget (+31%, +23%, +4%); with it
+  91 s (+10%). Same polynomial and Murphy E (`bench/polysel/COMPARISON.md`).
+- **Root optimisation runs pinned to the P-cores** on a hybrid Intel CPU
+  (`taskset -c` with `/sys/devices/cpu_core/cpus`, `0-11` on the 12600KF;
+  logged as `root-opt pinned to P-cores ...`; `--no-ropt-pin` turns it off; no
+  pinning on non-hybrid hosts or when the P-cores are fewer than `-t`).
+  Unpinned, `polyselect_ropt -t 8` ran about 2x slower in about half the runs
+  (c120 batch of 8: 67 thread-s instead of 37; cause unknown). Pinned, the
+  c120 stage took 72.7 s, 72.7 s and 77.2 s against the 82.8 s budget (was
+  91 s), batch 37-42 thread-s, same Murphy E 3.524e-06
+  (`bench/polysel/gpu_ropt/README.md`).
+- **A CUDA root optimiser was evaluated and not adopted** (gnfs-gpu-lab's
+  `gpu-ropt`, `bench/polysel/gpu_ropt/`): same polynomials, 3.6x (c110) to
+  1.8x (c150) faster than pinned stock, about 1-2% of a job. Optional, low
+  priority.
+- **msieve's polynomial selection was evaluated against this and not adopted**
+  (`bench/polysel/COMPARISON.md`): on the same wall budgets CADO's best
+  polynomial was 3-13% higher in Murphy E and 6-16% cheaper to sieve at c110
+  to c150 (msieve CPU, GPU stage 1, and both hybrids); only GPU stage 1 at c135
+  tied. msieve's root optimiser (`-npr`) matches `polyselect_ropt`'s E on the
+  same candidates 5-24x faster at c120 to c150, but its polynomials sieve 2-6%
+  worse, so it is not worth swapping in either.
+
+Tradeoff measured on our own numbers (-t 8, 16-thread host; sieve rate with
+`bench --pipeline --cofactor` on the driver's parameter row, fixed q band,
+GPU lock, two runs each, identical relation counts):
+
+| N | search | Murphy E | search wall | unique rels per unit q | sieve time vs default |
+|---|---|---|---|---|---|
+| c100 (numbers.tsv) | CADO default (admax 1680) | 1.521e-05 | 26 s | 15.32 | - |
+| | driver, 15 s budget (admax 690) | 1.423e-05 | 13 s | 14.21 | +7.8% (about +4-7 s per job) |
+| c110 (oracle/c110.job) | CADO default (admax 6000) | 6.009e-06 | 90 s | 21.10 | - |
+| | driver, 34 s budget (admax 1680) | 5.407e-06 | 30 s | 20.21 | +4.4% (about +5 s) |
+| | old driver, 10 min budget (admax 49620) | 5.407e-06 (same polynomial) | 631 s | 20.21 | +4.4% |
+| c135 (numbers.tsv) | CADO default (admax 90000) | 1.988e-06 | 1557 s | 8.14 | - |
+| | driver, 8.3 min budget (admax 23940) | 1.825e-06 | 501 s | 7.84 | +3.8% (about +70 s) |
+
+At c135 the shorter search saves 1056 s and the poorer polynomial costs about
+70 s of sieving. At c110 it saves 60 s for about 5 s, and at c100 13 s for
+4-7 s. Stage 1 is deterministic for a given `admin-admax`, so the shorter
+searches were also replayed from the default run's candidates, and they give
+the same polynomials. The longer search has diminishing returns. In the c110
+default run the best polynomial appears after 21-30 of 50 work units; in the
+c135 run, after 23-36 of 70. A longer search is not always better. Searching
+c100 at `--polyselect-budget 120` (322 leading coefficients against CADO's
+56) still gave 1.423e-05, below the default's 1.521e-05
+(`bench/nfsdriver_tests/c100_polyselect_budget120.txt`). Root optimisation
+of a 24-candidate pool decides as much as stage 1 does.
+
+End to end, before (fixed budgets, `cado_polyselect.sh`) and after:
+
+| run | polyselect | total | polyselect share | factors |
+|---|---|---|---|---|
+| c100 before (`c100_run.txt`) | 78.5 s | 198.4 s | 40% | ok |
+| c100 after (`c100_polybudget_run.txt`) | 13.0 s | 111.2 s | 11.7% | ok |
+| c110 before (`c110_run.txt`) | 630.7 s | 858.6 s | 73% | ok |
+| c110 after (`c110_polybudget_run.txt`) | 29.6 s | 256.7 s | 11.5% | ok |
+
+Both runs found the same polynomial as the old driver did. The c100
+sieve+filter stage is also shorter (113 s before, 89 s now). The c100 row's
+relation target was raised after the first run, which saves a failed `-nc1`
+attempt.
+
+Every stdout line starts with a 7-character elapsed-time stamp, and there is
+a heartbeat at least every minute (`--heartbeat S` changes it). Raw tool output goes to `WORKDIR/logs/`.
+All state is in `WORKDIR/state.json`, where WORKDIR defaults to
+`nfs_work/<12 digits>_<hash>`. **Rerunning the same command resumes:** it
+reuses the polynomial, the job and the appended chunks, and the chunk in
+flight resumes through bench's own `.part` checkpoint. Ctrl-C stops the
+children cleanly. Exit status: 0 = factorisation verified, 2 = unsuitable
+size, 3 = dry run, 130 = interrupted. Excerpt from the c110 run
+(`bench/nfsdriver_tests/c110_run.txt`, own polyselect at the old fixed
+10-minute budget, RTX 3070, `-t 8`; `c110_polybudget_run.txt` is the same N
+in 257 s with the 12% budget):
+
+```
+[630.718s] CADO polyselect finished in 10m30s (rc 0)
+[733.383s] msieve -nc1 attempt 1 on 9.45M raw relations
+[784.908s] first filtering success at 9.45M raw relations (0.94 x target); oversieve goal 9.92M (+5.0%)
+[846.855s]   LA: Lanczos on a 239031 x 239257 matrix (85.4 MB, weight 22637534)
+[858.616s] sqrt: dependency 4 split N after 11.5 s: 55 digits, 55 digits
+[858.636s] FACTORED: 4393731606090490270976856857072935367013962329971543787 * 9561533588064024919177222931934189394223402494718307323
+```
+
+Tested end to end only at c100 (`c100_run.txt`, 3.3 min; nc1 failed at
+4.03M raw and first succeeded at 5.23M, which set the c90-c105 targets) and
+c110. The rows from c115 up have not been run through the driver.
+`c110_cpula_run.txt` covers CPU LA, `--oversieve 0` and 10-second heartbeats.
+Use `--dry-run` to see the parameters, VRAM, disk and RAM checks, and the
+projected times for any size (`bench/nfsdriver_tests/dryruns.txt`).
+
 ## What you need
 
 1. **A polynomial file.** A GGNFS `.job` works directly — `n:`, `skew:`,
@@ -156,6 +415,50 @@ you either state them or let them derive.
   `--no-q-shape-skip` (or `--q-shape-skip 0`) sieves every pair; `--qlist`
   bands are never filtered. `testsieve.sh` counts passed-over pairs as
   observed but free, so its projections stay comparable.
+- **Stretched special-q get a rectangle that fits them, by default
+  (`--q-shape-passes auto`).** Rather than passing badly shaped lattices over,
+  a `--qrange` band with `--relations` is sieved in N passes in one
+  invocation: pass K sieves only the pairs of shape class K at `logI + K`,
+  `J >> K` (same area, a rectangle 4^K times wider), and the passes'
+  relations go to the one `--relations` file. The class of a pair is its
+  excess `log2(|long|/|short|) - max(log2(I/2J), log2(skew/q))` over the
+  base rectangle: 0 below 1, then steps of 2, the last pass taking the rest.
+  `auto` is N = 3 at `logI <= 14`, N = 2 at `logI 15` and off above (the
+  wider shapes cost more per pair there). A stretched pair given its shape
+  yields like a balanced one, so a band finds 4-8% more unique relations per
+  pair at about the same cost (RTX 3070, fixed q-range, per unique relation:
+  c135 -4.6% wall / -7.4% sieve, c147 -6.1% / -7.9%, SNFS-236 at 90M -5.8%
+  sieve, SNFS-240 -3.3% sieve). Time to target, end to end on c110's
+  complete job against the shape-skip default: ~-2% (its 100K relations/s
+  make the per-pass file append the dearest there); projected -4..-6% on
+  c135/c147/SNFS-236. Details: `bench/optbench/findings/passes.md`. Where every pair is
+  balanced (q near the skew: c183, c194, AS276, C220) only pass 0 runs and the
+  output is the single run's. The shape skip above is off while passes run.
+  - **Ordering.** A band with an end (`--qrange MIN:MAX`, or `--nq N`, which
+    now counts the pairs of all passes) and no target is sieved pass after
+    pass. Under `--target-rels` the range is cut into chunks -- each at most
+    10% of its first q wide (the first 5%), widened only where the passes'
+    setup would otherwise exceed 2% of a chunk; `--q-shape-chunk S` aims for
+    S seconds instead and `Np` fixes N pairs (reproducible) -- and every
+    chunk goes through all its passes before the next one, so the target can
+    only stop the run inside the last chunk rather than leaving pass 0 to run
+    far ahead in q alone. The first chunk always holds a pair of class 0, the
+    pass at the base geometry and the one that validates it; a band with an
+    end and no class-0 pair at all (a q or two) runs as a single band.
+  - Each pass prints its own band summary; the driver prints the whole run's
+    last (`band of N special-q (all passes)`, `total relations`, `wall clock
+    per q, COMPLETE`), so scripts that read the last such line read the run.
+    Each pass pays a band's setup (0.07-0.3 s at c110-c147 with `--fb1`,
+    ~1.3 s at SNFS-240 and ~2.3 s at SNFS-236, mostly loading the factor
+    bases), included in the driver's wall clock: on a short fixed band (a
+    80-s SNFS-236 sample) that eats the gain, on a long one it is noise.
+    Committing a pass appends it to `NAME.part` (the first one is renamed
+    in), roughly 1 s per GB of relations.
+  - **Off** with `--q-shape-passes off`, and automatically under a BOINC
+    client (a project validates hosts' results against each other, so it opts
+    in on the work unit's command line), with `--qlist`, `--candidates`, an
+    explicit `--q-shape-skip R` or `--q-shape-pass K/N`, or without
+    `--relations`. `--q-shape-passes N[@B]` forces N passes (and boundary B).
 - Side 1 is the algebraic side and carries the special-q. Side 0 is rational.
 
 ### Current hard size limits and j-slabbing
@@ -248,6 +551,15 @@ positions where 5 or 7 divides both i and j. `--no-fill-merge` and
 `# fill-skip57` lines say what a run got. Under `--fill-merge`, `--fill-threads`
 sets the block (128 by default), and the walk keeps its `--fill-blocks` x
 `--fill-threads` threads.
+
+**Tight memory: `--rec-bytes 2` and `--no-resieve-scan` (both opt-in, output-identical).**
+`--rec-bytes 2` stores each bucket record in 2 bytes instead of 4 (the factor base is filled
+in groups of at most 4 distinct logs), halving the bucket array (c183: 0.93 to 0.47 GB);
+`--no-resieve-scan` drops side 0's 4-byte factor-base index per record and walks the factor
+base again instead. Together they cut peak VRAM by 38-42% on c183 and snfs240 (4539 to 2635
+and 4955 to 3055 MiB, independent 3-rep measurement), but they cost 12-25% on small one-slab jobs (c135 to
+snfs236) and 5-8% on slabbed plans (c194, AS276, c220), so use them only when the job does
+not otherwise fit (`--no-resieve-scan` alone saves 0.96 GB on c183, 4539 to 3575 MiB, at -1% to +11% depending on size). More than 16 groups, or `--region` above 15, falls back to 4-byte records.
 
 **Two special-q in flight (`--q-pipeline`, default on) is output-identical
 as well.** The next q is sieved on its own stream while this one is
@@ -715,6 +1027,17 @@ Roughly **3% of relations per bit of `mfb` given up.** On C194 it takes the
 `33/34` rung from 55% worse to **8% worse** — there the four-limb crossing, not
 the `lpb` increment, was carrying nearly the whole cost.
 
+**Re-measured on an RTX 3070 at current code (2026-12-04): the cap no longer
+pays there.** The table above predates the flat warp-converged ECM (rows 62,
+findings 173-175), which made the 4-limb side about half as expensive. On the
+3070 AS276 `mfba 101 -> 96` at q=200M saves only **2.0% wall** for the same
+**-17.5% relations — 19% more time per relation**, before the extra q that the
+lost yield forces. Cofactorisation is ~1-3% of wall on that card, so a cap
+has almost nothing left to save; measure on your own card before capping.
+On the 3LP GNFS jobs, lowering `mfb` below the job file's costs 14-28% per
+relation (c183 `92 -> 88` +14%, C194 `95 -> 90` +21%; `bench/optbench/
+findings/policy.md`).
+
 **The cap is worth it only where the q-range has headroom.** It trades
 relations/q for cheaper q, which only pays if the extra q is cheap. C194 needs
 q to ~101M against `alim` 240M and the cap wins big; AS276 is already sieving
@@ -745,7 +1068,9 @@ ladder to walk in order:
    — if a low rung only fits by sieving further than the window allows, it is
    not a candidate, and the next step is a bigger area rather than a higher
    `lpb`.
-4. Cap `mfb` at 96 if the capped config still reaches target; re-check, because
+4. Cap `mfb` at 96 only if a test sieve on *your* card shows a lower cost per
+   relation (on an RTX 3070 it does not; see above), and the capped config
+   still reaches target; re-check, because
    the cap costs relations and can push a marginal config out of the window —
    on AS276 at its revised sizings both capped variants fall outside the
    measured q-extent.
@@ -910,6 +1235,14 @@ per-geometry startup: **about a minute and a half**. Reading "5 points x 2000"
 as 10,000 special-q over-estimates the run by 17x, and the same misreading in
 reverse makes a real band look impossibly fast. Widen `--width` to buy
 precision; it is the knob that costs time.
+
+**Shape passes in the projection.** At `logI <= 15` every sample window is
+sieved with `--q-shape-passes auto` like a real band, so the projected yield
+and time already include the passes: the script reads the driver's all-pass
+summary (pairs, relations, COMPLETE ms/pair; per-pass setup excluded like a
+single band's startup), counts no pair as passed over, and reports memory as
+the largest pass's. Pass `--extra "--q-shape-passes off"` to project the
+single-rectangle run instead.
 
 **`--qmin`, `--qmax` and `--target-rels` are in millions.** That run sieves
 `[2e7, 2e8)` and reports where 3e8 relations are met. Fractions work
@@ -1309,6 +1642,24 @@ suspend free.
   phase that is merely slow would be killed by a default its owner never chose.
   Turn it on for a host suspected of freezing — that is the case its thresholds
   were checked against.
+- **Under `--q-shape-passes`** (the default at logI <= 15) each pass is an
+  ordinary band written to `NAME.cC.pK` (chunk C, pass K) with its own
+  `.part`, checkpoint and lock, so everything above applies to it unchanged.
+  When a pass commits, the driver appends it to `NAME.part`, fsyncs, records
+  the new length and the next (chunk, pass) in `NAME.part.passes` (written
+  atomically), and only then deletes `NAME.cC.pK`. **Rerunning the same
+  command resumes**: `NAME.part` is truncated to the recorded length, a pass
+  file that committed before the sidecar caught up is adopted, the pass in
+  progress resumes from its own checkpoint, and the files of a pass the
+  sidecar never started are deleted. `--restart` starts the band over. A
+  single run's `NAME.part.ckpt` is refused rather than mixed in (resume it
+  with `--q-shape-passes off`), and a single run refuses the driver's
+  `NAME.part` (it has no `.ckpt`). The checkpoint fingerprint carries
+  `qpass=K/N@B`, so a pass's `.part` cannot resume as another band. Tested:
+  a c135 target run stopped with SIGTERM inside pass 1, resumed, killed with
+  SIGKILL inside the next chunk, and resumed again ends byte-identical to an
+  uninterrupted run. A BOINC task (opt-in) reports each pass's progress
+  mapped into its share of the task.
 - `NAME.lock` refuses a second writer and clears itself if the recorded pid is
   gone.
 - In standalone mode, a `.part` whose fingerprint disagrees with the current
@@ -1408,6 +1759,14 @@ byte unit is `1/scale` bits, so the slack is `max(1.5, 2/scale)`. Measured:
 
 A fifth to two fifths of the trial-division input, for two hundredths of a
 percent of the relations.
+
+**Tightening further is no longer worth anything (RTX 3070, 2026-12-04).** With
+the norm gate and sparse apply, survivors barely cost time: side 0 at slack 0
+(`--allowance0 = mfb0`) moved c183, c194, AS276 and c147 by 0.0-0.2%, and
+side 1 at slack 0 bought 0.4-1.3% on the 3LP jobs (c147, 2LP, lost 0.4% of its
+relations for nothing). The prototype-era "`--allowance0 60` = +7.2%" on c183
+is obsolete. Below mfb the cliff is unchanged (c183 side 1 at mfb - 0.5:
+-0.46% relations).
 
 Overrides, in precedence order: `--allowance` / `--allowance0` in bits wins
 outright; `--lambda0` / `--lambda1` opts back into CADO's rule; otherwise the

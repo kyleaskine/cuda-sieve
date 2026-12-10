@@ -1,0 +1,98 @@
+[0.00073s] ======== gpunfs.py: GNFS driver (gmpy2 2.2.1) ==================================
+[0.01671s] host: 16 CPU threads (using -t 8), NVIDIA GeForce RTX 3070, GPU lock gpu.lock
+[0.01674s] ======== stage (a) sanity checks: start ========================================
+[0.01675s] N = 4201081232857271640429879195320383979312...1392951902561191510693910707061817252201
+[0.01675s]   110 digits, 365 bits
+[0.04302s]   trial division to 10^6: no factor (0.0 s)
+[0.04312s]   perfect power: no
+[0.04316s]   strong probable-prime test (gmpy2.is_prime, 40 rounds): composite
+[0.07395s] ======== stage (a) sanity checks: done after 0.0 s =============================
+[0.07932s] NFS on a 110-digit composite; workdir <repo>/work/nfsdriver/c110_pb (session 1)
+[0.07935s] pre-flight checks for parameter row c110:
+[0.11058s]   VRAM model: 0.61 GB (base for area 2^25 + 38 B x 248.49k factor-base entries) vs 7.66 GB usable on NVIDIA GeForce RTX 3070
+[0.11063s] disk: projected need 2.39GB more (10.50M relations x 120 B x 1.9 for msieve files), free 89.21GB
+[0.11064s] ======== stage (b) polynomial selection: start =================================
+[0.11069s] budget: expected total 4m44s = (sieve 109.2 s + filter 113.4 s + LA(GPU) 10.0 s + sqrt 18.0 s) / (1 - 0.12); polyselect budget 12% of it = 34.2 s
+[0.11123s] CADO polyselect (params.c110, degree 5, -t 8): admax 1680 (default 6000), adrange 120 (default 120), incr 60, 28 leading coefficients; root-opt 15 candidates (default 30) at ropteffort 3 (default 3)
+[0.11124s]   time split: ~21.7 s size-opt, ~8.4 s root-opt, ~4 s CADO overhead; early stop after 40% of the budget if the best-4 exp_E gains < 0.02 over the last 30% of the elapsed time (>= 2 rounds of work units)
+[23.2190s] size-opt stopped after 23.1 s (CADO finished its stage-1 range): 14 work units, 28 leading coefficients, best exp_E 27.14; root-optimising the best 15
+[29.7219s] root-opt: 15 candidates in 6.5 s at ropteffort 3, best Murphy E 5.407e-06
+[29.7306s] polynomial: degree 5, skew 25547.104, Murphy E 5.407e-06 (CADO normalisation); F(-Y0,Y1) = 0 mod N checked
+[29.7307s] polyselect used 29.6 s of its 34.2 s budget (CADO finished its stage-1 range; root-opt of all 15 candidates)
+[29.7340s] ======== stage (b) polynomial selection: done after 29.6 s =====================
+[29.7340s] ======== stage (c) parameter choice: start =====================================
+[29.7362s] parameter row c110 for a 110-digit N (nearest anchor; oracle/c110.job = CADO c110, suite I13/region 13; nc1 first success 9.53M raw (lafilter))
+[29.7362s]   rlim 1.30M  alim 2.00M  lpbr 26  lpba 27  mfbr 50  mfba 52
+[29.7362s]   logI 13  J 4096  region 13  lambda0/1 derived by bench  special-q side 1 (algebraic) from 240.00k
+[29.7362s]   relation target 10.00M raw (first msieve -nc1 success expected near it)
+[29.7712s]   VRAM model: 0.61 GB (base for area 2^25 + 38 B x 248.49k factor-base entries) vs 7.66 GB usable on NVIDIA GeForce RTX 3070
+[29.7713s] wrote work/nfsdriver/c110_pb/nfs.job
+[29.7748s] ======== stage (c) parameter choice: done after 0.0 s ==========================
+[29.7748s] ======== stage (d,e) sieving + filtering: start ================================
+[29.7772s] disk: projected need 2.39GB more (10.50M relations x 120 B x 1.9 for msieve files), free 89.21GB
+[29.7773s] generating the algebraic factor base once (fbgen_gpu, alim 2000000, maxbits 13) -> alg.roots1
+[30.2781s] factor base cache: 1.81MB in 0.5 s
+[30.2782s] sieving: special-q side 1 from q=240000, chunks of ~60.0 s, target 10.00M raw relations; first msieve -nc1 at 9.00M (0.90 x target), oversieve 5.0% after the first success
+[30.2807s] sieve chunk q=[240000, 363882] (width 123883)
+[59.9292s] chunk q=[240000, 363882]: 3.11M relations in 29.5 s (105.45k rel/s, 25.1 rel per unit q)
+[60.7446s]   cumulative 3.11M / 10.00M raw relations (31.1% of target), session rate 102.13k rel/s, ETA 67.4 s
+[60.7481s] sieve chunk q=[363883, 610036] (width 246154)
+[115.975s] chunk q=[363883, 610036]: 5.19M relations in 55.0 s (94.28k rel/s, 21.1 rel per unit q)
+[117.420s]   cumulative 8.30M / 10.00M raw relations (83.0% of target), session rate 95.23k rel/s, ETA 17.9 s
+[117.422s] sieve chunk q=[610037, 671574] (width 61538)
+[131.480s] chunk q=[610037, 671574]: 1.15M relations in 14.0 s (82.08k rel/s, 18.7 rel per unit q)
+[131.818s]   cumulative 9.45M / 10.00M raw relations (94.5% of target), session rate 93.05k rel/s, ETA 5.9 s
+[131.819s] msieve -nc1 attempt 1 on 9.45M raw relations
+[131.822s] sieve chunk q=[671575, 697839] (width 26265), msieve -nc1 running alongside
+[138.350s] chunk q=[671575, 697839]: 498.32k relations in 6.5 s (76.64k rel/s, 19.0 rel per unit q)
+[138.350s] chunk done; waiting for the msieve -nc1 attempt on 9.45M relations to finish
+[182.838s]   nc1 attempt 1: ok in 51.0 s; read 9.45M relations, 2.11M duplicates (22.2%), 7.40M unique
+[182.838s]   nc1: found 265105 cycles, need 255438 -> matrix about 255.44k columns, weight 23.24M
+[182.838s] first filtering success at 9.45M raw relations (0.94 x target); oversieve goal 9.92M (+5.0%)
+[183.097s]   cumulative 9.95M / 9.92M raw relations (100.3% of oversieve goal), session rate 65.09k rel/s, ETA reached
+[183.098s] msieve -nc1 attempt 2 on 9.95M raw relations (final, after oversieving)
+[236.615s]   nc1 attempt 2: ok in 53.5 s; read 10.01M relations, 2.29M duplicates (22.9%), 7.71M unique
+[236.615s]   nc1: found 250095 cycles, need 239467 -> matrix about 239.47k columns, weight 22.06M
+[236.615s] filtering complete on all 9.95M relations
+[236.621s] ======== stage (d,e) sieving + filtering: done after 3m26s =====================
+[236.621s] ======== stage (f) linear algebra: start =======================================
+[236.637s] matrix ~239.47k columns, weight ~22.06M; LA on GPU (msieve-cuda) (matrix ~703 MiB fits in 7757 MiB free VRAM (7 B/nonzero rule))
+[236.640s] msieve -nc2 on the GPU
+[244.887s]   LA: Lanczos on a 239031 x 239257 matrix (85.4 MB, weight 22637534)
+[245.146s] linear algebra: 28 nontrivial dependencies in 8.5 s (matrix 239031 x 239257)
+[245.149s] ======== stage (f) linear algebra: done after 8.5 s ============================
+[245.149s] ======== stage (g) square root: start ==========================================
+[245.149s] 28 dependencies; running msieve -nc3 in parallel batches of 8 (one process per dependency)
+[245.151s] sqrt: dependencies 1,2,3,4,5,6,7,8 started
+[256.654s] sqrt: dependency 1 split N after 11.5 s: 55 digits, 55 digits
+[256.662s] ======== stage (g) square root: done after 11.5 s ==============================
+[256.665s] split part of 55 digits: running the sanity checks on it
+[256.665s]   [part] N = 4393731606090490270976856857072935367013962329971543787
+[256.665s]   [part]   55 digits, 182 bits
+[256.670s]   [part]   trial division to 10^6: no factor (0.0 s)
+[256.670s]   [part]   perfect power: no
+[256.670s]   [part]   strong probable-prime test (gmpy2.is_prime, 40 rounds): cofactor is PRIME
+[256.670s] split part of 55 digits: running the sanity checks on it
+[256.670s]   [part] N = 9561533588064024919177222931934189394223402494718307323
+[256.670s]   [part]   55 digits, 183 bits
+[256.674s]   [part]   trial division to 10^6: no factor (0.0 s)
+[256.674s]   [part]   perfect power: no
+[256.674s]   [part]   strong probable-prime test (gmpy2.is_prime, 40 rounds): cofactor is PRIME
+[256.674s] ======== stage (h) final report ================================================
+[256.675s] N = 42010812328572716404298791953203839793129192569662929299678498546074741392951902561191510693910707061817252201
+[256.675s] 2 prime factors:
+[256.675s]   p55 = 4393731606090490270976856857072935367013962329971543787
+[256.675s]   p55 = 9561533588064024919177222931934189394223402494718307323
+[256.675s] product of the factors == N: True; every factor a probable prime: True
+[256.675s] stage times (accumulated over all sessions; filtering overlaps sieving and is also inside it):
+[256.675s]   sanity                0.0 s
+[256.675s]   polyselect           29.6 s
+[256.675s]   params                0.0 s
+[256.675s]   sieve               206.8 s
+[256.675s]   filter              104.5 s
+[256.675s]   linalg                8.5 s
+[256.675s]   sqrt                 11.5 s
+[256.675s]   total               256.7 s  (wall clock of this invocation)
+[256.675s] polyselect: 29.6 s = 11.5% of the total (budget 34.2 s, 12% of the projected total; CADO finished its stage-1 range; root-opt of all 15 candidates)
+[256.675s] FACTORED: 4393731606090490270976856857072935367013962329971543787 * 9561533588064024919177222931934189394223402494718307323
+[256.754s] cleanup: removed 1.18GB of relations, matrix files and raw logs from <repo>/work/nfsdriver/c110_pb (--keep-raw-logs keeps them)

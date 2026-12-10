@@ -1,0 +1,17 @@
+# gpunfs.py stage (b) only (NFSRun.polyselect called from a small harness), numbers.tsv c100, -t 8,
+# --polyselect-budget 120 (8x the 15 s default): 322 leading coefficients, no plateau stop, E no better than the default budget's, 2026-12-06
+[0.00331s] budget: expected total 118.2 s = (sieve 41.5 s + filter 53.5 s + LA(GPU) 3.0 s + sqrt 6.0 s) / (1 - 0.12); budget 2m00s set by --polyselect-budget (53.6% of that total)
+[0.00379s] CADO polyselect (params.c100, degree 5, -t 8): admax 10020 (default 1680), adrange 60 (default 60), incr 30, 334 leading coefficients; root-opt 24 candidates (default 24) at ropteffort 1.2 (default 1.2)
+[0.00380s]   time split: ~108.5 s size-opt, ~7.5 s root-opt, ~4 s CADO overhead; early stop after 40% of the budget if the mean exp_E of the root-opt pool gains < 0.02 over the last 30% of the elapsed time (>= 2 rounds of work units)
+[15.0613s] polyselect running size-opt 8.4% of the stage-1 range, best exp_E 24.16 (pool of 24: mean 24.743), root-opt queue cut-off exp_E 25.07, 15.1 s of 2m00s budget
+[30.1334s] polyselect running size-opt 19.8% of the stage-1 range, best exp_E 24.10 (pool of 24: mean 24.603), root-opt queue cut-off exp_E 24.93, 30.1 s of 2m00s budget
+[45.2200s] polyselect running size-opt 32.3% of the stage-1 range, best exp_E 23.69 (pool of 24: mean 24.527), root-opt queue cut-off exp_E 24.84, 45.2 s of 2m00s budget
+[60.2984s] polyselect running size-opt 44.9% of the stage-1 range, best exp_E 23.69 (pool of 24: mean 24.497), root-opt queue cut-off exp_E 24.78, 60.3 s of 2m00s budget
+[75.3871s] polyselect running size-opt 59.3% of the stage-1 range, best exp_E 23.69 (pool of 24: mean 24.468), root-opt queue cut-off exp_E 24.77, 75.4 s of 2m00s budget
+[90.4708s] polyselect running size-opt 73.1% of the stage-1 range, best exp_E 23.69 (pool of 24: mean 24.443), root-opt queue cut-off exp_E 24.75, 90.5 s of 2m00s budget
+[105.558s] polyselect running size-opt 89.2% of the stage-1 range, best exp_E 23.69 (pool of 24: mean 24.443), root-opt queue cut-off exp_E 24.74, 105.6 s of 2m00s budget
+[111.826s] size-opt stopped after 111.8 s (size-opt share of the budget spent): 161 work units, 322 leading coefficients, best exp_E 23.69; root-optimising the best 24
+[115.327s] root-opt: 24 candidates in 3.5 s at ropteffort 1.2, best Murphy E 1.423e-05
+[115.333s] polynomial: degree 5, skew 6398.864, Murphy E 1.423e-05 (CADO normalisation); F(-Y0,Y1) = 0 mod N checked
+[115.333s] polyselect used 115.3 s of its 2m00s budget (size-opt share of the budget spent; root-opt of all 24 candidates)
+POLYONLY d=100 wall 115.3 s E 1.423e-05

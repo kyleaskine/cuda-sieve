@@ -1,0 +1,163 @@
+$ python3 gpunfs.py <c100 from numbers.tsv> -t 8 --gpu-lock gpu.lock --workdir work/nfsdriver/c100_telem --heartbeat 20
+[0.00079s] ======== gpunfs.py: GNFS driver (gmpy2 2.2.1) ==================================
+[0.01828s] host: 16 CPU threads (using -t 8), NVIDIA GeForce RTX 3070, GPU lock gpu.lock
+[0.01834s] ======== stage (a) sanity checks: start ========================================
+[0.01835s] N = 1790824925277996611179815483351791247568...0487115783950303193917358228597723167079
+[0.01836s]   100 digits, 330 bits
+[0.04696s]   trial division to 10^6: no factor (0.0 s)
+[0.04705s]   perfect power: no
+[0.04708s]   strong probable-prime test (gmpy2.is_prime, 40 rounds): composite
+[0.08144s] ======== stage (a) sanity checks: done after 0.0 s =============================
+[0.08761s] NFS on a 100-digit composite; workdir <repo>/work/nfsdriver/c100_telem (session 1)
+[0.08764s] pre-flight checks for parameter row c100:
+[0.11920s]   VRAM model: 0.45 GB (base for area 2^23 + 38 B x 116.56k factor-base entries) vs 7.66 GB usable on NVIDIA GeForce RTX 3070
+[0.11925s] disk: projected need 1.24GB more (5.46M relations x 120 B x 1.9 for msieve files), free 59.15GB
+[0.11925s] ======== stage (b) polynomial selection: start =================================
+[0.11930s] budget: expected total 118.2 s = (sieve 41.5 s + filter 53.5 s + LA(GPU) 3.0 s + sqrt 6.0 s) / (1 - 0.12); 12% = 14.2 s is below the 15.0 s floor, using the floor (12.6% of the total)
+[0.11981s] CADO polyselect (params.c100, degree 5, -t 8): admax 690 (default 1680), adrange 30 (default 60), incr 30, 23 leading coefficients; root-opt 15 candidates (default 24) at ropteffort 1.2 (default 1.2)
+[0.11982s]   time split: ~7.5 s size-opt, ~3.8 s root-opt, ~4 s CADO overhead; early stop after 40% of the budget if the mean exp_E of the root-opt pool gains < 0.02 over the last 30% of the elapsed time (>= 2 rounds of work units)
+[11.1599s] size-opt stopped after 11.0 s (size-opt share of the budget spent): 23 work units, 23 leading coefficients, best exp_E 24.16; root-optimising the best 15
+[15.1631s] root-opt: 15 candidates in 4.0 s at ropteffort 1.2, best Murphy E 1.423e-05
+[15.1693s] polynomial: degree 5, skew 6398.864, Murphy E 1.423e-05 (CADO normalisation); F(-Y0,Y1) = 0 mod N checked
+[15.1693s] polyselect used 15.0 s of its 15.0 s budget (size-opt share of the budget spent; root-opt of all 15 candidates)
+[15.1724s] ======== stage (b) polynomial selection: done after 15.1 s =====================
+[15.1724s] ======== stage (c) parameter choice: start =====================================
+[15.1744s] parameter row c100 for a 100-digit N (nearest anchor; CADO c100 bounds, I12 (CADO I11); gpunfs c100 run: nc1 failed at 4.03M raw, first success 5.23M (1.45x rels_wanted))
+[15.1744s]   rlim 650.00k  alim 800.00k  lpbr 25  lpba 26  mfbr 48  mfba 51
+[15.1744s]   logI 12  J 2048  region 12  lambda0/1 derived by bench  special-q side 1 (algebraic) from 180.00k
+[15.1744s]   relation target 5.20M raw (first msieve -nc1 success expected near it)
+[15.2060s]   VRAM model: 0.45 GB (base for area 2^23 + 38 B x 116.56k factor-base entries) vs 7.66 GB usable on NVIDIA GeForce RTX 3070
+[15.2061s] wrote work/nfsdriver/c100_telem/nfs.job
+[15.2089s] ======== stage (c) parameter choice: done after 0.0 s ==========================
+[15.2089s] ======== stage (d,e) sieving + filtering: start ================================
+[15.2108s] disk: projected need 1.24GB more (5.46M relations x 120 B x 1.9 for msieve files), free 59.14GB
+[15.2108s] generating the algebraic factor base once (fbgen_gpu, alim 800000, maxbits 12) -> alg.roots1
+[15.7114s] factor base cache: 739.23kB in 0.5 s
+[15.7115s] sieving: special-q side 1 from q=180000, chunks of ~60.0 s, target 5.20M raw relations; first msieve -nc1 at 4.68M (0.90 x target), oversieve 5.0% after the first success
+[15.7137s] sieve chunk q=[180000, 308702] (width 128703)
+[30.0047s] chunk q=[180000, 308702]: 2.18M relations in 14.2 s (153.78k rel/s, 17.0 rel per unit q)
+[30.0047s]   chunk telemetry: 5 samples: SM 1965-1980 MHz (mean 1971), mem 6801 MHz, 52-58 C (mean 56), power 114-190 W (mean 168), util 0-99 % (mean 66); no clock throttling reported; host load1 1.9-2.0 (mean 1.9); no other GPU processes
+[30.0047s]   cumulative 2.18M / 5.20M raw relations (42.0% of target), session rate 152.68k rel/s, ETA 19.8 s
+[30.5979s] sieve chunk q=[308703, 463380] (width 154678)
+[46.9198s] chunk q=[308703, 463380]: 2.16M relations in 16.2 s (133.19k rel/s, 14.0 rel per unit q)
+[46.9199s]   chunk telemetry: 6 samples: SM 1950-1965 MHz (mean 1960), mem 6801-7001 MHz (mean 6834), 57-61 C (mean 59), power 138-192 W (mean 181), util 99 %; no clock throttling reported; host load1 1.7-1.9 (mean 1.8); no other GPU processes
+[46.9199s]   cumulative 4.34M / 5.20M raw relations (83.5% of target), session rate 139.18k rel/s, ETA 6.2 s
+[47.5237s] sieve chunk q=[463381, 502049] (width 38669)
+[52.6247s] chunk q=[463381, 502049]: 509.69k relations in 5.1 s (100.45k rel/s, 13.2 rel per unit q)
+[52.6247s]   chunk telemetry: 2 samples: SM 1950 MHz, mem 6801 MHz, 61-62 C (mean 62), power 107-167 W (mean 137), util 99 %; no clock throttling reported; host load1 1.7; no other GPU processes
+[52.6247s]   cumulative 4.85M / 5.20M raw relations (93.3% of target), session rate 131.48k rel/s, ETA 2.6 s
+[53.7462s] msieve -nc1 attempt 1 on 4.85M raw relations
+[53.7480s] sieve chunk q=[502050, 521889] (width 19840), msieve -nc1 running alongside
+[56.3019s] chunk q=[502050, 521889]: 246.49k relations in 2.5 s (97.09k rel/s, 12.4 rel per unit q)
+[56.3019s]   chunk telemetry: 1 samples: SM 1950 MHz, mem 6801 MHz, 61 C, power 136 W, util 96 %; no clock throttling reported; host load1 1.6; no other GPU processes
+[56.3019s]   cumulative 5.10M / 5.20M raw relations (98.1% of target), session rate 125.64k rel/s, ETA 0.8 s
+[56.3020s] sieving idle: chunk done, waiting for the msieve -nc1 attempt on 4.85M relations to finish
+[73.7528s] msieve -nc1 running 20.0 s: commencing singleton removal, initial pass [sieving idle for 17.5 s, waiting for this]
+[77.8066s]   nc1 attempt 1: ok in 24.0 s; read 4.85M relations, 1.11M duplicates (22.7%), 3.78M unique
+[77.8066s]   nc1: found 130720 cycles, need 126740 -> matrix about 126.74k columns, weight 11.47M
+[77.8067s] sieving was idle for 21.5 s waiting for the msieve -nc1 attempt
+[77.8068s] first filtering success at 4.85M raw relations (0.93 x target); oversieve goal 5.10M (+5.0%)
+[77.8103s]   cumulative 5.10M / 5.10M raw relations (100.1% of oversieve goal), session rate 82.12k rel/s, ETA reached
+[77.8894s] msieve -nc1 attempt 2 on 5.10M raw relations (final, after oversieving)
+[97.8950s] msieve -nc1 running 20.0 s: commencing singleton removal, initial pass [sieving idle for 20.0 s, waiting for this]
+[103.011s]   nc1 attempt 2: ok in 25.0 s; read 5.13M relations, 1.20M duplicates (23.4%), 3.93M unique; sieving was idle for all of it
+[103.011s]   nc1: found 123918 cycles, need 119374 -> matrix about 119.37k columns, weight 10.74M
+[103.011s] filtering complete on all 5.10M relations
+[103.016s] ======== stage (d,e) sieving + filtering: done after 87.8 s ====================
+[103.016s] ======== stage (f) linear algebra: start =======================================
+[103.035s] matrix ~119.37k columns, weight ~10.74M; LA on GPU (msieve-cuda) (matrix ~605 MiB fits in 7757 MiB free VRAM (7 B/nonzero rule))
+[103.053s] msieve -nc2 on the GPU
+[106.586s]   LA: Lanczos on a 119059 x 119284 matrix (41.4 MB, weight 11131256)
+[106.727s]   GPU memory during LA: baseline 84 MiB, peak 329 MiB (+245 MiB for the solve); pre-flight estimate 605 MiB -> measured/estimate 0.40; msieve matrix 41.4 MB (119059 x 119284), solve/matrix 5.92; 23.08 B per nonzero (rule assumes 7 x 1.3 + 512 MiB)
+[106.729s] linear algebra: 32 nontrivial dependencies in 3.7 s (matrix 119059 x 119284)
+[106.732s] ======== stage (f) linear algebra: done after 3.7 s ============================
+[106.732s] ======== stage (g) square root: start ==========================================
+[106.732s] 32 dependencies; running msieve -nc3 in parallel batches of 8 (one process per dependency)
+[106.733s] sqrt: dependencies 1,2,3,4,5,6,7,8 started
+[111.734s] sqrt: dependency 2 gave no factor (GCD is 1)
+[111.735s] sqrt: dependency 3 split N after 5.0 s: 50 digits, 50 digits
+[111.785s] sqrt: a dependency split N; stopped the 6 remaining dependency processes (1,4,5,6,7,8) -- all confirmed gone
+[111.790s] ======== stage (g) square root: done after 5.1 s ===============================
+[111.793s] split part of 50 digits: running the sanity checks on it
+[111.793s]   [part] N = 20793880610060167781328616998543764004990103619357
+[111.793s]   [part]   50 digits, 164 bits
+[111.797s]   [part]   trial division to 10^6: no factor (0.0 s)
+[111.797s]   [part]   perfect power: no
+[111.797s]   [part]   strong probable-prime test (gmpy2.is_prime, 40 rounds): cofactor is PRIME
+[111.797s] split part of 50 digits: running the sanity checks on it
+[111.797s]   [part] N = 86122689596072216749385609365228156865178684548947
+[111.797s]   [part]   50 digits, 166 bits
+[111.801s]   [part]   trial division to 10^6: no factor (0.0 s)
+[111.801s]   [part]   perfect power: no
+[111.801s]   [part]   strong probable-prime test (gmpy2.is_prime, 40 rounds): cofactor is PRIME
+[111.801s] ======== stage (h) final report ================================================
+[111.801s] N = 1790824925277996611179815483351791247568384204809587632992720487115783950303193917358228597723167079
+[111.801s] 2 prime factors:
+[111.801s]   p50 = 20793880610060167781328616998543764004990103619357
+[111.801s]   p50 = 86122689596072216749385609365228156865178684548947
+[111.801s] product of the factors == N: True; every factor a probable prime: True
+[111.801s] stage times (accumulated over all sessions; filtering overlaps sieving and is also inside it):
+[111.801s]   sanity                0.0 s
+[111.801s]   polyselect           15.1 s
+[111.801s]   params                0.0 s
+[111.801s]   sieve                87.8 s
+[111.801s]   filter               49.0 s
+[111.801s]   linalg                3.7 s
+[111.801s]   sqrt                  5.1 s
+[111.801s]   total               111.8 s  (wall clock of this invocation)
+[111.801s] polyselect: 15.0 s = 13.5% of the total (budget 15.0 s, the floor; size-opt share of the budget spent; root-opt of all 15 candidates)
+[111.801s] FACTORED: 20793880610060167781328616998543764004990103619357 * 86122689596072216749385609365228156865178684548947
+[111.801s] wrote <repo>/work/nfsdriver/c100_telem/factors.txt
+[111.840s] cleanup: removed 556.17MB of relations, matrix and other large files from <repo>/work/nfsdriver/c100_telem; kept 2.81MB of diagnostics (state.json, console.log, telemetry.tsv, factors.txt, nfs.poly/job, msieve/sqrt/CADO logs; --keep-raw-logs keeps everything)
+exit status 0
+
+$ ls -l work/nfsdriver/c100_telem (after the run)
+total 96
+drwxrwxr-x 4 user user  4096 Dec  7 18:56 cado
+-rw-rw-r-- 1 user user 10838 Dec  7 18:57 console.log
+-rw-rw-r-- 1 user user   547 Dec  7 18:57 factors.txt
+drwxrwxr-x 2 user user  4096 Dec  7 18:57 logs
+-rw-rw-r-- 1 user user   325 Dec  7 18:56 msieve.fb
+-rw-rw-r-- 1 user user 14128 Dec  7 18:57 msieve.log
+-rw-rw-r-- 1 user user   909 Dec  7 18:56 nfs.job
+-rw-rw-r-- 1 user user   297 Dec  7 18:56 nfs.poly
+-rw-rw-r-- 1 user user  1328 Dec  7 18:57 sqrt.dep1.log
+-rw-rw-r-- 1 user user  1615 Dec  7 18:57 sqrt.dep2.log
+-rw-rw-r-- 1 user user  1741 Dec  7 18:57 sqrt.dep3.log
+-rw-rw-r-- 1 user user  1615 Dec  7 18:57 sqrt.dep4.log
+-rw-rw-r-- 1 user user  1477 Dec  7 18:57 sqrt.dep5.log
+-rw-rw-r-- 1 user user  1477 Dec  7 18:57 sqrt.dep6.log
+-rw-rw-r-- 1 user user  1477 Dec  7 18:57 sqrt.dep7.log
+-rw-rw-r-- 1 user user  1615 Dec  7 18:57 sqrt.dep8.log
+-rw-rw-r-- 1 user user  3254 Dec  7 18:57 state.json
+-rw-rw-r-- 1 user user  1293 Dec  7 18:56 telemetry.tsv
+-rw-rw-r-- 1 user user   101 Dec  7 18:56 worktodo.ini
+
+$ cat factors.txt
+N = 1790824925277996611179815483351791247568384204809587632992720487115783950303193917358228597723167079
+digits = 100
+factors = 20793880610060167781328616998543764004990103619357 * 86122689596072216749385609365228156865178684548947
+product_check = True
+total_time_s = 111.8   (wall clock of the invocation that finished the job)
+nfs_stage_time_s = 111.7   (sum of the stage times over 1 session(s))
+  polyselect 15.1 s
+  params     0.0 s
+  filter     49.0 s
+  sieve      87.8 s
+  linalg     3.7 s
+  sqrt       5.1 s
+finished = 2026-12-07 18:57:49
+
+$ head -12 telemetry.tsv  (of 15 lines)
+elapsed_s	time	tag	sm_mhz	mem_mhz	temp_c	power_w	util_pct	mem_used_mib	throttle_hex	throttle	load1	other_gpu_procs
+16.8	2026-12-07 18:56:14	sieve q=180000-308702	1980	6801	52	113.6	33	491	0x0		2.03	
+19.8	2026-12-07 18:56:17	sieve q=180000-308702	1980	6801	55	188.1	99	491	0x0		1.95	
+22.8	2026-12-07 18:56:20	sieve q=180000-308702	1965	6801	56	188.4	99	491	0x0		1.87	
+25.9	2026-12-07 18:56:23	sieve q=180000-308702	1965	6801	57	189.9	99	485	0x0		1.87	
+28.9	2026-12-07 18:56:26	sieve q=180000-308702	1965	6801	58	160.1	0	477	0x0		1.88	
+31.6	2026-12-07 18:56:29	sieve q=308703-463380	1965	6801	58	137.9	99	489	0x0		1.88	
+34.7	2026-12-07 18:56:32	sieve q=308703-463380	1965	6801	59	191.3	99	489	0x0		1.81	
+37.7	2026-12-07 18:56:35	sieve q=308703-463380	1965	6801	60	191.8	99	489	0x0		1.75	
+40.7	2026-12-07 18:56:38	sieve q=308703-463380	1965	6801	60	191.5	99	483	0x0		1.75	
+43.8	2026-12-07 18:56:41	sieve q=308703-463380	1950	6801	61	190.6	99	483	0x0		1.77	
+46.8	2026-12-07 18:56:44	sieve q=308703-463380	1950	7001	57	181.4	99	84	0x0		1.77	

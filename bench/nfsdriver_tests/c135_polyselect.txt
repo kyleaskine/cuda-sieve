@@ -1,0 +1,15 @@
+# gpunfs.py stage (b) only (NFSRun.polyselect called from a small harness), numbers.tsv c135, -t 8, default budget, 2026-12-06
+[0.00374s] budget: expected total 69m24s = (sieve 30m20s + filter 12m40s + LA(GPU) 14m19s + sqrt 3m45s) / (1 - 0.12); polyselect budget 12% of it = 8m19s
+[0.00426s] CADO polyselect (params.c135, degree 5, -t 8): admax 23940 (default 90000), adrange 1260 (default 1260), incr 420, 54 leading coefficients; root-opt 48 candidates (default 48) at ropteffort 10 (default 10)
+[0.00428s]   time split: ~6m15s size-opt, ~2m00s root-opt, ~4 s CADO overhead; early stop after 40% of the budget if the best-4 exp_E gains < 0.02 over the last 30% of the elapsed time (>= 2 rounds of work units)
+[60.0370s] polyselect running size-opt 5.6% of the stage-1 range, best exp_E 35.07 (best-4 mean 35.340), root-opt queue cut-off exp_E 36.53, 60.0 s of 8m19s budget
+[120.094s] polyselect running size-opt 22.2% of the stage-1 range, best exp_E 34.62 (best-4 mean 35.023), root-opt queue cut-off exp_E 36.12, 2m00s of 8m19s budget
+[180.162s] polyselect running size-opt 44.4% of the stage-1 range, best exp_E 34.62 (best-4 mean 34.867), root-opt queue cut-off exp_E 35.92, 3m00s of 8m19s budget
+[240.224s] polyselect running size-opt 61.1% of the stage-1 range, best exp_E 34.62 (best-4 mean 34.807), root-opt queue cut-off exp_E 35.84, 4m00s of 8m19s budget
+[300.289s] polyselect running size-opt 77.8% of the stage-1 range, best exp_E 34.62 (best-4 mean 34.800), root-opt queue cut-off exp_E 35.76, 5m00s of 8m19s budget
+[360.346s] polyselect running size-opt 94.4% of the stage-1 range, best exp_E 34.29 (best-4 mean 34.562), root-opt queue cut-off exp_E 35.73, 6m00s of 8m19s budget
+[367.591s] size-opt stopped after 6m07s (CADO finished its stage-1 range): 18 work units, 54 leading coefficients, best exp_E 34.29; root-optimising the best 48
+[501.122s] root-opt: 48 candidates in 2m13s at ropteffort 10, best Murphy E 1.825e-06
+[501.127s] polynomial: degree 5, skew 202532.447, Murphy E 1.825e-06 (CADO normalisation); F(-Y0,Y1) = 0 mod N checked
+[501.127s] polyselect used 8m21s of its 8m19s budget (CADO finished its stage-1 range; root-opt of all 48 candidates)
+POLYONLY d=135 wall 501.1 s E 1.825e-06

@@ -1,0 +1,124 @@
+$ python3 gpunfs.py <c110 from numbers.tsv> --dry-run
+[0.00079s] ======== gpunfs.py: GNFS driver (gmpy2 2.2.1) ==================================
+[0.01675s] host: 16 CPU threads (using -t 8), NVIDIA GeForce RTX 3070, GPU lock none
+[0.01679s] ======== stage (a) sanity checks: start ========================================
+[0.01680s] N = 1878536858215208308070347700513678110175...9809731749564932907821242498999404678827
+[0.01680s]   110 digits, 363 bits
+[0.04422s]   trial division to 10^6: no factor (0.0 s)
+[0.04431s]   perfect power: no
+[0.04435s]   strong probable-prime test (gmpy2.is_prime, 40 rounds): composite
+[0.07963s] ======== stage (a) sanity checks: done after 0.0 s =============================
+[0.07965s] ======== dry run: parameters and projections for the 110-digit composite =======
+[0.07967s] parameter row c110 for a 110-digit N (nearest anchor; oracle/c110.job = CADO c110, suite I13/region 13; nc1 first success 9.53M raw (lafilter))
+[0.07967s]   rlim 1.30M  alim 2.00M  lpbr 26  lpba 27  mfbr 50  mfba 52
+[0.07968s]   logI 13  J 4096  region 13  lambda0/1 derived by bench  special-q side 1 (algebraic) from 240.00k
+[0.07968s]   relation target 10.00M raw (first msieve -nc1 success expected near it)
+[0.11290s]   VRAM model: 0.61 GB (base for area 2^25 + 38 B x 248.49k factor-base entries) vs 7.66 GB usable on NVIDIA GeForce RTX 3070
+[0.11391s] projection (measured c100-c147 on this RTX 3070; larger sizes are extrapolated, x2-3 error):
+[0.11393s]   sieving             109.2 s for 10.50M raw relations (10.4 us per relation, incl. 5% oversieve)
+[0.11393s]   filtering (-nc1)    113.4 s (2 serial attempts at 5.4 us per relation)
+[0.11394s]   matrix              ~346.47k columns (0.03 x (pi(2^lpbr)+pi(2^lpba)))
+[0.11394s]   linear algebra      10.0 s on GPU (msieve-cuda)
+[0.11394s]   square root         18.0 s (parallel dependencies)
+[0.11395s]   polyselect budget   34.2 s = 12.0% of the expected total (target 12%, range 10-15%)
+[0.11395s]     expected total 4m44s = (sieve 109.2 s + filter 113.4 s + LA(GPU) 10.0 s + sqrt 18.0 s) / (1 - 0.12); polyselect budget 12% of it = 34.2 s
+[0.11395s]     CADO effort for it at -t 8: admax 1800 (default 6000), 30 leading coefficients, root-opt of 12 candidates at ropteffort 3
+[0.11396s]   total               ~4m44s (polyselect included)
+[0.11401s]   disk: need ~2.39GB (relations 1.26GB + msieve files), free 89.21GB under .: ok
+[0.11405s]   RAM for msieve -nc1: ~378.00MB of 67.26GB: ok
+[0.11405s]   workdir would be nfs_work/187853685821_732eeb3b29
+[0.11406s] dry run complete in 0.1 s; nothing was factored by NFS
+
+$ python3 gpunfs.py <c135 from numbers.tsv> --dry-run
+[0.00076s] ======== gpunfs.py: GNFS driver (gmpy2 2.2.1) ==================================
+[0.01823s] host: 16 CPU threads (using -t 8), NVIDIA GeForce RTX 3070, GPU lock none
+[0.01827s] ======== stage (a) sanity checks: start ========================================
+[0.01828s] N = 1045615154987649356379697797844867707140...5645565182697434427506112928514191075371
+[0.01828s]   135 digits, 446 bits
+[0.04621s]   trial division to 10^6: no factor (0.0 s)
+[0.04631s]   perfect power: no
+[0.04635s]   strong probable-prime test (gmpy2.is_prime, 40 rounds): composite
+[0.08013s] ======== stage (a) sanity checks: done after 0.0 s =============================
+[0.08017s] ======== dry run: parameters and projections for the 135-digit composite =======
+[0.08019s] parameter row c135 for a 135-digit N (nearest anchor; oracle/c135.job + suite (q from 6M); nc1 first success 50.9M raw)
+[0.08020s]   rlim 9.00M  alim 12.00M  lpbr 29  lpba 30  mfbr 55  mfba 58
+[0.08021s]   logI 13  J 4096  region 13  lambda0/1 1.89/1.94  special-q side 1 (algebraic) from 6.00M
+[0.08021s]   relation target 51.00M raw (first msieve -nc1 success expected near it)
+[0.11417s]   VRAM model: 0.65 GB (base for area 2^25 + 38 B x 1.39M factor-base entries) vs 7.66 GB usable on NVIDIA GeForce RTX 3070
+[0.11516s] projection (measured c100-c147 on this RTX 3070; larger sizes are extrapolated, x2-3 error):
+[0.11517s]   sieving             30m20s for 53.55M raw relations (34.0 us per relation, incl. 5% oversieve)
+[0.11519s]   filtering (-nc1)    12m40s (2 serial attempts at 7.1 us per relation)
+[0.11519s]   matrix              ~2.48M columns (0.03 x (pi(2^lpbr)+pi(2^lpba)))
+[0.11519s]   linear algebra      14m19s on GPU (msieve-cuda)
+[0.11520s]   square root         3m45s (parallel dependencies)
+[0.11520s]   polyselect budget   8m19s = 12.0% of the expected total (target 12%, range 10-15%)
+[0.11520s]     expected total 69m24s = (sieve 30m20s + filter 12m40s + LA(GPU) 14m19s + sqrt 3m45s) / (1 - 0.12); polyselect budget 12% of it = 8m19s
+[0.11521s]     CADO effort for it at -t 8: admax 23940 (default 90000), 54 leading coefficients, root-opt of 37 candidates at ropteffort 10
+[0.11521s]   total               ~69m24s (polyselect included)
+[0.11526s]   disk: need ~12.21GB (relations 6.43GB + msieve files), free 89.21GB under .: ok
+[0.11529s]   RAM for msieve -nc1: ~1.93GB of 67.26GB: ok
+[0.11530s]   workdir would be nfs_work/104561515498_173ca028d6
+[0.11530s] dry run complete in 0.1 s; nothing was factored by NFS
+
+$ python3 gpunfs.py <c183 from numbers.tsv> --dry-run
+[0.00078s] ======== gpunfs.py: GNFS driver (gmpy2 2.2.1) ==================================
+[0.01568s] host: 16 CPU threads (using -t 8), NVIDIA GeForce RTX 3070, GPU lock none
+[0.01574s] ======== stage (a) sanity checks: start ========================================
+[0.01575s] N = 1654985462336824515612261171971780488705...4681056542321232848385028631758817858023
+[0.01576s]   183 digits, 606 bits
+[0.04751s]   trial division to 10^6: no factor (0.0 s)
+[0.04765s]   perfect power: no
+[0.04773s]   strong probable-prime test (gmpy2.is_prime, 40 rounds): composite
+[0.08055s] ======== stage (a) sanity checks: done after 0.0 s =============================
+[0.08057s] ======== dry run: parameters and projections for the 183-digit composite =======
+[0.08058s] parameter row c183 for a 183-digit N (nearest anchor; repo c183 suite bounds (CADO c180 mfb1 99 breaks ceil(mfb/lpb)<=3), I15; RUNBOOK/lafilter target 350M)
+[0.08059s]   rlim 67.10M  alim 134.20M  lpbr 31  lpba 32  mfbr 60  mfba 92
+[0.08060s]   logI 15  J 16384  region 14  lambda0/1 derived by bench  special-q side 1 (algebraic) from 120.00M
+[0.08060s]   relation target 350.00M raw (first msieve -nc1 success expected near it)
+[0.11091s]   VRAM model: 4.44 GB (base for area 2^29 + 38 B x 11.55M factor-base entries) vs 7.66 GB usable on NVIDIA GeForce RTX 3070
+[0.11192s] projection (measured c100-c147 on this RTX 3070; larger sizes are extrapolated, x2-3 error):
+[0.11194s]   sieving             5.1 d for 367.50M raw relations (1210.0 us per relation, incl. 5% oversieve)
+[0.11195s]   filtering (-nc1)    97m59s (2 serial attempts at 8.0 us per relation)
+[0.11195s]   matrix              ~9.25M columns (0.03 x (pi(2^lpbr)+pi(2^lpba)))
+[0.11196s]   linear algebra      6h59m on GPU (msieve-cuda)
+[0.11196s]   square root         22m30s (parallel dependencies)
+[0.11196s]   polyselect budget   18h04m = 12.0% of the expected total (target 12%, range 10-15%)
+[0.11196s]     expected total 6.3 d = (sieve 5.1 d + filter 97m59s + LA(GPU) 6h59m + sqrt 22m30s) / (1 - 0.12); polyselect budget 12% of it = 18h04m
+[0.11197s]     CADO effort for it at -t 8: admax 1162560 (default 4e+06), 19376 leading coefficients, root-opt of 200 candidates at ropteffort 5
+[0.11197s]   total               ~6.3 d (polyselect included)
+[0.11203s]   disk: need ~83.79GB (relations 44.10GB + msieve files), free 89.21GB under .: ok
+[0.11206s]   RAM for msieve -nc1: ~13.23GB of 67.26GB: ok
+[0.11207s]   workdir would be nfs_work/165498546233_b9502c3f81
+[0.11207s] dry run complete in 0.1 s; nothing was factored by NFS
+
+$ python3 gpunfs.py <c220 from numbers.tsv> --dry-run
+[0.00078s] ======== gpunfs.py: GNFS driver (gmpy2 2.2.1) ==================================
+[0.01611s] host: 16 CPU threads (using -t 8), NVIDIA GeForce RTX 3070, GPU lock none
+[0.01615s] ======== stage (a) sanity checks: start ========================================
+[0.01615s] N = 3312246453745851257184129802825479822410...4484053186172752263699159061439809352401
+[0.01616s]   220 digits, 730 bits
+[0.04755s]   trial division to 10^6: no factor (0.0 s)
+[0.04768s]   perfect power: no
+[0.04779s]   strong probable-prime test (gmpy2.is_prime, 40 rounds): composite
+[0.07782s] ======== stage (a) sanity checks: done after 0.0 s =============================
+[0.07784s] ======== dry run: parameters and projections for the 220-digit composite =======
+[0.07785s] parameter row c220 for a 220-digit N (nearest anchor; oracle/c220.job = CADO c220, I16 J32768; target 2.2G (c220.notes, unvalidated))
+[0.07786s]   rlim 500.00M  alim 800.00M  lpbr 34  lpba 35  mfbr 77  mfba 102
+[0.07787s]   logI 16  J 32768  region 14  lambda0/1 derived by bench  special-q side 1 (algebraic) from 400.00M
+[0.07787s]   relation target 2.20G raw (first msieve -nc1 success expected near it)
+[0.10975s]   VRAM model: 6.76 GB (base for area 2^31 + 38 B x 67.45M factor-base entries) vs 7.66 GB usable on NVIDIA GeForce RTX 3070
+[0.11076s] projection (measured c100-c147 on this RTX 3070; larger sizes are extrapolated, x2-3 error):
+[0.11078s]   sieving             213.1 d for 2.31G raw relations (7970.0 us per relation, incl. 5% oversieve)
+[0.11079s]   filtering (-nc1)    10h15m (2 serial attempts at 8.0 us per relation)
+[0.11079s]   matrix              ~67.26M columns (0.03 x (pi(2^lpbr)+pi(2^lpba)))
+[0.11080s]   linear algebra      33.6 d on CPU (-t 8)
+[0.11080s]   square root         2h29m (parallel dependencies)
+[0.11080s]   polyselect budget   33.7 d = 12.0% of the expected total (target 12%, range 10-15%)
+[0.11081s]     expected total 280.9 d = (sieve 213.1 d + filter 10h15m + LA(CPU) 33.6 d + sqrt 2h29m) / (1 - 0.12); polyselect budget 12% of it = 33.7 d
+[0.11081s]     CADO effort for it at -t 8: admax 82095300 (default 4e+07), 1368255 leading coefficients, root-opt of 200 candidates at ropteffort 5
+[0.11081s]   total               ~280.9 d (polyselect included)
+[0.11087s]   disk: need ~526.68GB (relations 277.20GB + msieve files), free 89.21GB under .: NOT ENOUGH (a real run refuses to start)
+[0.11091s]   RAM for msieve -nc1: ~83.16GB of 67.26GB: TOO MUCH without filter_mem_mb
+[0.11091s]   workdir would be nfs_work/331224645374_d7bd939f2e
+[0.11092s] dry run complete in 0.1 s; nothing was factored by NFS
+
