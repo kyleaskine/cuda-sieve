@@ -146,12 +146,23 @@ export PATH="$T/bin:$PATH" TUNE_BUSY= TUNE_POLL=0.02 FAKE_HOME_TUNED="$T/home/tu
 HDR='# cuda-sieve tuned v1'
 OTHER='OTHER CARD|8.9|46|16|32768|14|4|1|300000000|200000000|1|--fill-blocks 9216|keep me'
 entry() { echo "FAKE RTX 3060|8.6|28|16|32768|14|4|1|300000000|200000000|$1|$2|$3"; }
+# fake_clear: unset the per-run settings (every FAKE_* but FAKE_HOME_TUNED,
+# and TUNE_FAKE_CLOCK). Each scenario gives its own in front of tunerun, as
+# "FAKE_F=... tunerun", but a shell may keep such assignments after the
+# function returns: POSIX allowed that until interp 654, and bash before 5.1
+# does it when run as sh (RHEL 8's /bin/sh is bash 4.4). Every later run
+# then inherited them (FAKE_FAIL, FAKE_FDEF, FAKE_GDEF...), and an H200 host
+# came out 103 of 154 (2026-12-11). Hence the reset after each run, and one
+# here for any the caller's environment brings in.
+fake_clear() { unset $(env | sed -n 's/^\(FAKE_[A-Za-z0-9_]*\)=.*/\1/p' | grep -vx FAKE_HOME_TUNED) TUNE_FAKE_CLOCK; }
+fake_clear
 n=0
 # tunerun EXPECTED-EXIT ARGS... : tune.sh with the fake, -r 3, into $T/r.$n
 tunerun() {
   want=$1; shift; n=$((n + 1)); R=$T/r.$n
   sh "$B/tune.sh" -b "$T/bin/bench" -r 3 -o "$R" "$@" > "$R.txt" 2>&1; rc=$?
   [ "$rc" = "$want" ] || { bad "run $n exited $rc, want $want (see below)"; sed 's/^/    /' "$R.txt" | tail -15; }
+  fake_clear
 }
 JOB="--pipeline --cofactor --poly x.job --logI 16 --qrange 50000000: --nq 10"
 # every grid arm that the fake card times, 1% slower than the defaults: out
@@ -173,6 +184,7 @@ check 'grep -q "^FAKE RTX 3060|8.6|28|16|32768|14|4|1|300000000|200000000|1|--fi
 check '[ $(grep -c "^FAKE" "$W") = 1 ]' "one entry"
 check '! ls "$T" | grep -q "w.txt.tune"' "no temp file left"
 check 'grep -q "^== confirmation: default cand" "$R.txt"' "a confirmation stage ran"
+check '[ -z "${FAKE_F+set}" ]' "the run's FAKE_F is gone after it (a shell that keeps it would hand it to every later run)"
 
 echo "== 2. a faster saved entry: kept, the file unchanged"
 { echo "$HDR"; entry 1 "--fill-blocks 589824 --no-fill-merge" "saved earlier"; } > "$W"; cp "$W" "$T/w.before"
