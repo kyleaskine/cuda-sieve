@@ -330,7 +330,7 @@ static void usage(void)
 "                   VRAM) when free VRAM allows, under k_fill_s0_dyn or k_fill_atomic\n"
 "                   [on; --no-fill-u2 keeps them in separate arrays]\n"
 "  --norm interp|horner  side 1's apply log-norm method\n"
-"                   [interp on sm_86/89/120 when shape fits, else horner]\n"
+"                   [interp on sm_86/89/90/120 when shape fits, else horner]\n"
 "                   interp uses guarded 128-cell quadratic interpolation with\n"
 "                   exact Horner fallback on steep/sign-change spans\n"
 "                   (approximate; needs --region in 7..logI and 64..960\n"
@@ -343,8 +343,9 @@ static void usage(void)
 "                   a row-wide sparse kernel over side 1's survivors. Needs\n"
 "                   --norm-gate, logI in 12..16, --region in 6..logI and\n"
 "                   --apply-threads 512. Output-identical  [on with\n"
-"                   --norm-gate on sm_86 (Ampere), sm_89 (Ada) and sm_120\n"
-"                   (Blackwell), where it was timed; off elsewhere until timed]\n"
+"                   --norm-gate on sm_86 (Ampere), sm_89 (Ada), sm_90 (Hopper)\n"
+"                   and sm_120 (Blackwell), where it was timed; off elsewhere\n"
+"                   until timed]\n"
 "  --sparse-apply-rows N  rows per sparse block: 0=auto, 1, 2         [0]\n"
 "  --resieve-scan / --no-resieve-scan  --pipeline only; side 0's resieve\n"
 "                   reads its pairs from its own gated fill records instead\n"
@@ -2752,11 +2753,11 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
             return 1;
         }
 
-        /* --sparse-apply's default (finding 164): on only on the architectures
-         * where it was timed, sm_86, sm_89 and sm_120 (tuned_card_defaults),
-         * wherever --norm-gate is on and the launch shape fits (logI in 12..16,
-         * region in 6..logI, 512 apply threads); off elsewhere until timed on
-         * Turing/Hopper/A100. An explicit --sparse-apply on an unsupported
+        /* --sparse-apply's default (findings 164, 187): on only on the
+         * architectures where it was timed, sm_86, sm_89, sm_90 and sm_120
+         * (tuned_card_defaults), wherever --norm-gate is on and the launch
+         * shape fits (logI in 12..16, region in 6..logI, 512 apply threads);
+         * off elsewhere until timed on Turing/A100. An explicit --sparse-apply on an unsupported
          * shape is refused rather than silently running dense while the banner
          * and run log say sparse-apply=1. */
         {
@@ -2799,10 +2800,10 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
             }
         }
 
-        /* --norm default under --pipeline (finding 167): guarded 128-cell
-         * quadratic log-norm interpolation on the timed architectures (sm_86,
-         * sm_89, sm_120 via tuned_card_defaults) whenever the launch shape
-         * fits; exact Horner elsewhere until timed on Turing/Hopper/A100. */
+        /* --norm default under --pipeline (findings 167, 187): guarded
+         * 128-cell quadratic log-norm interpolation on the timed architectures
+         * (sm_86, sm_89, sm_90, sm_120 via tuned_card_defaults) whenever the
+         * launch shape fits; exact Horner elsewhere until timed on Turing/A100. */
         if (cfg.norm_mode < 0) {
             const uint32_t athr = (uint32_t)(cfg.apply_threads ? cfg.apply_threads : 512);
             cfg.norm_mode_default = 1;

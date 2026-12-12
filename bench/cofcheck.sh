@@ -1024,7 +1024,7 @@ fi
 # ---- --norm interp (row 57, finding 167) ---------------------------------
 # Guarded 128-cell quadratic log-norm interpolation on side 1: default under
 # --norm interp (row 57, finding 167): default on timed architectures
-# (sm_86, sm_89, sm_120) under --pipeline when the launch shape fits (falling
+# (sm_86, sm_89, sm_90, sm_120) under --pipeline when the launch shape fits (falling
 # back to exact Horner on unsupported shapes or untimed cards, while explicit
 # --norm interp on unsupported shapes is refused), with --norm horner restoring
 # exact Horner. Explicit --norm interp arms exercise the kernel on untimed

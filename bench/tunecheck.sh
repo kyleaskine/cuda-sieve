@@ -42,10 +42,20 @@ check() { if eval "$1"; then ok "$2"; else bad "$2 [$1]"; fi; }
 # while FAKE_SMI.on exists: the fake bench makes it for its run (its own PID
 # first under FAKE_SMI_SELF) for FAKE_SMI_SECS (0.3), longer than busy_now's
 # 3 s recheck where a listing must outlast it, and FAKE_SMI_STICKY leaves it
-# after.
+# after. A FAKE_SMI line "PID BUS" puts that process on the card at BUS;
+# a bare PID is on bench's card, FAKE_BUS (00000000:01:00.0), which the fake
+# bench's log names. --query-gpu lists FAKE_GPUS ("index, uuid, bus, name"),
+# and under FAKE_SMI_NOBUS a query by gpu_bus_id is refused, as an
+# nvidia-smi without that field refuses it.
 cat > "$T/bin/nvidia-smi" <<'EOF'
 #!/bin/sh
-[ -n "${FAKE_SMI:-}" ] && [ -e "$FAKE_SMI.on" ] && cat "$FAKE_SMI" "$FAKE_SMI.on"
+case " $* " in *" --query-gpu="*) [ -z "${FAKE_GPUS:-}" ] || printf '%s\n' "$FAKE_GPUS"; exit 0 ;; esac
+case " $* " in *",gpu_bus_id "*) [ -z "${FAKE_SMI_NOBUS:-}" ] || { echo 'Field "gpu_bus_id" is not a valid field to query.'; exit 2; } ;; esac
+[ -n "${FAKE_SMI:-}" ] && [ -e "$FAKE_SMI.on" ] || exit 0
+case " $* " in
+  *",gpu_bus_id "*) cat "$FAKE_SMI" "$FAKE_SMI.on" | awk -v b="${FAKE_BUS:-00000000:01:00.0}" 'NF { print $1 ", " (NF > 1 ? $2 : b) }' ;;
+  *) cat "$FAKE_SMI" "$FAKE_SMI.on" | awk 'NF { print $1 }' ;;
+esac
 exit 0
 EOF
 cat > "$T/bin/bench" <<'EOF'
@@ -104,7 +114,7 @@ if [ -f "$tp" ]; then
   fi
 fi
 printf '1,2:3:4\n5,6:7:8\n' > "$rel"
-printf '# commit fake0123-dirty\n# device fake 3060\n' > "$log"
+printf '# commit fake0123-dirty\n# device      CUDA 0 of 1: FAKE RTX 3060 [%s], driver 12.8, runtime 12.9\n' "${FAKE_BUS:-00000000:01:00.0}" > "$log"
 echo "args:$flags"
 echo "grid: 28 SMs x 6 = 168 blocks (dev 0: FAKE RTX 3060, 2 MB L2)"
 echo "grid: ${fb:-${FAKE_FDEF:-4608}} x 32 for fill (absolute, not per SM)"
@@ -153,8 +163,12 @@ entry() { echo "FAKE RTX 3060|8.6|28|16|32768|14|4|1|300000000|200000000|$1|$2|$
 # does it when run as sh (RHEL 8's /bin/sh is bash 4.4). Every later run
 # then inherited them (FAKE_FAIL, FAKE_FDEF, FAKE_GDEF...), and an H200 host
 # came out 103 of 154 (2026-12-11). Hence the reset after each run, and one
-# here for any the caller's environment brings in.
-fake_clear() { unset $(env | sed -n 's/^\(FAKE_[A-Za-z0-9_]*\)=.*/\1/p' | grep -vx FAKE_HOME_TUNED) TUNE_FAKE_CLOCK; }
+# here for any the caller's environment brings in. CUDA_VISIBLE_DEVICES and
+# CUDA_DEVICE_ORDER go too: section 58 sets them per run, and a Slurm job's
+# own would change which fake cards count in every other section. TUNE_BUSY,
+# which section 58 also sets, goes back to empty (unset, tune.sh would match
+# the real client pattern).
+fake_clear() { unset $(env | sed -n 's/^\(FAKE_[A-Za-z0-9_]*\)=.*/\1/p' | grep -vx FAKE_HOME_TUNED) TUNE_FAKE_CLOCK CUDA_VISIBLE_DEVICES CUDA_DEVICE_ORDER; TUNE_BUSY=; }
 fake_clear
 n=0
 # tunerun EXPECTED-EXIT ARGS... : tune.sh with the fake, -r 3, into $T/r.$n
@@ -596,6 +610,87 @@ FAKE_GDEF=2 FAKE_F="$GRIDLOSE --fill-gate-shift=3:0.95" tunerun 0 -q -w "$W" -- 
 check 'grep -q "this card.s defaults: --fill-gate-shift 2 (default 3); not timing G2 (the defaults. own setting)" "$R.txt"' "the report names the card's gate shift default and skips G2"
 check '! ls "$R" | grep -q "^s1[.]G2[.]" && ls "$R" | grep -q "^s1[.]G3[.]1[.]out$"' "G2 not timed; G3 timed"
 check 'grep -q "recommended for this card and job: --fill-gate-shift 3$" "$R.txt" && [ "$(flags_in "$W")" = "--fill-gate-shift 3" ]' "--fill-gate-shift 3 recommended and written"
+
+echo "== 58. CUDA_VISIBLE_DEVICES (a Slurm job's card): a process on another card is a neighbour, one on bench's card stops the tune; an index on a host of mixed cards waits for bench's first run; a mapping that proves wrong moves to bench's card; a client pattern gives way; unresolvable names leave every card counting"
+# fake cards, upper-case bus ids as nvidia-smi prints them; bench runs on
+# card 1 (FAKE_BUS, lower case as its log prints it). G3: three of one model.
+# GM: card 1 a different model from 0 and 2.
+G3='0, GPU-aaaa0000-0000-0000-0000-000000000000, 00000000:1A:00.0, NVIDIA H200
+1, GPU-bbbb1111-1111-1111-1111-111111111111, 00000000:1D:00.0, NVIDIA H200
+2, GPU-cccc2222-2222-2222-2222-222222222222, 00000000:2A:00.0, NVIDIA H200'
+GM='0, GPU-aaaa0000-0000-0000-0000-000000000000, 00000000:1A:00.0, NVIDIA GeForce RTX 3060
+1, GPU-bbbb1111-1111-1111-1111-111111111111, 00000000:1D:00.0, NVIDIA GeForce RTX 4090
+2, GPU-cccc2222-2222-2222-2222-222222222222, 00000000:2A:00.0, NVIDIA GeForce RTX 3060'
+G1='0, GPU-bbbb1111-1111-1111-1111-111111111111, 00000000:1D:00.0, NVIDIA H200'
+B1=00000000:1d:00.0
+W384A="W384=--ss-warp-cut,384"
+OK384='grep -q "recommended for this card and job: --ss-warp-cut 384$" "$R.txt"'
+STOP1='grep -q "another process came onto the card during stage 1 default round 1" "$R.txt"'
+# PID 1 (a process this shell can see) on card 0, from bench's first run on
+printf '1 00000000:1A:00.0\n' > "$T/smi"
+FAKE_GPUS="$G3" FAKE_BUS=$B1 CUDA_VISIBLE_DEVICES=1 FAKE_SMI="$T/smi" FAKE_SMI_STICKY=1 FAKE_F="--ss-warp-cut=384:0.95" \
+  tunerun 0 -n -a "$W384A" -- $JOB
+check "$OK384" "CUDA_VISIBLE_DEVICES=1, a process on card 0: the tune runs"
+check 'grep -q "CUDA_VISIBLE_DEVICES=1: only a process on $B1 counts, of the 3 cards here$" "$R.txt" && ! grep -q "bench runs on" "$R.txt"' "the report names the one card that counts (bench's, so no line after the first run)"
+rm -f "$T/smi.on"
+FAKE_GPUS="$G3" FAKE_BUS=$B1 CUDA_VISIBLE_DEVICES=GPU-BBBB1111 FAKE_SMI="$T/smi" FAKE_SMI_STICKY=1 FAKE_F="--ss-warp-cut=384:0.95" \
+  tunerun 0 -n -a "$W384A" -- $JOB
+check "$OK384"' && grep -q "only a process on $B1 counts" "$R.txt"' "a GPU-UUID prefix, in either case, names card 1: the tune runs"
+rm -f "$T/smi.on"
+FAKE_GPUS="$G3" FAKE_BUS=$B1 CUDA_VISIBLE_DEVICES=1,2 FAKE_F="--ss-warp-cut=384:0.95" tunerun 0 -n -a "$W384A" -- $JOB
+check 'grep -q "only a process on 00000000:1d:00.0 00000000:2a:00.0 counts" "$R.txt" && grep -q "bench runs on the card at $B1; from here on only a process on it counts" "$R.txt"' "two cards named: both count until bench's first run, then its own alone"
+printf '1 00000000:1D:00.0\n' > "$T/smi"
+FAKE_GPUS="$G3" FAKE_BUS=$B1 CUDA_VISIBLE_DEVICES=1 FAKE_SMI="$T/smi" FAKE_SMI_STICKY=1 FAKE_F="--ss-warp-cut=384:0.95" \
+  tunerun 3 -n -a "$W384A" -- $JOB
+check "$STOP1" "a process on bench's own card: the tune stops"
+rm -f "$T/smi.on"
+# the name taken to mean card 0, bench on card 1 (a mapping that proves wrong)
+FAKE_GPUS="$G3" FAKE_BUS=$B1 CUDA_VISIBLE_DEVICES=0 FAKE_F="--ss-warp-cut=384:0.95" tunerun 0 -n -a "$W384A" -- $JOB
+check "$OK384"' && grep -q "bench runs on the card at $B1, not on 00000000:1a:00.0, the card(s) CUDA_VISIBLE_DEVICES=0 was taken to mean" "$R.txt"' "a wrong mapping: the tune goes on, watching bench's card, and says so"
+FAKE_GPUS="$G3" FAKE_BUS=$B1 CUDA_VISIBLE_DEVICES=0 FAKE_SMI="$T/smi" FAKE_SMI_STICKY=1 FAKE_F="--ss-warp-cut=384:0.95" \
+  tunerun 3 -n -a "$W384A" -- $JOB
+check 'grep -q "tune: another process is on bench.s card ($B1), which the first run did not watch; stopping" "$R.txt" && ! ls "$R" | grep -q "^s1[.]W384[.]"' "a wrong mapping with a process on bench's card: caught right after the first run"
+rm -f "$T/smi.on"
+# mixed cards: an index waits for bench's first run (every card counts until
+# then), unless CUDA_DEVICE_ORDER=PCI_BUS_ID; a UUID is trusted
+printf '1 00000000:1A:00.0\n' > "$T/smi"
+FAKE_GPUS="$GM" FAKE_BUS=$B1 CUDA_VISIBLE_DEVICES=1 FAKE_SMI="$T/smi" FAKE_SMI_STICKY=1 FAKE_F="--ss-warp-cut=384:0.95" \
+  tunerun 3 -n -a "$W384A" -- $JOB
+check "$STOP1"' && grep -q "CUDA_VISIBLE_DEVICES=1: on a host of mixed cards CUDA numbers them fastest first" "$R.txt"' "mixed cards, an index: every card counts in the first run, and a process on card 0 stops it"
+rm -f "$T/smi.on"
+FAKE_GPUS="$GM" FAKE_BUS=$B1 CUDA_VISIBLE_DEVICES=1 FAKE_F="--ss-warp-cut=384:0.95" tunerun 0 -n -a "$W384A" -- $JOB
+check "$OK384"' && grep -q "bench runs on the card at $B1; from here on only a process on it counts" "$R.txt"' "mixed cards, an index, all idle: bench's card alone counts after its first run"
+FAKE_GPUS="$GM" FAKE_BUS=$B1 CUDA_VISIBLE_DEVICES=1 CUDA_DEVICE_ORDER=PCI_BUS_ID FAKE_SMI="$T/smi" FAKE_SMI_STICKY=1 FAKE_F="--ss-warp-cut=384:0.95" \
+  tunerun 0 -n -a "$W384A" -- $JOB
+check "$OK384"' && grep -q "only a process on $B1 counts" "$R.txt"' "mixed cards under CUDA_DEVICE_ORDER=PCI_BUS_ID: the index is trusted, card 0 a neighbour"
+rm -f "$T/smi.on"
+FAKE_GPUS="$GM" FAKE_BUS=$B1 CUDA_VISIBLE_DEVICES=GPU-bbbb1111-1111 FAKE_SMI="$T/smi" FAKE_SMI_STICKY=1 FAKE_F="--ss-warp-cut=384:0.95" \
+  tunerun 0 -n -a "$W384A" -- $JOB
+check "$OK384" "mixed cards, a UUID: trusted, card 0 a neighbour"
+rm -f "$T/smi.on"
+for cvd in MIG-aaaa0000-0000-0000-0000-000000000000 7 -1; do
+  FAKE_GPUS="$G3" FAKE_BUS=$B1 CUDA_VISIBLE_DEVICES=$cvd FAKE_SMI="$T/smi" FAKE_SMI_STICKY=1 FAKE_F="--ss-warp-cut=384:0.95" \
+    tunerun 3 -n -a "$W384A" -- $JOB
+  check "$STOP1"' && grep -q "CUDA_VISIBLE_DEVICES=$cvd: $cvd is not one card nvidia-smi lists, so a process on any of the 3 cards here counts" "$R.txt"' "CUDA_VISIBLE_DEVICES=$cvd: every card counts, and a process on card 0 stops the tune"
+  rm -f "$T/smi.on"
+done
+FAKE_GPUS="$G3" FAKE_BUS=$B1 CUDA_VISIBLE_DEVICES=1 FAKE_SMI_NOBUS=1 FAKE_SMI="$T/smi" FAKE_SMI_STICKY=1 FAKE_F="--ss-warp-cut=384:0.95" \
+  tunerun 3 -n -a "$W384A" -- $JOB
+check "$STOP1"' && grep -q "cannot list processes by card, so a process on any of the 3 cards here counts" "$R.txt"' "an nvidia-smi with no gpu_bus_id: every card counts"
+rm -f "$T/smi.on"
+FAKE_GPUS="$G3" FAKE_BUS=$B1 FAKE_SMI="$T/smi" FAKE_SMI_STICKY=1 FAKE_F="--ss-warp-cut=384:0.95" tunerun 3 -n -a "$W384A" -- $JOB
+check "$STOP1"' && ! grep -q "CUDA_VISIBLE_DEVICES" "$R.txt"' "CUDA_VISIBLE_DEVICES unset: every card counts, as before"
+rm -f "$T/smi.on"
+# the client pattern (TUNE_BUSY), matched here by tune.sh's own command line:
+# host-wide, so it gives way only while some of the host's cards do not count
+CP='/tune[.]sh -b '
+FAKE_GPUS="$G3" FAKE_BUS=$B1 CUDA_VISIBLE_DEVICES=1 TUNE_BUSY=$CP FAKE_F="--ss-warp-cut=384:0.95" tunerun 0 -n -a "$W384A" -- $JOB
+check "$OK384"' && grep -q "only a process on $B1 counts, of the 3 cards here; an NFS@Home CUDA client on the host counts only by its bench on that card" "$R.txt"' "one card of three: a client elsewhere on the host does not stop the tune, and the report says how it counts"
+FAKE_GPUS="$G3" FAKE_BUS=$B1 TUNE_BUSY=$CP FAKE_F="--ss-warp-cut=384:0.95" tunerun 2 -n -a "$W384A" -- $JOB
+check 'grep -q "another process is on the card; not starting" "$R.txt"' "CUDA_VISIBLE_DEVICES unset: the client pattern still refuses the tune"
+FAKE_GPUS="$G1" FAKE_BUS=$B1 CUDA_VISIBLE_DEVICES=0 TUNE_BUSY=$CP FAKE_F="--ss-warp-cut=384:0.95" tunerun 2 -n -a "$W384A" -- $JOB
+check 'grep -q "another process is on the card; not starting" "$R.txt"' "a host of one card, named: every card counts, so the client pattern still refuses"
+check '[ -z "${CUDA_VISIBLE_DEVICES+set}" ] && [ -n "${TUNE_BUSY+set}" ] && [ -z "$TUNE_BUSY" ]' "a run's CUDA_VISIBLE_DEVICES is gone after it, and TUNE_BUSY is back to empty"
 
 echo "tunecheck: $((checks - fails)) of $checks checks passed"
 [ $fails -eq 0 ]

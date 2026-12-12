@@ -95,8 +95,11 @@
 # every two rounds and reversed in the second of each pair, so a drift within
 # a round favours an arm in one round of the pair and the defaults in the
 # other. A run on a busy card is not a measurement: tune.sh refuses to start
-# with another process on any card or an NFS@Home CUDA client running, checks
-# again every 3 s while bench runs, and stops if either appears. An arm is
+# with another process on any card or an NFS@Home CUDA client running,
+# checks again every 3 s while bench runs, and stops if either appears. When
+# CUDA_VISIBLE_DEVICES names some of the host's cards, as under Slurm, only
+# those count, and after bench's first run only bench's own; a client then
+# counts only by its bench on that card. An arm is
 # ADOPTED only if it was slower than the defaults in no round (bench prints
 # the wall to 0.01 ms, so a tie is not a loss) and its median gain exceeds
 # both 1% and the defaults' own spread between rounds. Rankings between
@@ -266,10 +269,9 @@ mkdir -p "$DIR" || exit 2
 REP=$DIR/report.txt; : > "$REP"
 say() { echo "$*"; echo "$*" >> "$REP"; }
 
-# Busy: a process on any card (nvidia-smi lists every card's, and which card
-# bench will pick is not known before it starts, so on a host with several
-# cards all must be idle), or a local NFS@Home CUDA client (TUNE_BUSY, a
-# pattern for ps; empty to skip). The CPU client has the same name and never
+# Busy: a process on a card bench could use (BUSY_CARDS, below), or a local
+# NFS@Home CUDA client (TUNE_BUSY, a pattern for ps; empty to skip; not
+# while only some of the host's cards count, below). The CPU client has the same name and never
 # touches the card, so only a CUDA one counts. The default matches the
 # client sieving (a flag straight after its name, as run-cuda-client.sh
 # starts it) or running its GPU `benchmark`, but not its `tune` subcommand:
@@ -288,10 +290,70 @@ BUSY=${TUNE_BUSY-$BUSY_DEFAULT}
 # Seconds between checks on a running bench (busy every third). TUNE_POLL is
 # for tunecheck.sh's fake bench, whose runs take milliseconds.
 POLL=${TUNE_POLL:-1}
+# busy_part: whether only some of the host's cards count; busy_client: the
+# report's words on the client pattern then
+busy_part() { [ -n "$BUSY_CARDS" ] && [ "$(echo $BUSY_CARDS | wc -w)" -lt "$BUSY_NCARDS" ]; }
+busy_client() { [ -n "$BUSY" ] && busy_part && echo "; an NFS@Home CUDA client on the host counts only by its bench on that card, not by its name"; return 0; }
+# Which cards count. With CUDA_VISIBLE_DEVICES unset, every card: nvidia-smi
+# lists every card's processes, and which card bench will pick is not known
+# before it starts, so on a host with several cards all must be idle. With
+# it set, as Slurm sets it to a job's cards, bench can open only the cards it
+# names, and a process on another card is a neighbour, not a rival: Greg's
+# shared 4x H200 nodes had to be reserved whole for a tune (2026-12-11).
+# BUSY_CARDS holds the counted cards' PCI bus ids (empty: every card), from
+# nvidia-smi: a GPU-UUID (or a prefix of one) by its uuid, an index by
+# nvidia-smi's index. CUDA numbers cards fastest first unless
+# CUDA_DEVICE_ORDER=PCI_BUS_ID, which is nvidia-smi's order only on a host of
+# one model, so on a host of mixed cards an index is not trusted: every card
+# counts until bench's first run names its card. After that run, bench's own
+# card (its log's "# device" line) alone counts (BUSY_BENCH). If it is not
+# the card the names were taken to mean, the first run watched the wrong one:
+# the report says so and bench's card is checked at once. A name that
+# resolves to no single card (a MIG instance, an index past the last card),
+# or an nvidia-smi that cannot list processes by card, leaves every card
+# counting throughout. While only some of the host's cards count, the client
+# pattern (TUNE_BUSY) is not matched: it is host-wide, so it would refuse the
+# tune over a client sieving on another card, and a client's bench on a
+# counted card shows in the listing anyway. BUSY_NOTE is the report's line.
+BUSY_CARDS=; BUSY_BENCH=; BUSY_NCARDS=0; BUSY_NOTE=
+if [ -n "${CUDA_VISIBLE_DEVICES:-}" ] && command -v nvidia-smi > /dev/null 2>&1; then
+  _gpus=$(nvidia-smi --query-gpu=index,uuid,pci.bus_id,name --format=csv,noheader 2>/dev/null | tr -d ' ' | tr '[:upper:]' '[:lower:]')
+  BUSY_NCARDS=$(printf '%s\n' "$_gpus" | awk -F, 'NF == 4' | wc -l)
+  _models=$(printf '%s\n' "$_gpus" | awk -F, 'NF == 4 { print $4 }' | sort -u | wc -l)
+  _bc=; _bad=; _idx=
+  for _d0 in $(echo "$CUDA_VISIBLE_DEVICES" | tr ',' ' '); do
+    _d=$(echo "$_d0" | tr '[:upper:]' '[:lower:]')
+    case $_d in
+      gpu-?*) _m=$(printf '%s\n' "$_gpus" | awk -F, -v d="$_d" 'NF == 4 && index($2, d) == 1 { print $3 }') ;;
+      *[!0-9]*) _m= ;;
+      *) _idx=1; _m=$(printf '%s\n' "$_gpus" | awk -F, -v d="$_d" 'NF == 4 && $1 == d { print $3 }') ;;
+    esac
+    if [ "$(echo $_m | wc -w)" -eq 1 ]; then _bc="$_bc $_m"; else _bad=$_d0; break; fi
+  done
+  _cv="CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES"
+  if [ -n "$_bad" ]; then
+    BUSY_NOTE="$_cv: $_bad is not one card nvidia-smi lists, so a process on any of the $BUSY_NCARDS cards here counts"
+  elif ! nvidia-smi --query-compute-apps=pid,gpu_bus_id --format=csv,noheader > /dev/null 2>&1; then
+    BUSY_NOTE="$_cv: this nvidia-smi cannot list processes by card, so a process on any of the $BUSY_NCARDS cards here counts"
+  elif [ -n "$_idx" ] && [ "$_models" -gt 1 ] && [ "${CUDA_DEVICE_ORDER:-}" != PCI_BUS_ID ]; then
+    BUSY_BENCH=1
+    BUSY_NOTE="$_cv: on a host of mixed cards CUDA numbers them fastest first, not in nvidia-smi's order, so a process on any of the $BUSY_NCARDS cards here counts until bench's first run names its card"
+  else
+    BUSY_BENCH=1
+    BUSY_CARDS=$(echo $_bc | tr ' ' '\n' | sort -u | tr '\n' ' ' | sed 's/ $//')
+    BUSY_NOTE="$_cv: only a process on $BUSY_CARDS counts, of the $BUSY_NCARDS cards here$(busy_client)"
+  fi
+fi
 busy() {
   if command -v nvidia-smi > /dev/null 2>&1; then
     _mine=; _seen=; _unseen=
-    for _x in $(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | tr -d ' '); do
+    if [ -n "$BUSY_CARDS" ]; then
+      _ps=$(nvidia-smi --query-compute-apps=pid,gpu_bus_id --format=csv,noheader 2>/dev/null | tr -d ' ' |
+            tr '[:upper:]' '[:lower:]' | awk -F, -v c=" $BUSY_CARDS " 'index(c, " " $2 " ") { print $1 }')
+    else
+      _ps=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | tr -d ' ')
+    fi
+    for _x in $_ps; do
       if [ "$_x" = "${1:-none}" ]; then _mine=1
       elif [ -d "/proc/$_x" ]; then _seen="$_seen $_x"
       else _unseen="$_unseen $_x"; fi
@@ -299,7 +361,7 @@ busy() {
     [ -n "${1:-}" ] && [ -z "$_mine" ] && _unseen=$(echo $_unseen | cut -s -d' ' -f2-)
     [ -n "$_seen$_unseen" ] && return 0
   fi
-  [ -n "$BUSY" ] && ps -eo args | grep -v grep | grep -qE "$BUSY"
+  [ -n "$BUSY" ] && ! busy_part && ps -eo args | grep -v grep | grep -qE "$BUSY"
 }
 # A hit is checked again 3 s later: nvidia-smi can still list a process that
 # has just exited (work/tunecut/run.sh, 2026-11-01).
@@ -427,6 +489,24 @@ run_stage() {
         [ -s "$ref" ] || { say "tune: the defaults' first run found no relations; pick a band that finds some"; exit 1; }
         say "   commit $(sed -n 's/^# commit *//p' "$o.log" | head -1)"
         say "   card $(sed -n 's/^# device *//p' "$o.log" | head -1)"
+        # CUDA_VISIBLE_DEVICES (BUSY_CARDS, at busy): from here on bench's own
+        # card alone counts. If the names were taken to mean another card,
+        # the first run watched that one, so bench's is checked now.
+        if [ -n "$BUSY_BENCH" ]; then
+          _b=$(sed -n 's/^# device .*\[\([0-9A-Fa-f:.]*\)\].*/\1/p' "$o.log" | head -1 | tr '[:upper:]' '[:lower:]')
+          if [ -z "$_b" ]; then
+            BUSY_CARDS=; BUSY_BENCH=; say "   bench's log names no PCI bus for its card, so from here on a process on any card counts"
+          else
+            _was=; case " $BUSY_CARDS " in *" $_b "*) ;; *) _was=$BUSY_CARDS ;; esac
+            _old=$BUSY_CARDS; BUSY_CARDS=$_b
+            if [ -n "$_was" ]; then
+              say "   bench runs on the card at $_b, not on $_was, the card(s) CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES was taken to mean in nvidia-smi's order (CUDA numbers cards fastest first unless CUDA_DEVICE_ORDER=PCI_BUS_ID; a GPU UUID, from nvidia-smi -L, names one card either way); from here on only a process on bench's card counts$(busy_client)"
+              if busy_now; then say "tune: another process is on bench's card ($_b), which the first run did not watch; stopping"; exit 3; fi
+            elif [ "$_old" != "$_b" ]; then
+              say "   bench runs on the card at $_b; from here on only a process on it counts$(busy_client)"
+            fi
+          fi
+        fi
         tuned_first "$o.out"
         # --no-fill-merge on a plan with no merge would time the defaults
         # against themselves, and noise could adopt a flag that does nothing.
@@ -624,6 +704,7 @@ say "   bench $BIN, sha256 $(sha256sum "$BIN" 2>/dev/null | cut -c1-8)"
 say "   job: $*"
 say "   $ROUNDS rounds; load $(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null)"
 [ -n "$WSL_DISTRO_NAME" ] && say "   NOTE: under WSL nvidia-smi does not show Windows programs using the card; close them (a browser tab cost 6-8%)"
+[ -n "$BUSY_NOTE" ] && say "   $BUSY_NOTE"
 : > "$DIR/walls.txt"; : > "$DIR/differs.txt"; : > "$DIR/out.txt"; rm -f "$DIR"/s*.pick
 # The ladders' arithmetic, before stage 1: the defaults' first run uses it
 # to pick the bracket arms next to this card's defaults.

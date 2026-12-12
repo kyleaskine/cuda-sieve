@@ -85,13 +85,16 @@ extern "C" {
  *     896 untimed), and on the 5080 the rule's 1075 (84 SMs) was best or
  *     level (off +1.41%, 512 +1.90%, 1536 +1.29%); Ada and the 3060 lose
  *     with it beside their best fill grid.
- *   sm_86 (Ampere), sm_89 (Ada) and sm_120 (Blackwell): --sparse-apply on
- *     (finding 164: RTX 5070 -3.8% to -12.8% across all 8 benchmark jobs;
- *     RTX 4080 SUPER -9.79% on de222b73 and -11.57% on c194; RTX 3060 -4.98%
- *     on de222b73 and -7.14% on c194, all 4 of 4 rounds) and --norm interp on
+ *   sm_86 (Ampere), sm_89 (Ada), sm_90 (Hopper) and sm_120 (Blackwell):
+ *     --sparse-apply on (finding 164: RTX 5070 -3.8% to -12.8% across all 8
+ *     benchmark jobs; RTX 4080 SUPER -9.79% on de222b73 and -11.57% on c194;
+ *     RTX 3060 -4.98% on de222b73 and -7.14% on c194, all 4 of 4 rounds;
+ *     finding 187: H200 -10.04% on c194, 6 of 6) and --norm interp on
  *     (finding 167: RTX 5070 -3.4% to -6.3%; RTX 4080 SUPER -0.54% de222b73
- *     and -3.03% c194; RTX 3060 -3.26% de222b73 and -4.30% c194, all 4/4);
- *     off elsewhere until timed on Turing/Hopper/A100.
+ *     and -3.03% c194; RTX 3060 -3.26% de222b73 and -4.30% c194, all 4/4;
+ *     finding 187: H200 -5.12% on c194, 6 of 6, and -15.34% with both);
+ *     off elsewhere until timed on Turing/A100. Hopper rests on one job so
+ *     far; de222b73 on the H200 is the second.
  *   sm_86 at logI 16: --no-fill-s0-dyn. Side 0's fill runs k_fill_atomic on
  *     the 589824 grid with uint2 records instead of k_fill_s0_dyn's confined
  *     grid (finding 186: RTX 3060 -8.13% de222b73, -4.16% c194, -3.86%
@@ -112,8 +115,8 @@ typedef struct {
     int ss_warp_cut;       /* 0 = SS_WARP_CUT_DEFAULT */
     int fill_blocks;       /* 0 = FILL_BLOCKS_DEFAULT (k_fill_atomic's grid) */
     int slab_fill_ahead;   /* 1 = on by default; bench_main adds the run's conditions */
-    int sparse_apply;      /* 1 = on by default on sm_86/sm_89/sm_120; bench_main adds conditions */
-    int norm_interp;       /* 1 = --norm interp default on sm_86/sm_89/sm_120; bench_main adds shape */
+    int sparse_apply;      /* 1 = on by default on sm_86/sm_89/sm_90/sm_120; bench_main adds conditions */
+    int norm_interp;       /* 1 = --norm interp default on sm_86/sm_89/sm_90/sm_120; bench_main adds shape */
     int fill_gate_shift;   /* -1 = default 3; 2 at logI <= 16 on >= 48 MB L2 (bench_main also checks slab gate <= L2/3) */
     int fill_s0_atomic;    /* 1 = --no-fill-s0-dyn by default (sm_86 at logI 16); bench_main adds the grid check */
 } tuned_card_defaults_t;

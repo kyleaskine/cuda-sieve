@@ -4228,8 +4228,8 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         else
             printf("  --norm horner: side 1's apply uses exact per-position Horner"
                    " log norm (this card's default; --norm interp is on by"
-                   " default only on sm_86, sm_89 and sm_120, where it was"
-                   " timed)\n");
+                   " default only on sm_86, sm_89, sm_90 and sm_120, where it"
+                   " was timed)\n");
     } else {
         printf("  --norm horner: side 1's apply uses exact per-position Horner"
                " log norm\n");
@@ -4255,8 +4255,9 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                    SPARSE_APPLY_REGION_MIN);
         else
             printf("  --sparse-apply: off, this card's default: on by default"
-                   " only on sm_86 (Ampere), sm_89 (Ada) and sm_120 (Blackwell),"
-                   " where it was timed; --sparse-apply to use it\n");
+                   " only on sm_86 (Ampere), sm_89 (Ada), sm_90 (Hopper) and"
+                   " sm_120 (Blackwell), where it was timed; --sparse-apply to"
+                   " use it\n");
     }
     if (cfg->small_sieve) {
         printf("  --tiny-fold: %s\n", cfg->tiny_fold

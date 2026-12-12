@@ -22049,3 +22049,98 @@ Kyle reran the script in the same container (b0edd5e5adf0) after committing §5.
 - **Wall saved** is 20.7, 17.4 and 14.6 ms/q, 71-75% of the side-0 fill saved (29.0, 23.1, 20.2), as in §4.
 - **Row 64's baseline again.** NEW vs NODYN is −3.86%, +1.22% and +1.00%.
 - **The default itself** is not exercised by any arm; the banner check after this run confirmed it (§5, "On real sm_86").
+
+## Finding 187 — Hopper: `--sparse-apply` and `--norm interp` on an H200 (−15.34% on c194, 6 of 6), made sm_90's defaults; tune.sh's busy check follows `CUDA_VISIBLE_DEVICES` (uncommitted, gated; `work/tuneh200-20261211/`, `work/sm90busy/`, 2026-12-11)
+
+This is the first timing of anything on Hopper. Greg ran it on an NFS@Home H200 node: sm_90, 132 SMs, 60 MB L2, 143,771 MiB, driver 570.124.06, nvcc 12.9.86, bench built from e86a0a5. The node is a Slurm machine with four H200s, and Greg allocated all of it so that tune.sh's busy check would see an idle host.
+
+### 1. The timing (`tune.sh -n -a`, 6 rounds; `work/tuneh200-20261211/`)
+
+The job was `oracle/c194.job`, fingerprint c7e7cdb7ec909d29, the same as ours, at logI 16, J 32768, q 40000000: with nq 1000. Its default banner had `sparse-apply=0 norm=horner`, gate shift 2 (the ≥ 48 MB L2 rule), fill 4608 × 32, and `k_fill_s0_dyn` 1056 × 128 `uint2`. No saved tuning was applied. The card held 1980 of 1980 MHz throughout, drew at most 353 of 700 W, and stayed at 27-31 °C. Host load was 0.06.
+
+| arm | per-round wall (ms/q) | median vs default |
+|---|---|---:|
+| default | 87.48 87.09 87.23 87.37 87.65 87.28 | 87.325 ms/q |
+| `--sparse-apply` | 78.35 78.33 78.66 78.61 78.61 78.65 | **−10.04%**, 6 of 6 |
+| `--norm interp` | 82.76 82.86 82.84 82.82 82.86 82.88 | **−5.12%**, 6 of 6 |
+| both | 73.93 73.87 74.02 73.97 73.75 73.89 | **−15.34%**, 6 of 6 |
+
+- **Relations.** All 24 runs found the same 132,773 relations; `differs.txt` is empty.
+- **Spread.** The default's rounds spread by 0.64%.
+- **The two gains add.** 10.04% + 5.12% = 15.16%, against 15.34% measured.
+- **Sparse apply ran mostly 2-row.** Its banner reads "2-row 4000, 1-row 0, dense 0 slab(s), dense fallback: 73 block(s)".
+- **The gains are in line with other cards.** On c194 the sparse apply's gain sits between the 3060's −7.14% and the 4080 SUPER's −11.57% (finding 164). The interpolation's sits above their −3.03 to −4.30% (finding 167).
+
+### 2. The default (`tuned_card_defaults`, tuned.c)
+
+sm_90 now gets `sparse_apply = 1` and `norm_interp = 1`, as sm_86, sm_89 and sm_120 already do. As before, bench_main.cu adds the shape and `--norm-gate` conditions. The `--help` text, the "this card's default" banner lines, and the comments in tuned.h, bench.h, bench_main.cu and cofcheck.sh now list sm_90.
+
+**One job, not two.** The earlier promotions rested on two jobs per card. Three things justify going ahead now on one:
+- **The margins.** Every round agreed, the gains are large, and the spread is small.
+- **Correctness.** The sparse apply is output-identical by construction. Greg's cofcheck run on the H200 (118 of 118 at 88467db) included its byte-identity and fallback cases.
+- **Sequencing.** tune.sh cannot save a tune whose job line carries `--sparse-apply`, because the flag is not in `TUNED_BASE_OK`. So the H200's de222b73 grid tune has to run on a build where the two flags are already the default. That run can also time them off (`--no-sparse-apply` and `--norm horner` as arms), which makes it the second job.
+
+**`TUNED_POLICY` stays at 2.** No sm_90 entry is known to exist, and Greg's H200 had no tuned.txt. A bump would decline every saved entry on every card.
+
+**Gates:**
+- **tunedtest:** 108 of 108 (`work/sm90busy/tunedcheck.log`). The card table gained H200 rows at logI 13, 16 and 17, plus an H100 (50 MB) row. A mutant without the sm_90 block fails exactly those 4 rows, 104 of 108 (`work/sm90busy/mutant/`).
+- **nvcc build:** `GPU_ARCH=native`, out of tree, builds clean, and `--help` shows the new text.
+- **Not done:** the build was not run on sm_90 (there is no card here), and it was not installed, because Kyle's CUDA client was running from `bench/bench`.
+
+### 3. tune.sh: a busy card means bench's card under `CUDA_VISIBLE_DEVICES`
+
+Before this change, busy() counted a process on any card, because which card bench picks is unknown until it starts. On Greg's shared nodes that meant reserving all four GPUs for every tune.
+
+**How it works now:**
+- **Resolving the names.** With `CUDA_VISIBLE_DEVICES` set, as Slurm sets it, tune.sh turns its names into PCI bus ids through `nvidia-smi --query-gpu=index,uuid,pci.bus_id,name`. A `GPU-` UUID, or a prefix of one, matches the uuid, ignoring case. An index matches nvidia-smi's index.
+- **Mixed hosts.** CUDA numbers cards fastest-first unless `CUDA_DEVICE_ORDER=PCI_BUS_ID`, and that matches nvidia-smi's order only on a host of one model. So on a host of mixed cards an index is not trusted, and every card counts until bench's first run.
+- **What counts.** busy() counts only processes on the counted cards, from `--query-compute-apps=pid,gpu_bus_id`.
+- **After the first run** only bench's own card counts, the bus in its log's `# device` line. If that card is not the one the names were taken to mean, the first run watched the wrong card: the report says so, explains why and suggests a UUID, and checks bench's card at once (exit 3 if it is busy).
+- **The client pattern.** While only some of the host's cards count, the client pattern (`TUNE_BUSY`) is not matched. It is host-wide, so it would refuse the tune over a client sieving on another card, and a client's bench on bench's card shows in the per-card listing anyway. The report says this.
+- **Fallbacks.** These leave every card counting throughout, as before, and the report says so:
+  - a name that resolves to no single card (MIG, an index past the last card, `-1`);
+  - an nvidia-smi that refuses `gpu_bus_id`;
+  - a bench whose log names no bus.
+- **Unchanged without the variable.** With `CUDA_VISIBLE_DEVICES` unset, the code path is the same as before.
+
+**Review fixes.** Kyle's `/code-review xhigh` found two problems in the first version:
+1. It stopped (exit 2) on a mapping mismatch. On a mixed host with an index and every card idle, that stopped a tune that had run before, and its advice (`CUDA_DEVICE_ORDER=PCI_BUS_ID`) would have moved bench to another card.
+2. The client pattern still refused a tune over a client sieving on another card.
+
+Both are fixed as described above.
+
+**Test coverage.** tunecheck section 58 runs 20 checks on fake hosts of three cards (one model, or mixed) and of one card, with bus ids in upper case as nvidia-smi prints them:
+- with an index or a UUID prefix, a process on another card does not stop the tune;
+- with two cards named, both count until bench's first run, then bench's own alone;
+- a process on bench's card stops the tune;
+- a mapping that proves wrong carries on, watching bench's card, and catches a process there right after the first run;
+- on a mixed host an index counts every card in the first run, then narrows;
+- `CUDA_DEVICE_ORDER=PCI_BUS_ID` and UUIDs are trusted on a mixed host;
+- MIG, 7 and -1 leave every card counting;
+- an nvidia-smi with no `gpu_bus_id` leaves every card counting;
+- with the variable unset, every card counts;
+- the client pattern gives way for one card of three, but not when the variable is unset or the host has one card;
+- `fake_clear` empties `CUDA_VISIBLE_DEVICES` and `TUNE_BUSY` after each run.
+
+**Results:**
+- **Every shell:** tunecheck passes 167 of 167 under dash, under bash 5.2 as sh, with mawk, and under the old-bash emulation (`work/sm90busy/tc.*.log`).
+- **Mutants** (section 58 alone against mutated tune.sh copies, `work/sm90busy/mut/`). The unchanged copy passes 20 of 20, and each mutant fails the checks aimed at it:
+
+  | mutant | result |
+  |---|---|
+  | busy() ignores the card set | 15/24 |
+  | no handling after the first run | 16/21 |
+  | the client pattern never gives way | 19/21 |
+  | indices trusted on mixed hosts | 18/21 |
+  | no check of bench's card after a wrong mapping | 19/20 |
+
+- **Real nvidia-smi.** On the 5070, index 0 and the UUID prefix both resolve to `00000000:01:00.0`, and the four-field query parses. The per-card listing finds the CUDA client's bench there and nothing on another bus. The bus pattern also extracts `00000000:1d:00.0` from Greg's H200 log.
+
+### 4. tunecheck under bash 4.4, confirmed (e86a0a5)
+
+At 88467db, tunecheck failed 103 of 154 on Greg's node, and its `/bin/sh` is GNU bash 4.4.20. Bash before 5.1, running as sh, keeps `VAR=x` assignments made in front of a function call after the function returns, so each scenario's `FAKE_*` settings leaked into every later run. An emulation reproduced the 103 of 154 exactly (`work/h200tunecheck/`). With e86a0a5's `fake_clear`, the H200 node passes 147 of 147.
+
+### 5. Open
+
+- **de222b73 on the H200, after this commit.** The job is `work/sfagrid-20261124/de222b73.job` (fingerprint 42dfda87feb6dea9). Its roots come from `fbgen_gpu --poly de222b73.job --lim 250000000 --maxbits 16 --out de222b73.roots1.m16`. The job line is the 5080's: `--pipeline --cofactor --poly de222b73.job --sq-side 0 --qrange 40000000:40002252 --fb1 de222b73.roots1.m16 --logI 16 --J 16384`. Two runs are wanted: the standard grid tune, and `-n -a "NOSA=--no-sparse-apply NONI=--norm,horner"` to confirm the new default on a second job.
+- **An H100,** for the per-architecture claim.

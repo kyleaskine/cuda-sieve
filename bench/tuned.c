@@ -27,6 +27,11 @@ void tuned_card_defaults(int cc_major, int cc_minor, int logI, int l2_bytes,
         if (cc_minor == 6 && logI == TUNED_CARD_FILL_LOGI)
             d->fill_s0_atomic = 1;
     }
+    /* Hopper: the H200's c194 (finding 187) */
+    if (cc_major == 9 && cc_minor == 0) {
+        d->sparse_apply = 1;
+        d->norm_interp = 1;
+    }
     if (cc_major == 12 && cc_minor == 0) {
         d->slab_fill_ahead = 1;
         d->sparse_apply = 1;

@@ -1604,7 +1604,15 @@ twice that, plus about 4 arms' worth per ladder pass. Two options bound it:
 It refuses to start with anything on any card or an NFS@Home CUDA client
 running (the CPU client is fine, and so is the client's own `tune`
 subcommand, which is what runs tune.sh), and stops if either appears. On a host
-with several cards, all must be idle. Under WSL, `nvidia-smi` cannot see
+with several cards, all must be idle, unless `CUDA_VISIBLE_DEVICES` names
+bench's card, as Slurm sets it for a job. Then only the cards it names count,
+and after bench's first run only bench's own card does. While some of the
+host's cards don't count, a client sieving on one of them doesn't count
+either; a client's bench on bench's card still does. On a host of mixed
+cards, an index in `CUDA_VISIBLE_DEVICES` waits for bench's first run to name
+its card, because CUDA numbers cards fastest first. Until then every card
+counts, unless `CUDA_DEVICE_ORDER=PCI_BUS_ID` is set or the card is named by
+its GPU UUID (`nvidia-smi -L`) (finding 187). Under WSL, `nvidia-smi` cannot see
 Windows programs, so close them first (finding 137). Its output directory,
 `tune.HOST.DATE` in the working directory unless `-o` says otherwise, is
 gitignored.

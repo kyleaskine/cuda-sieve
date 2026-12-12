@@ -704,9 +704,9 @@ typedef struct {
      * tiny-prime checks, s_gate-filtered small-sieve/bucket adds, and
      * out-of-line dense fallback for rows exceeding MAX_NS). Needs --norm-gate
      * and a supported launch shape (logI in 12..16, region in 6..logI, 512
-     * apply threads): default on for sm_86 (Ampere), sm_89 (Ada) and sm_120
-     * (Blackwell, tuned_card_defaults), off elsewhere until timed on
-     * Turing/Hopper/A100; refused explicitly without --norm-gate or on an
+     * apply threads): default on for sm_86 (Ampere), sm_89 (Ada), sm_90
+     * (Hopper) and sm_120 (Blackwell, tuned_card_defaults), off elsewhere
+     * until timed on Turing/A100; refused explicitly without --norm-gate or on an
      * unsupported shape. Output-identical by
      * construction. sparse_apply_default says the value came from the card
      * default, not a flag. sparse_apply_rows: 0 = auto per slab from side 1's
