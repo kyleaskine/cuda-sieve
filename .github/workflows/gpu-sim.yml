@@ -59,7 +59,7 @@ jobs:
           vgpu run ./multest 2>&1 | tee multest.log
           grep -q 'virtual GPU platform initialized' multest.log
           grep -q '^0 of [0-9]* checks failed' multest.log
-          ! grep -q '^FAIL\|^SKIP' multest.log
+          if grep -q '^FAIL\|^SKIP' multest.log; then echo "::error::found '^FAIL|^SKIP' in the output"; exit 1; fi
           vgpu run ./xftest 2>&1 | tee xftest.log
           grep -q 'virtual GPU platform initialized' xftest.log
           grep -q '^0 of [0-9]* checks failed' xftest.log
