@@ -1,0 +1,8 @@
+f=4x^5+1, M=2^123: reference rectangle area 8.000e+13 yield 9.6241e+05 per area 1.2030e-08
+   best rectangle at equal yield: area 4.7697e+13 aspect(X/Y) 0.959 -> A=4.782e+06 B=4.987e+06
+   level set at equal yield: area 4.6139e+13 yield 9.6226e+05; area ratio level/best-rect = 0.9673
+   equal area S=4.770e+13: per-area yield level 2.0537e-08 rect 2.0205e-08  rect/level = 0.9838
+
+real	0m8.452s
+user	0m7.163s
+sys	0m1.288s

@@ -1,0 +1,17 @@
+runs 16 factored 16 factors match recorded p,q 16 rc!=0 0
+id          wall_def wall_B12   saving |  ps_def  ps_B12 |    E_def    E_B12 | order
+T2bf110_00     264.5    244.7  +0.0748 |    39.1    15.0 | 5.363e-06 5.044e-06 | B12>default
+T2bf110_01     287.7    249.3  +0.1332 |    38.1    17.1 | 5.275e-06 5.425e-06 | B12>default
+T2bf110_02     270.6    257.2  +0.0492 |    33.6    15.6 | 5.254e-06 4.925e-06 | default>B12
+T2bf110_03     263.0    252.3  +0.0405 |    31.6    15.5 | 5.103e-06 4.99e-06 | default>B12
+T2bf110_04     290.9    263.5  +0.0939 |    36.6    15.0 | 5.288e-06 4.73e-06 | B12>default
+T2bf110_05     274.6    251.5  +0.0841 |    32.1    13.5 | 5.071e-06 4.975e-06 | default>B12
+T2bf110_06     266.4    265.6  +0.0032 |    37.6    15.6 | 5.603e-06 4.767e-06 | B12>default
+T2bf110_07     260.8    240.0  +0.0798 |    34.2    17.1 | 5.273e-06 5.203e-06 | default>B12
+mean saving +0.0699  se 0.0138  sd 0.0390  95% boot [+0.0435, +0.0955]  composites with negative saving: 0 of 8
+mean wall default 272.3, B12 253.0, diff 19.3 s
+  stage polyselect default    35.4  B12    15.6  (B12 - default -19.8)
+  stage sieve      default   215.0  B12   216.0  (B12 - default +1.0)
+  stage filter     default   104.9  B12   104.1  (B12 - default -0.9)
+  stage linalg     default     9.3  B12     9.3  (B12 - default +0.0)
+  stage sqrt       default    12.3  B12    11.8  (B12 - default -0.5)

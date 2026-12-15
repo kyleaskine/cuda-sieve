@@ -1,0 +1,10 @@
+dphi=0.004 S=1e+13: level area 1.000e+13 Y/area 2.5715e-05 ; best rect area 1.000e+13 Y/area 1.9692e-05 aspect 0.521; rect/level = 0.7658
+dphi=0.004 S=1e+15: level area 1.000e+15 Y/area 4.2425e-06 ; best rect area 1.000e+15 Y/area 3.2263e-06 aspect 0.526; rect/level = 0.7605
+dphi=0.002 S=1e+13: level area 1.000e+13 Y/area 2.5501e-05 ; best rect area 1.000e+13 Y/area 1.9640e-05 aspect 0.569; rect/level = 0.7702
+dphi=0.002 S=1e+15: level area 1.000e+15 Y/area 4.2051e-06 ; best rect area 1.000e+15 Y/area 3.2171e-06 aspect 0.578; rect/level = 0.7650
+dphi=0.001 S=1e+13: level area 1.000e+13 Y/area 2.5542e-05 ; best rect area 1.000e+13 Y/area 1.9648e-05 aspect 0.560; rect/level = 0.7692
+dphi=0.001 S=1e+15: level area 1.000e+15 Y/area 4.2123e-06 ; best rect area 1.000e+15 Y/area 3.2185e-06 aspect 0.569; rect/level = 0.7641
+
+real	0m12.728s
+user	0m10.879s
+sys	0m1.846s

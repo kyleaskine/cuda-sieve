@@ -1,0 +1,18 @@
+=== validation: fit on the random-20 stratum only, predict the top-60 stratum (both linear and quadratic in S) ===
+-- linear fit on random 480: coef [0.2143], residual sd 0.1474 (dof corrected 0.1514)
+   observed - predicted mean Y over top 60: -0.1607 +- 0.0096 (se over 24)
+   observed - predicted max Y over top 60:  -0.3244 +- 0.0114 ; composite sd of simulated max 0.0749
+-- quadratic fit on random 480: coef [ 0.1425 -0.016 ], residual sd 0.1340 (dof corrected 0.1378)
+   observed - predicted mean Y over top 60: 0.0208 +- 0.0083 (se over 24)
+   observed - predicted max Y over top 60:  -0.0463 +- 0.0104 ; composite sd of simulated max 0.0744
+
+=== fit on all 80 (linear, quadratic, piecewise) and residual structure by S bin ===
+-- linear: coef [0.1643], resid sd 0.1099
+-- quadratic: coef [ 0.1524 -0.0143], resid sd 0.0970
+  S in (-28.7,-28.0]: n=1197  mean resid -0.0072  sd 0.0809
+  S in (-29.5,-28.7]: n=  61  mean resid +0.0115  sd 0.1002
+  S in (-30.5,-29.5]: n= 216  mean resid +0.0385  sd 0.1261
+  S in (-32.0,-30.5]: n= 158  mean resid +0.1090  sd 0.1292
+  S in (-34.0,-32.0]: n=  31  mean resid -0.1159  sd 0.1905
+  S in (-40.0,-34.0]: n=  16  mean resid -0.4019  sd 0.2180
+local slopes dY/dS: top-60 only (within-composite FE): [0.1222]  random only: [0.2143]

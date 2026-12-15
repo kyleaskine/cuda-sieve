@@ -1,0 +1,149 @@
+calibration: relative sd of the best of n_w=10000 candidates = 0.067
+lognormal   par=0.21876 eps(n_w)=0.0536 gain/3x=5.88% /10x=12.32% | eps at 10 n_w=0.0477 100 n_w=0.0433 0.3 n_w=0.0578
+exp-tail    par=0.11229 eps(n_w)=0.0536 gain/3x=5.88% /10x=12.33% | eps at 10 n_w=0.0477 100 n_w=0.0430 0.3 n_w=0.0572
+pareto      par=0.051585 eps(n_w)=0.0516 gain/3x=5.83% /10x=12.61% | eps at 10 n_w=0.0516 100 n_w=0.0516 0.3 n_w=0.0516
+bounded-k1  par=631.14 eps(n_w)=0.0676 gain/3x=4.51% /10x=6.08% | eps at 10 n_w=0.0064 100 n_w=0.0006 0.3 n_w=0.2676
+bounded-k2  par=12.944 eps(n_w)=0.0652 gain/3x=5.51% /10x=8.91% | eps at 10 n_w=0.0189 100 n_w=0.0058 0.3 n_w=0.1333
+
+Baseline: c is set so that the optimum is exactly n*=n_w (today's budget is optimal).  Then search gets k times faster
+(c -> c/k; k<1 = sieve faster).  n*/nw, f* = c n*/E[S] (MC), gamma*eps(n*) (formula), and C = total cost / baseline total cost
+gamma=0.77 lognormal   baseline f*=0.0416  (gamma*eps=0.0413)
+      k=0.01   n*/nw=0.0333   f*=0.1183 gam*eps(n*)=0.0527  C/C0=1.259   Smin/S0=1.173
+      k=0.1    n*/nw=0.126    f*=0.0476 gam*eps(n*)=0.0473  C/C0=1.103   Smin/S0=1.097
+      k=1      n*/nw=1.01     f*=0.0418 gam*eps(n*)=0.0413  C/C0=1.000   Smin/S0=1.000
+      k=3      n*/nw=2.75     f*=0.0397 gam*eps(n*)=0.0391  C/C0=0.958   Smin/S0=0.960
+      k=10     n*/nw=8.23     f*=0.0372 gam*eps(n*)=0.0370  C/C0=0.917   Smin/S0=0.920
+      k=30     n*/nw=22.5     f*=0.0352 gam*eps(n*)=0.0354  C/C0=0.882   Smin/S0=0.887
+      k=100    n*/nw=69       f*=0.0336 gam*eps(n*)=0.0338  C/C0=0.847   Smin/S0=0.853
+      k=1000   n*/nw=606      f*=0.0317 gam*eps(n*)=0.0313  C/C0=0.788   Smin/S0=0.795
+gamma=0.77 exp-tail    baseline f*=0.0415  (gamma*eps=0.0412)
+      k=0.01   n*/nw=0.0333   f*=0.1185 gam*eps(n*)=0.0504  C/C0=1.255   Smin/S0=1.169
+      k=0.1    n*/nw=0.123    f*=0.0465 gam*eps(n*)=0.0464  C/C0=1.102   Smin/S0=1.097
+      k=1      n*/nw=1.01     f*=0.0418 gam*eps(n*)=0.0412  C/C0=1.000   Smin/S0=1.000
+      k=3      n*/nw=2.75     f*=0.0396 gam*eps(n*)=0.0391  C/C0=0.958   Smin/S0=0.960
+      k=10     n*/nw=8.23     f*=0.0372 gam*eps(n*)=0.0371  C/C0=0.917   Smin/S0=0.920
+      k=30     n*/nw=22.5     f*=0.0351 gam*eps(n*)=0.0353  C/C0=0.882   Smin/S0=0.887
+      k=100    n*/nw=69       f*=0.0336 gam*eps(n*)=0.0336  C/C0=0.847   Smin/S0=0.854
+      k=1000   n*/nw=592      f*=0.0309 gam*eps(n*)=0.0307  C/C0=0.788   Smin/S0=0.796
+gamma=0.77 pareto      baseline f*=0.0397  (gamma*eps=0.0397)
+      k=0.01   n*/nw=0.0333   f*=0.1157 gam*eps(n*)=0.0397  C/C0=1.228   Smin/S0=1.145
+      k=0.1    n*/nw=0.109    f*=0.0398 gam*eps(n*)=0.0397  C/C0=1.092   Smin/S0=1.092
+      k=1      n*/nw=1.01     f*=0.0399 gam*eps(n*)=0.0397  C/C0=1.000   Smin/S0=1.000
+      k=3      n*/nw=2.88     f*=0.0397 gam*eps(n*)=0.0397  C/C0=0.959   Smin/S0=0.959
+      k=10     n*/nw=9.23     f*=0.0400 gam*eps(n*)=0.0397  C/C0=0.916   Smin/S0=0.916
+      k=30     n*/nw=26.4     f*=0.0398 gam*eps(n*)=0.0397  C/C0=0.878   Smin/S0=0.878
+      k=100    n*/nw=84.8     f*=0.0402 gam*eps(n*)=0.0397  C/C0=0.839   Smin/S0=0.838
+      k=1000   n*/nw=761      f*=0.0393 gam*eps(n*)=0.0397  C/C0=0.768   Smin/S0=0.768
+gamma=0.77 bounded-k1  baseline f*=0.0606  (gamma*eps=0.0521)
+      k=0.01   n*/nw=0.568    f*=3.2526 gam*eps(n*)=0.0967  C/C0=4.241   Smin/S0=1.058
+      k=0.1    n*/nw=0.568    f*=0.3253 gam*eps(n*)=0.0967  C/C0=1.322   Smin/S0=1.058
+      k=1      n*/nw=1.01     f*=0.0609 gam*eps(n*)=0.0518  C/C0=1.000   Smin/S0=1.000
+      k=3      n*/nw=1.62     f*=0.0336 gam*eps(n*)=0.0312  C/C0=0.953   Smin/S0=0.978
+      k=10     n*/nw=2.88     f*=0.0181 gam*eps(n*)=0.0173  C/C0=0.926   Smin/S0=0.964
+      k=30     n*/nw=4.87     f*=0.0103 gam*eps(n*)=0.0102  C/C0=0.912   Smin/S0=0.957
+      k=100    n*/nw=8.82     f*=0.0056 gam*eps(n*)=0.0056  C/C0=0.903   Smin/S0=0.953
+      k=1000   n*/nw=27.7     f*=0.0018 gam*eps(n*)=0.0018  C/C0=0.896   Smin/S0=0.949
+gamma=0.77 bounded-k2  baseline f*=0.0539  (gamma*eps=0.0502)
+      k=0.01   n*/nw=0.151    f*=0.6504 gam*eps(n*)=0.1626  C/C0=1.957   Smin/S0=1.250
+      k=0.1    n*/nw=0.273    f*=0.1318 gam*eps(n*)=0.1090  C/C0=1.200   Smin/S0=1.118
+      k=1      n*/nw=1.01     f*=0.0542 gam*eps(n*)=0.0500  C/C0=1.000   Smin/S0=1.000
+      k=3      n*/nw=1.95     f*=0.0361 gam*eps(n*)=0.0347  C/C0=0.954   Smin/S0=0.971
+      k=10     n*/nw=4.15     f*=0.0236 gam*eps(n*)=0.0231  C/C0=0.922   Smin/S0=0.949
+      k=30     n*/nw=8.42     f*=0.0162 gam*eps(n*)=0.0159  C/C0=0.903   Smin/S0=0.936
+      k=100    n*/nw=18.3     f*=0.0107 gam*eps(n*)=0.0107  C/C0=0.888   Smin/S0=0.926
+      k=1000   n*/nw=84.8     f*=0.0050 gam*eps(n*)=0.0049  C/C0=0.873   Smin/S0=0.916
+gamma=1.00 lognormal   baseline f*=0.0541  (gamma*eps=0.0536)
+      k=0.01   n*/nw=0.0333   f*=0.1465 gam*eps(n*)=0.0685  C/C0=1.338   Smin/S0=1.230
+      k=0.1    n*/nw=0.128    f*=0.0617 gam*eps(n*)=0.0613  C/C0=1.134   Smin/S0=1.126
+      k=1      n*/nw=1.01     f*=0.0544 gam*eps(n*)=0.0536  C/C0=1.000   Smin/S0=1.000
+      k=3      n*/nw=2.69     f*=0.0510 gam*eps(n*)=0.0508  C/C0=0.947   Smin/S0=0.949
+      k=10     n*/nw=8.05     f*=0.0484 gam*eps(n*)=0.0481  C/C0=0.894   Smin/S0=0.899
+      k=30     n*/nw=22       f*=0.0463 gam*eps(n*)=0.0460  C/C0=0.851   Smin/S0=0.857
+      k=100    n*/nw=65.9     f*=0.0437 gam*eps(n*)=0.0440  C/C0=0.808   Smin/S0=0.816
+      k=1000   n*/nw=565      f*=0.0411 gam*eps(n*)=0.0407  C/C0=0.735   Smin/S0=0.744
+gamma=1.00 exp-tail    baseline f*=0.0540  (gamma*eps=0.0536)
+      k=0.01   n*/nw=0.0333   f*=0.1469 gam*eps(n*)=0.0654  C/C0=1.333   Smin/S0=1.225
+      k=0.1    n*/nw=0.126    f*=0.0602 gam*eps(n*)=0.0602  C/C0=1.133   Smin/S0=1.126
+      k=1      n*/nw=1.01     f*=0.0543 gam*eps(n*)=0.0535  C/C0=1.000   Smin/S0=1.000
+      k=3      n*/nw=2.69     f*=0.0509 gam*eps(n*)=0.0509  C/C0=0.947   Smin/S0=0.949
+      k=10     n*/nw=8.05     f*=0.0484 gam*eps(n*)=0.0482  C/C0=0.894   Smin/S0=0.899
+      k=30     n*/nw=22       f*=0.0462 gam*eps(n*)=0.0460  C/C0=0.851   Smin/S0=0.857
+      k=100    n*/nw=65.9     f*=0.0437 gam*eps(n*)=0.0437  C/C0=0.808   Smin/S0=0.816
+      k=1000   n*/nw=553      f*=0.0400 gam*eps(n*)=0.0400  C/C0=0.736   Smin/S0=0.746
+gamma=1.00 pareto      baseline f*=0.0516  (gamma*eps=0.0516)
+      k=0.01   n*/nw=0.0333   f*=0.1443 gam*eps(n*)=0.0515  C/C0=1.297   Smin/S0=1.192
+      k=0.1    n*/nw=0.112    f*=0.0516 gam*eps(n*)=0.0516  C/C0=1.120   Smin/S0=1.120
+      k=1      n*/nw=1.01     f*=0.0519 gam*eps(n*)=0.0516  C/C0=1.000   Smin/S0=1.000
+      k=3      n*/nw=2.81     f*=0.0510 gam*eps(n*)=0.0516  C/C0=0.948   Smin/S0=0.948
+      k=10     n*/nw=9.02     f*=0.0521 gam*eps(n*)=0.0516  C/C0=0.893   Smin/S0=0.893
+      k=30     n*/nw=25.2     f*=0.0513 gam*eps(n*)=0.0516  C/C0=0.846   Smin/S0=0.847
+      k=100    n*/nw=79.2     f*=0.0512 gam*eps(n*)=0.0516  C/C0=0.798   Smin/S0=0.798
+      k=1000   n*/nw=711      f*=0.0514 gam*eps(n*)=0.0516  C/C0=0.713   Smin/S0=0.713
+gamma=1.00 bounded-k1  baseline f*=0.0805  (gamma*eps=0.0676)
+      k=0.01   n*/nw=0.568    f*=4.2199 gam*eps(n*)=0.1256  C/C0=5.231   Smin/S0=1.083
+      k=0.1    n*/nw=0.568    f*=0.4220 gam*eps(n*)=0.1256  C/C0=1.425   Smin/S0=1.083
+      k=1      n*/nw=1.01     f*=0.0810 gam*eps(n*)=0.0673  C/C0=1.000   Smin/S0=1.000
+      k=3      n*/nw=1.62     f*=0.0449 gam*eps(n*)=0.0406  C/C0=0.939   Smin/S0=0.971
+      k=10     n*/nw=2.81     f*=0.0237 gam*eps(n*)=0.0230  C/C0=0.904   Smin/S0=0.954
+      k=30     n*/nw=4.87     f*=0.0138 gam*eps(n*)=0.0132  C/C0=0.886   Smin/S0=0.944
+      k=100    n*/nw=8.62     f*=0.0074 gam*eps(n*)=0.0074  C/C0=0.875   Smin/S0=0.939
+      k=1000   n*/nw=27       f*=0.0023 gam*eps(n*)=0.0023  C/C0=0.866   Smin/S0=0.934
+gamma=1.00 bounded-k2  baseline f*=0.0707  (gamma*eps=0.0652)
+      k=0.01   n*/nw=0.151    f*=0.7857 gam*eps(n*)=0.2112  C/C0=2.263   Smin/S0=1.357
+      k=0.1    n*/nw=0.279    f*=0.1712 gam*eps(n*)=0.1395  C/C0=1.262   Smin/S0=1.154
+      k=1      n*/nw=1.01     f*=0.0711 gam*eps(n*)=0.0650  C/C0=1.000   Smin/S0=1.000
+      k=3      n*/nw=1.95     f*=0.0478 gam*eps(n*)=0.0450  C/C0=0.941   Smin/S0=0.962
+      k=10     n*/nw=4.15     f*=0.0314 gam*eps(n*)=0.0300  C/C0=0.900   Smin/S0=0.934
+      k=30     n*/nw=8.23     f*=0.0212 gam*eps(n*)=0.0209  C/C0=0.875   Smin/S0=0.918
+      k=100    n*/nw=17.9     f*=0.0140 gam*eps(n*)=0.0140  C/C0=0.857   Smin/S0=0.905
+      k=1000   n*/nw=82.9     f*=0.0066 gam*eps(n*)=0.0064  C/C0=0.838   Smin/S0=0.892
+gamma=1.30 lognormal   baseline f*=0.0704  (gamma*eps=0.0697)
+      k=0.01   n*/nw=0.0333   f*=0.1792 gam*eps(n*)=0.0891  C/C0=1.443   Smin/S0=1.310
+      k=0.1    n*/nw=0.134    f*=0.0814 gam*eps(n*)=0.0794  C/C0=1.175   Smin/S0=1.163
+      k=1      n*/nw=1.01     f*=0.0708 gam*eps(n*)=0.0697  C/C0=1.000   Smin/S0=1.000
+      k=3      n*/nw=2.69     f*=0.0674 gam*eps(n*)=0.0661  C/C0=0.932   Smin/S0=0.935
+      k=10     n*/nw=7.87     f*=0.0635 gam*eps(n*)=0.0627  C/C0=0.866   Smin/S0=0.872
+      k=30     n*/nw=21       f*=0.0601 gam*eps(n*)=0.0600  C/C0=0.813   Smin/S0=0.820
+      k=100    n*/nw=63       f*=0.0577 gam*eps(n*)=0.0573  C/C0=0.760   Smin/S0=0.769
+      k=1000   n*/nw=516      f*=0.0531 gam*eps(n*)=0.0531  C/C0=0.673   Smin/S0=0.684
+gamma=1.30 exp-tail    baseline f*=0.0703  (gamma*eps=0.0696)
+      k=0.01   n*/nw=0.0333   f*=0.1799 gam*eps(n*)=0.0850  C/C0=1.436   Smin/S0=1.303
+      k=0.1    n*/nw=0.131    f*=0.0794 gam*eps(n*)=0.0781  C/C0=1.173   Smin/S0=1.163
+      k=1      n*/nw=1.01     f*=0.0707 gam*eps(n*)=0.0696  C/C0=1.000   Smin/S0=1.000
+      k=3      n*/nw=2.69     f*=0.0673 gam*eps(n*)=0.0661  C/C0=0.932   Smin/S0=0.935
+      k=10     n*/nw=7.87     f*=0.0634 gam*eps(n*)=0.0627  C/C0=0.866   Smin/S0=0.872
+      k=30     n*/nw=21       f*=0.0600 gam*eps(n*)=0.0599  C/C0=0.812   Smin/S0=0.820
+      k=100    n*/nw=63       f*=0.0576 gam*eps(n*)=0.0570  C/C0=0.760   Smin/S0=0.769
+      k=1000   n*/nw=516      f*=0.0529 gam*eps(n*)=0.0522  C/C0=0.674   Smin/S0=0.685
+gamma=1.30 pareto      baseline f*=0.0671  (gamma*eps=0.0671)
+      k=0.01   n*/nw=0.0333   f*=0.1779 gam*eps(n*)=0.0670  C/C0=1.387   Smin/S0=1.256
+      k=0.1    n*/nw=0.115    f*=0.0664 gam*eps(n*)=0.0670  C/C0=1.156   Smin/S0=1.156
+      k=1      n*/nw=1.01     f*=0.0674 gam*eps(n*)=0.0671  C/C0=1.000   Smin/S0=1.000
+      k=3      n*/nw=2.81     f*=0.0674 gam*eps(n*)=0.0671  C/C0=0.933   Smin/S0=0.933
+      k=10     n*/nw=8.62     f*=0.0668 gam*eps(n*)=0.0671  C/C0=0.865   Smin/S0=0.866
+      k=30     n*/nw=24.1     f*=0.0667 gam*eps(n*)=0.0671  C/C0=0.808   Smin/S0=0.808
+      k=100    n*/nw=75.6     f*=0.0678 gam*eps(n*)=0.0671  C/C0=0.749   Smin/S0=0.748
+      k=1000   n*/nw=649      f*=0.0671 gam*eps(n*)=0.0671  C/C0=0.648   Smin/S0=0.648
+gamma=1.30 bounded-k1  baseline f*=0.1079  (gamma*eps=0.0879)
+      k=0.01   n*/nw=0.568    f*=5.4132 gam*eps(n*)=0.1633  C/C0=6.549   Smin/S0=1.131
+      k=0.1    n*/nw=0.581    f*=0.5657 gam*eps(n*)=0.1592  C/C0=1.565   Smin/S0=1.108
+      k=1      n*/nw=1.01     f*=0.1085 gam*eps(n*)=0.0874  C/C0=1.000   Smin/S0=0.999
+      k=3      n*/nw=1.59     f*=0.0593 gam*eps(n*)=0.0540  C/C0=0.921   Smin/S0=0.963
+      k=10     n*/nw=2.81     f*=0.0323 gam*eps(n*)=0.0300  C/C0=0.875   Smin/S0=0.939
+      k=30     n*/nw=4.76     f*=0.0185 gam*eps(n*)=0.0175  C/C0=0.852   Smin/S0=0.927
+      k=100    n*/nw=8.42     f*=0.0099 gam*eps(n*)=0.0099  C/C0=0.839   Smin/S0=0.920
+      k=1000   n*/nw=26.4     f*=0.0031 gam*eps(n*)=0.0031  C/C0=0.827   Smin/S0=0.914
+gamma=1.30 bounded-k2  baseline f*=0.0931  (gamma*eps=0.0847)
+      k=0.01   n*/nw=0.154    f*=0.9574 gam*eps(n*)=0.2701  C/C0=2.685   Smin/S0=1.500
+      k=0.1    n*/nw=0.292    f*=0.2274 gam*eps(n*)=0.1761  C/C0=1.344   Smin/S0=1.197
+      k=1      n*/nw=1.01     f*=0.0936 gam*eps(n*)=0.0845  C/C0=1.000   Smin/S0=1.000
+      k=3      n*/nw=1.91     f*=0.0622 gam*eps(n*)=0.0592  C/C0=0.925   Smin/S0=0.952
+      k=10     n*/nw=4.05     f*=0.0412 gam*eps(n*)=0.0395  C/C0=0.872   Smin/S0=0.916
+      k=30     n*/nw=8.05     f*=0.0279 gam*eps(n*)=0.0275  C/C0=0.841   Smin/S0=0.894
+      k=100    n*/nw=17.5     f*=0.0186 gam*eps(n*)=0.0184  C/C0=0.818   Smin/S0=0.878
+      k=1000   n*/nw=79.2     f*=0.0086 gam*eps(n*)=0.0085  C/C0=0.795   Smin/S0=0.861
+
+Flatness (gamma=1, exp-tail and pareto and bounded-k2): total cost relative to optimum when n = x * n*, c set so n*=n_w
+exp-tail x=0.1: +8.9% (f=0.005) x=0.3: +3.0% (f=0.015) x=0.5: +1.1% (f=0.026) x=2: +1.7% (f=0.112) x=3: +4.9% (f=0.172) x=10: +35.6% (f=0.607)
+pareto x=0.1: +7.6% (f=0.005) x=0.3: +2.7% (f=0.015) x=0.5: +1.0% (f=0.025) x=2: +1.6% (f=0.107) x=3: +4.6% (f=0.164) x=10: +33.5% (f=0.581)
+bounded-k2 x=0.1: +29.7% (f=0.005) x=0.3: +8.5% (f=0.019) x=0.5: +2.7% (f=0.033) x=2: +2.9% (f=0.147) x=3: +8.0% (f=0.225) x=10: +51.4% (f=0.774)

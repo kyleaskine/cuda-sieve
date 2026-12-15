@@ -1,0 +1,6 @@
+c100 post-hoc pairwise (paired over composites, primary spu):
+  XS - S: mean +0.0075 se 0.0083 boot [-0.0084, +0.0234]
+  XS - M: mean -0.0025 se 0.0087 boot [-0.0188, +0.0135]
+  S - M: mean -0.0100 se 0.0090 boot [-0.0280, +0.0058]
+c120 post-hoc pairwise (paired over composites, primary spu):
+  S - M: mean +0.0071 se 0.0071 boot [-0.0073, +0.0208]

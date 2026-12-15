@@ -1,0 +1,29 @@
+  ***   Warning: new stack size = 200000000 (190.735 Mbytes).
+== A1 dichotomy / split frequency ==
+deg pattern (1,3) pbits=14 H=20 : (f,m) pairs=12042  split=5997 (0.498)  whole1(f1|N)=2998 whole2(f2|N)=3047 both=0  VIOLATIONS=0  (polys with no root mod N: 0)
+deg pattern (2,2) pbits=14 H=20 : (f,m) pairs=11680  split=5784 (0.495)  whole1(f1|N)=2926 whole2(f2|N)=2970 both=0  VIOLATIONS=0  (polys with no root mod N: 1341)
+deg pattern (1,4) pbits=14 H=20 : (f,m) pairs=11957  split=5960 (0.498)  whole1(f1|N)=2995 whole2(f2|N)=3002 both=0  VIOLATIONS=0  (polys with no root mod N: 0)
+deg pattern (2,3) pbits=14 H=20 : (f,m) pairs=11856  split=5964 (0.503)  whole1(f1|N)=2944 whole2(f2|N)=2948 both=0  VIOLATIONS=0  (polys with no root mod N: 929)
+deg pattern (3,3) pbits=14 H=20 : (f,m) pairs=7615  split=3886 (0.510)  whole1(f1|N)=1877 whole2(f2|N)=1852 both=0  VIOLATIONS=0  (polys with no root mod N: 419)
+== A2 fraction of reducible polynomials, |a_i|<=H ==
+  ***   syntax error, unexpected end of file, expecting )-> or ',' or ')': 
+  ***   ...,10,30,100,1000,100000],H,
+  ***                               ^-
+... skipping file 'A_reducible.gp'
+  ***   at top-level: my(n=if(H<=100,40000,20000),v=dens(d,H,n))
+  ***                          ^---------------------------------
+  *** _<=_: forbidden comparison t_POL , t_INT.
+  ***   syntax error, unexpected ')', expecting end of file: 
+  ***   ...,H,v[1],v[2],v[3],H*v[3])));
+  ***                               ^---
+== A3 explicit examples ==
+8051 = f(90), f=(x-7)(x+7): gcd(f1(m),N) = 83 , 97
+k=2 N=2^10+1 : f(m)=N? 1, gcd(2m^2+2m+1,N)=41 (cofactor 25)
+k=3 N=2^14+1 : f(m)=N? 1, gcd(2m^2+2m+1,N)=145 (cofactor 113)
+k=4 N=2^18+1 : f(m)=N? 1, gcd(2m^2+2m+1,N)=545 (cofactor 481)
+k=5 N=2^22+1 : f(m)=N? 1, gcd(2m^2+2m+1,N)=2113 (cofactor 1985)
+k=6 N=2^26+1 : f(m)=N? 1, gcd(2m^2+2m+1,N)=8321 (cofactor 8065)
+== A4 yield loss from a spurious cofactor ==
+deg(3,3) A=300 B=2000: pairs=109591  smooth(F1)=15802 (0.14419)  smooth(F1*F2)=2499 (0.02280)  ratio=6.3x
+deg(2,4) A=300 B=2000: pairs=109591  smooth(F1)=22423 (0.20461)  smooth(F1*F2)=789 (0.00720)  ratio=28.4x
+deg(3,2) A=300 B=2000: pairs=109591  smooth(F1)=15093 (0.13772)  smooth(F1*F2)=7274 (0.06637)  ratio=2.1x

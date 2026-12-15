@@ -1,0 +1,4 @@
+s_m=0.00 (R_test=inf relations) gain in ln-yield vs taking the top-E:  j=1:+0.0% j=2:+2.4% j=3:+3.5% j=5:+4.0% j=10:+4.7% j=20:+5.0% j=50:+5.0% j=100:+4.9% j=200:+5.0%
+s_m=0.01 (R_test=10000 relations) gain in ln-yield vs taking the top-E:  j=1:+0.0% j=2:+2.5% j=3:+3.2% j=5:+4.1% j=10:+4.6% j=20:+4.8% j=50:+4.9% j=100:+5.1% j=200:+4.9%
+s_m=0.02 (R_test=2500 relations) gain in ln-yield vs taking the top-E:  j=1:+0.0% j=2:+2.2% j=3:+3.2% j=5:+3.9% j=10:+4.5% j=20:+4.6% j=50:+4.5% j=100:+4.5% j=200:+4.7%
+s_m=0.04 (R_test=625 relations) gain in ln-yield vs taking the top-E:  j=1:+0.0% j=2:+1.9% j=3:+2.6% j=5:+2.9% j=10:+3.6% j=20:+3.5% j=50:+3.5% j=100:+3.6% j=200:+3.5%

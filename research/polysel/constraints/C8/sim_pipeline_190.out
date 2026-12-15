@@ -1,0 +1,12 @@
+=== c2/c1 = 190  (c1*n_w = 0.034, c2 = 6.46e-04)
+rho=0.30  P1 best: cost 1.2605 at n=3000 k=90 (k/n=3.00%) | P0(all root-opt) 1.3972 at n=200 | P4 sorted+Weitzman-stop 1.2240 at n=6000 | P3 streaming 1.2912 (n̄=2780, root-opts 227.6, sd 0.133)
+rho=0.60  P1 best: cost 1.1262 at n=12000 k=48 (k/n=0.40%) | P0(all root-opt) 1.3978 at n=200 | P4 sorted+Weitzman-stop 1.1110 at n=12000 | P3 streaming 1.1686 (n̄=7355, root-opts 178.5, sd 0.104)
+rho=0.80  P1 best: cost 1.0727 at n=12000 k=24 (k/n=0.20%) | P0(all root-opt) 1.3988 at n=200 | P4 sorted+Weitzman-stop 1.0609 at n=12000 | P3 streaming 1.0870 (n̄=11100, root-opts 102.7, sd 0.084)
+rho=0.90  P1 best: cost 1.0475 at n=12000 k=12 (k/n=0.10%) | P0(all root-opt) 1.4079 at n=100 | P4 sorted+Weitzman-stop 1.0471 at n=12000 | P3 streaming 1.0500 (n̄=12913, root-opts 59.4, sd 0.073)
+rho=0.97  P1 best: cost 1.0384 at n=12000 k=6 (k/n=0.05%) | P0(all root-opt) 1.4032 at n=100 | P4 sorted+Weitzman-stop 1.0319 at n=12000 | P3 streaming 1.0252 (n̄=13961, root-opts 27.7, sd 0.072)
+--- single-stage fixed n vs adaptive stopping (reservation rule): c = cost per candidate / S_ref
+c=1e-05 fixed-n best 1.0892 (n=4849) | adaptive 1.0650 (sd 0.075, mean n 5580)
+c=3e-05 fixed-n best 1.1564 (n=2388) | adaptive 1.1278 (sd 0.081, mean n 2042)
+c=1e-04 fixed-n best 1.2402 (n=825) | adaptive 1.2108 (sd 0.097, mean n 737)
+c=3e-04 fixed-n best 1.3295 (n=285) | adaptive 1.2885 (sd 0.107, mean n 272)
+c=1e-03 fixed-n best 1.4476 (n=140) | adaptive 1.3994 (sd 0.128, mean n 98)

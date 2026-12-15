@@ -1,0 +1,62 @@
+=== Q2: effort curve. Y = ln E of the best of the driver policy (root-optimise the best k=12 by size score of the subsample). Paired differences vs the full pool (f=1, exact). ===
+--- subsampling unit: ad work-unit files (cluster, without replacement)
+  f=0.10 eff=0.118  mean lnE_best(k=12) - lnE_best(full) = -0.0697 +- 0.0073 ; k=60: -0.0565 ; best size-score loss (exp_E units) -0.633 ; share of ropted imputed 0.416 ; composites worse: 24
+  f=0.15 eff=0.135  mean lnE_best(k=12) - lnE_best(full) = -0.0621 +- 0.0065 ; k=60: -0.0506 ; best size-score loss (exp_E units) -0.574 ; share of ropted imputed 0.332 ; composites worse: 23
+  f=0.20 eff=0.203  mean lnE_best(k=12) - lnE_best(full) = -0.0486 +- 0.0058 ; k=60: -0.0381 ; best size-score loss (exp_E units) -0.451 ; share of ropted imputed 0.111 ; composites worse: 23
+  f=0.30 eff=0.271  mean lnE_best(k=12) - lnE_best(full) = -0.0415 +- 0.0058 ; k=60: -0.0299 ; best size-score loss (exp_E units) -0.367 ; share of ropted imputed 0.019 ; composites worse: 22
+  f=0.50 eff=0.526  mean lnE_best(k=12) - lnE_best(full) = -0.0178 +- 0.0043 ; k=60: -0.0088 ; best size-score loss (exp_E units) -0.181 ; share of ropted imputed 0.000 ; composites worse: 21
+  f=0.70 eff=0.679  mean lnE_best(k=12) - lnE_best(full) = -0.0099 +- 0.0028 ; k=60: -0.0011 ; best size-score loss (exp_E units) -0.107 ; share of ropted imputed 0.000 ; composites worse: 21
+  f=1.00 eff=1.000  mean lnE_best(k=12) - lnE_best(full) = +0.0000 +- 0.0000 ; k=60: +0.0092 ; best size-score loss (exp_E units) 0.000 ; share of ropted imputed 0.000 ; composites worse: 0
+  eps = d lnE/d ln(effort), imputed share < 0.10 (primary), f in [0.3, 0.5, 0.7, 1.0]: 0.0321 +- 0.0044 (se over composites); per 3x: +3.59% ; per 10x +7.68%
+  eps = d lnE/d ln(effort), all f, f in [0.1, 0.15, 0.2, 0.3, 0.5, 0.7, 1.0]: 0.0325 +- 0.0030 (se over composites); per 3x: +3.63% ; per 10x +7.76%
+  two-point eps (f=0.3 -> 1): 0.0318 +- 0.0044  => per 3x +3.55%
+  two-point eps (f=0.5 -> 1): 0.0277 +- 0.0067  => per 3x +3.09%
+  two-point eps (f=0.7 -> 1): 0.0255 +- 0.0073  => per 3x +2.84%
+--- subsampling unit: individual candidates (without replacement)
+  f=0.10 eff=0.100  mean lnE_best(k=12) - lnE_best(full) = -0.0723 +- 0.0068 ; k=60: -0.0587 ; best size-score loss (exp_E units) -0.667 ; share of ropted imputed 0.500 ; composites worse: 24
+  f=0.15 eff=0.150  mean lnE_best(k=12) - lnE_best(full) = -0.0584 +- 0.0062 ; k=60: -0.0463 ; best size-score loss (exp_E units) -0.538 ; share of ropted imputed 0.266 ; composites worse: 23
+  f=0.20 eff=0.200  mean lnE_best(k=12) - lnE_best(full) = -0.0487 +- 0.0058 ; k=60: -0.0379 ; best size-score loss (exp_E units) -0.451 ; share of ropted imputed 0.103 ; composites worse: 23
+  f=0.30 eff=0.300  mean lnE_best(k=12) - lnE_best(full) = -0.0365 +- 0.0055 ; k=60: -0.0264 ; best size-score loss (exp_E units) -0.337 ; share of ropted imputed 0.004 ; composites worse: 22
+  f=0.50 eff=0.500  mean lnE_best(k=12) - lnE_best(full) = -0.0195 +- 0.0038 ; k=60: -0.0103 ; best size-score loss (exp_E units) -0.194 ; share of ropted imputed 0.000 ; composites worse: 21
+  f=0.70 eff=0.700  mean lnE_best(k=12) - lnE_best(full) = -0.0093 +- 0.0026 ; k=60: -0.0006 ; best size-score loss (exp_E units) -0.097 ; share of ropted imputed 0.000 ; composites worse: 22
+  f=1.00 eff=1.000  mean lnE_best(k=12) - lnE_best(full) = +0.0000 +- 0.0000 ; k=60: +0.0092 ; best size-score loss (exp_E units) 0.000 ; share of ropted imputed 0.000 ; composites worse: 0
+  eps = d lnE/d ln(effort), imputed share < 0.10 (primary), f in [0.3, 0.5, 0.7, 1.0]: 0.0305 +- 0.0045 (se over composites); per 3x: +3.40% ; per 10x +7.27%
+  eps = d lnE/d ln(effort), all f, f in [0.1, 0.15, 0.2, 0.3, 0.5, 0.7, 1.0]: 0.0316 +- 0.0029 (se over composites); per 3x: +3.53% ; per 10x +7.54%
+  two-point eps (f=0.3 -> 1): 0.0303 +- 0.0046  => per 3x +3.39%
+  two-point eps (f=0.5 -> 1): 0.0282 +- 0.0055  => per 3x +3.14%
+  two-point eps (f=0.7 -> 1): 0.0261 +- 0.0072  => per 3x +2.91%
+
+=== Murphy-type exponential tail of the SIZE score over the whole pool (all candidates known) ===
+excess e = s_u - s (s lower better) over a threshold u at the best q-fraction of the pool; MLE rate b = 1/mean(e); Murphy 1999: b = 5.92 per unit of his E~ (155-digit class)
+  top    1% (n about   36): b_s = 3.08 +- 0.10 (mean over composites, se)
+  top    2% (n about   72): b_s = 2.90 +- 0.06 (mean over composites, se)
+  top    5% (n about  181): b_s = 2.66 +- 0.03 (mean over composites, se)
+  top   10% (n about  363): b_s = 2.52 +- 0.03 (mean over composites, se)
+  top   20% (n about  726): b_s = 2.26 +- 0.01 (mean over composites, se)
+slope of lnE on S in the top-60 stratum (per composite): 0.122 +- 0.006 ; Y-per-S across the full range from the completion law: see model.py
+  predicted dlnE per 3x if tail exponential at top 2% and Y moves with slope 0.122 per S: 4.71% (size-score gain per 3x = ln3/b_s = 0.379)
+  predicted dlnE per 3x if tail exponential at top 5% and Y moves with slope 0.122 per S: 5.14% (size-score gain per 3x = ln3/b_s = 0.413)
+  predicted dlnE per 3x if tail exponential at top 10% and Y moves with slope 0.122 per S: 5.44% (size-score gain per 3x = ln3/b_s = 0.436)
+Murphy: ln3/5.92 = 0.186 E~ units; his 12 percent yield per unit => +2.13% yield per 3x
+
+=== dependence on ad within the window (work-unit files in ad order; 2 ads per file) ===
+file_start  mean #cands  mean #in top-60  mean #in top-360  mean best s in file  mean lnE of table cands in file (top stratum)
+      0        114.9        2.67          15.5           28.09              +0.0072  (n comps 24)
+    120        232.1        5.33          26.0           27.79              -0.0016  (n comps 24)
+    240        248.9        3.83          22.9           27.99              +0.0077  (n comps 24)
+    360        240.0        5.58          30.8           27.91              -0.0132  (n comps 24)
+    480        255.0        4.25          25.9           27.81              +0.0066  (n comps 24)
+    600        270.4        3.29          24.0           28.07              +0.0216  (n comps 24)
+    720        261.4        4.33          27.1           27.86              +0.0108  (n comps 24)
+    840        256.8        4.46          27.1           27.90              +0.0160  (n comps 24)
+    960        260.5        3.62          22.5           27.90              +0.0125  (n comps 24)
+   1080        256.8        3.83          25.5           27.96              +0.0044  (n comps 24)
+   1200        257.5        4.58          27.6           27.96              -0.0061  (n comps 24)
+   1320        251.3        3.46          22.6           28.11              -0.0097  (n comps 24)
+   1440        262.6        2.96          20.0           28.10              +0.0043  (n comps 24)
+   1560        263.1        4.33          24.2           28.08              -0.0088  (n comps 24)
+   1680        266.4        4.61          24.4           27.90              -0.0070  (n comps 18)
+
+real	0m8.153s
+user	0m8.063s
+sys	0m0.089s

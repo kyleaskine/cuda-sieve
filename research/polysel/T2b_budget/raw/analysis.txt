@@ -1,0 +1,41 @@
+failed runs: []  composites with data: 24  mean wall_bench 23.65
+
+PRIMARY (spu = wall_bench/unique), all composites
+arm     n     mean      se      sd  95% boot            neg verdict    n_up n_dn  sd
+A6     24  +0.0340  0.0088  0.0429  [+0.0163,+0.0494]     6 POSITIVE     12   inf
+A12    24  +0.0447  0.0064  0.0315  [+0.0323,+0.0566]     2 POSITIVE      3   inf
+A20    24  +0.0334  0.0046  0.0227  [+0.0245,+0.0421]     2 POSITIVE      4   inf
+R34    12  +0.0023  0.0023  0.0080  [-0.0022,+0.0064]     3 noise       inf     1
+
+secondary spu_u (fixed work), all composites
+arm     n     mean      se      sd  95% boot            neg verdict    n_up n_dn  sd
+A6     24  +0.0327  0.0089  0.0434  [+0.0158,+0.0489]     7 POSITIVE     14   inf
+A12    24  +0.0363  0.0080  0.0393  [+0.0212,+0.0510]     6 POSITIVE      9   inf
+A20    24  +0.0291  0.0056  0.0272  [+0.0177,+0.0394]     4 POSITIVE      8   inf
+R34    12  +0.0031  0.0017  0.0059  [+0.0002,+0.0066]     4 noise       inf     0
+
+secondary: first 12 composites, primary spu
+arm     n     mean      se      sd  95% boot            neg verdict    n_up n_dn  sd
+A6     12  +0.0381  0.0104  0.0359  [+0.0181,+0.0580]     3 POSITIVE      6   inf
+A12    12  +0.0401  0.0106  0.0367  [+0.0195,+0.0608]     2 POSITIVE      6   inf
+A20    12  +0.0362  0.0079  0.0272  [+0.0205,+0.0505]     2 POSITIVE      4   inf
+R34    12  +0.0023  0.0023  0.0080  [-0.0022,+0.0064]     3 noise       inf     1
+
+per-arm means (over composites with the arm): wall polyselect, stage1, ropt, files, k done, nrkeep, E driver, E common, spu ratio vs A34, unique ratio
+arm     n   wall    st1   ropt  files  kdone nrkeep          E    E/E34 spu/spu34 uniq/u34
+A6     24    9.9    5.7    4.1    2.8   5.29   6.00  4.822e-06   0.8969   1.1406   0.8834
+A12    24   15.0    9.0    6.0    5.2   5.83   6.00  5.123e-06   0.9535   1.0652   0.9272
+A20    24   21.6   15.0    6.6   10.1   7.00   7.00  5.244e-06   0.9755   1.0342   0.9594
+A34    24   34.9   24.7   10.2   14.8  11.67  12.00  5.379e-06   1.0000   1.0000   1.0000
+R34    12   35.2   25.1   10.1   14.7  11.33  12.00  5.453e-06   1.0000   1.0022   1.0000
+
+sd of wall_polyselect per arm: {'A6': 1.68, 'A12': 1.84, 'A20': 1.99, 'A34': 2.84, 'R34': 2.52}
+
+stage-1 model wall = 2.9 + 5.45*ceil(F/4): residual (observed - model) per arm; ropt laws R1=0.724k, R2=7.4+0.139k: residual per arm and RMS
+A6    stage1 resid  -2.84  ropt R1 resid  +0.29  R2 resid  -4.01  (n=24)
+A12   stage1 resid  -3.87  ropt R1 resid  +1.77  R2 resid  -2.21  (n=24)
+A20   stage1 resid  -4.21  ropt R1 resid  +1.52  R2 resid  -1.79  (n=24)
+A34   stage1 resid  +0.03  ropt R1 resid  +1.74  R2 resid  +1.16  (n=24)
+R34   stage1 resid  +0.40  ropt R1 resid  +1.85  R2 resid  +1.08  (n=12)
+RMS ropt residual: R1 2.64 s, R2 3.20 s;  stage-1 model RMS 3.22 s
+OLS wall_ropt = 0.90 + 0.786 k (all runs; k and effort confounded across arms); RMS 2.24

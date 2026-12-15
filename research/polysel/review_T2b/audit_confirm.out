@@ -1,0 +1,30 @@
+runs parsed 16 factored with p,q (and N) equal to recorded composites.tsv: 16 of 16
+arm B12 runs with "set by --polyselect-budget": 8/8 ; default runs with it: 0/8
+id              def     B12    save | ps   def   B12 | sieve    def    B12 | filt    def    B12 | idle   def   B12 | E       def       B12 | first
+T2bf110_00    264.4   244.6 +0.0749 | ps  39.1  15.0 | sieve  205.3  208.1 | filt  104.0  102.0 | idle  44.6  42.9 | E 5.363e-06 5.044e-06 | actual first=B12 seed-order first=B12 OK
+T2bf110_01    287.6   249.2 +0.1335 | ps  38.1  17.1 | sieve  227.0  215.2 | filt  103.5  105.5 | idle  43.4  44.9 | E 5.275e-06 5.425e-06 | actual first=B12 seed-order first=B12 OK
+T2bf110_02    270.4   257.1 +0.0492 | ps  33.6  15.6 | sieve  216.4  218.6 | filt  106.5  103.0 | idle  44.9  42.9 | E 5.254e-06 4.925e-06 | actual first=default seed-order first=default OK
+T2bf110_03    262.9   252.2 +0.0407 | ps  31.6  15.5 | sieve  208.3  215.3 | filt  104.0  103.5 | idle  43.9  43.4 | E 5.103e-06 4.990e-06 | actual first=default seed-order first=default OK
+T2bf110_04    290.7   263.4 +0.0939 | ps  36.6  15.0 | sieve  230.7  223.4 | filt  107.5  104.0 | idle  45.8  43.4 | E 5.288e-06 4.730e-06 | actual first=B12 seed-order first=B12 OK
+T2bf110_05    274.5   251.4 +0.0842 | ps  32.1  13.5 | sieve  218.9  215.9 | filt  104.0  105.0 | idle  43.4  44.4 | E 5.071e-06 4.975e-06 | actual first=default seed-order first=default OK
+T2bf110_06    266.3   265.4 +0.0034 | ps  37.6  15.6 | sieve  208.3  228.9 | filt  106.5  107.0 | idle  45.9  45.4 | E 5.603e-06 4.767e-06 | actual first=B12 seed-order first=B12 OK
+T2bf110_07    260.6   239.8 +0.0798 | ps  34.2  17.1 | sieve  205.0  202.8 | filt  103.5  102.5 | idle  45.3  43.9 | E 5.273e-06 5.203e-06 | actual first=default seed-order first=default OK
+confirmation saving mean +0.0699 sd 0.0390 se 0.0138 boot95 [+0.0440,+0.0938] neg 0 of 8
+mean wall default 272.2 B12 252.9 diff 19.3 (7.09% of default; ratio of means)
+  stage polyselect B12-default mean  -19.8 s  sd   2.8 se  1.0
+  stage sieve      B12-default mean   +1.0 s  sd   9.9 se  3.5
+  stage filter     B12-default mean   -0.9 s  sd   2.0 se  0.7
+  stage linalg     B12-default mean   +0.0 s  sd   1.2 se  0.4
+  stage sqrt       B12-default mean   -0.5 s  sd   1.5 se  0.5
+  sieve+filter (overlapping, not additive) diff mean +0.2 se 3.6
+  wall excluding polyselect, B12-default: mean +0.5 se 4.0 (per composite [  4.3 -17.4   4.7   5.4  -5.7  -4.5  21.1  -3.7])
+  E ratio B12/default mean 0.9497
+first-of-pair is B12 in 4 of 8; mean saving when B12 first +0.0764, when default first +0.0635
+  mean wall of the second-run-of-pair 261.4 vs first 263.7 (arm-mixed; order balanced 4/4)
+GPU-lock wait lines in logs: 0 ; runs with a throttle-reason note: 8
+--- composite reuse check
+values (p,q,N) shared by two composite ids in composites.tsv: 0
+files outside T2b_budget (T0_data, T1, T2, T4, top-level md) mentioning a T2bf110 id or its N prefix: 0 []
+files in T0/T1/T2 mentioning any T2b id: 0 []
+design ids 24, confirmation ids 8, intersection 0
+T2b composites p,q,N also in oracle/*.factors.txt: 0

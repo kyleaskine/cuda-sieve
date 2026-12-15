@@ -1,0 +1,8 @@
+N=8051 m=89 (j=0) f = x^2 + 130, g = x - 89   (f(m) = N exactly)
+relations: 2558, columns: 117
+dependencies: 2465
+dependency of size 22: square root in Z[alpha] found, gcd gives factor 97  (N/factor = 83)
+N=10002200057 m=100010 (j=0) f = x^2 + 199957, g = x - 100010   (f(m) = N exactly)
+relations: 1069, columns: 205
+dependencies: 890
+dependency of size 70: square root in Z[alpha] found, gcd gives factor 100019  (N/factor = 100003)

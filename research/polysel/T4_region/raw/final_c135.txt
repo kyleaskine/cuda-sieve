@@ -1,0 +1,15 @@
+c135: skew 208865.2 alpha_F -6.844 (proj -2.230) alpha_G 0.571; row (9000000, 12000000, 29, 30, 55, 58, 51000000)
+  M2 calibration: plain-region area S0 = 7.631e+13 gives 5.10e+07 relations (0.608 x integral of D, best rectangle)
+  M2 S=0.1*S0: level Y/area 3.3432e-06  best-rect Y/area 3.2153e-06 (aspect X/Y 1.02)  rect/level 0.9617  level gain 4.0%  area saved at equal yield nan%
+  M2 S=1*S0: level Y/area 1.1437e-06  best-rect Y/area 1.0995e-06 (aspect X/Y 1.01)  rect/level 0.9613  level gain 4.0%  area saved at equal yield 7.1%
+  M2 S=10*S0: level Y/area 3.7819e-07  best-rect Y/area 3.6347e-07 (aspect X/Y 1.01)  rect/level 0.9611  level gain 4.0%  area saved at equal yield nan%
+  M0 S=0.1*S0: level Y/area 2.1454e-08  best-rect Y/area 2.0621e-08 (aspect X/Y 1.05)  rect/level 0.9612  level gain 4.0%  area saved at equal yield nan%
+  M0 S=1*S0: level Y/area 6.0109e-09  best-rect Y/area 5.7776e-09 (aspect X/Y 1.05)  rect/level 0.9612  level gain 4.0%  area saved at equal yield 8.5%
+  M0 S=10*S0: level Y/area 1.6400e-09  best-rect Y/area 1.5765e-09 (aspect X/Y 1.04)  rect/level 0.9613  level gain 4.0%  area saved at equal yield nan%
+  M1 S=0.1*S0: level Y/area 8.4812e-06  best-rect Y/area 8.1779e-06 (aspect X/Y 1.05)  rect/level 0.9642  level gain 3.7%  area saved at equal yield nan%
+  M1 S=1*S0: level Y/area 3.4493e-06  best-rect Y/area 3.3244e-06 (aspect X/Y 1.05)  rect/level 0.9638  level gain 3.8%  area saved at equal yield 5.9%
+  M1 S=10*S0: level Y/area 1.3737e-06  best-rect Y/area 1.3235e-06 (aspect X/Y 1.04)  rect/level 0.9635  level gain 3.8%  area saved at equal yield nan%
+
+real	0m33.671s
+user	0m24.120s
+sys	0m9.546s

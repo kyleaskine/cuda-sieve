@@ -1,0 +1,6 @@
+T0c120_18 done in 24.6 s
+T0c120_19 done in 26.2 s
+T0c120_20 done in 24.9 s
+T0c120_21 done in 25.1 s
+T0c120_22 done in 25.6 s
+T0c120_23 done in 24.4 s

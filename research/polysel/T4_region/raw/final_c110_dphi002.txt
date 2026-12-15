@@ -1,0 +1,5 @@
+  M2 calibration: plain-region area S0 = 5.791e+12 gives 1.00e+07 relations (0.608 x integral of D, best rectangle)
+  M2 S=0.1*S0: level Y/area 9.5375e-06  best-rect Y/area 9.1823e-06 (aspect X/Y 0.899)  rect/level 0.9628  level gain 3.9%  area saved at equal yield nan%
+  M2 S=1*S0: level Y/area 2.9508e-06  best-rect Y/area 2.8408e-06 (aspect X/Y 0.907)  rect/level 0.9627  level gain 3.9%  area saved at equal yield 7.5%
+  M2 S=10*S0: level Y/area 8.7363e-07  best-rect Y/area 8.4113e-07 (aspect X/Y 0.912)  rect/level 0.9628  level gain 3.9%  area saved at equal yield nan%
+real	1m7.873s

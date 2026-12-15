@@ -1,0 +1,102 @@
+
+##### sizes [100, 110], 48 composites
+pred  regret spu (SE)   regret uniq (SE)  paired d spu pts (SE) [t]   b/=/w      paired d uniq pts (SE) [t]  b/=/w      tau (SE)       
+P1     1.71 (0.42)      2.36 (0.52)      +0.00 (0.00) [ +nan]       0/48/ 0    +0.00 (0.00) [ +nan]       0/48/ 0   0.664 (0.014)
+P2     1.07 (0.35)      1.34 (0.38)      -0.64 (0.42) [-1.52]      13/30/ 5    -1.02 (0.44) [-2.28]      14/30/ 4   0.755 (0.011)
+P3     1.25 (0.38)      1.19 (0.36)      -0.46 (0.38) [-1.21]      13/29/ 6    -1.17 (0.46) [-2.54]      15/29/ 4   0.750 (0.011)
+P4     0.81 (0.28)      1.17 (0.33)      -0.90 (0.48) [-1.88]      15/26/ 7    -1.19 (0.52) [-2.30]      17/26/ 5   0.780 (0.012)
+P5     1.15 (0.37)      1.53 (0.44)      -0.56 (0.43) [-1.31]      12/30/ 6    -0.83 (0.41) [-2.01]      14/30/ 4   0.755 (0.011)
+P8     1.49 (0.39)      1.61 (0.46)      -0.22 (0.24) [-0.92]       4/41/ 3    -0.75 (0.34) [-2.23]       6/41/ 1   0.664 (0.013)
+P9a    0.90 (0.30)      1.25 (0.36)      -0.81 (0.49) [-1.65]      13/29/ 6    -1.11 (0.49) [-2.27]      15/29/ 4   0.755 (0.011)
+P9b    1.03 (0.34)      1.20 (0.38)      -0.67 (0.42) [-1.60]      14/28/ 6    -1.16 (0.45) [-2.57]      16/28/ 4   0.752 (0.011)
+P6     8.09 (0.94)     12.12 (1.28)      +6.38 (0.98) [+6.51]       3/14/31    +9.76 (1.45) [+6.75]       3/14/31   0.306 (0.021)
+P7    14.89 (2.35)     15.42 (2.63)     +13.18 (2.41) [+5.46]       4/ 6/38   +13.06 (2.68) [+4.87]       8/ 6/34   0.181 (0.023)
+per size paired d vs P1, spu | unique, mean (SE):
+  P2   c100 -0.98 (0.52) | -1.33 (0.70)   c110 -0.29 (0.66) | -0.70 (0.56)
+  P3   c100 -0.98 (0.52) | -1.33 (0.70)   c110 +0.06 (0.54) | -1.01 (0.62)
+  P4   c100 -1.03 (0.82) | -1.18 (0.94)   c110 -0.78 (0.52) | -1.21 (0.46)
+  P5   c100 -0.82 (0.51) | -0.97 (0.62)   c110 -0.30 (0.70) | -0.69 (0.55)
+  P8   c100 -0.34 (0.36) | -1.07 (0.60)   c110 -0.10 (0.31) | -0.43 (0.31)
+decision (gain = P1 regret - P regret, z = gain/SE; better = gain >= 2 and z >= 2; no better = no P2-P8 gain >= 1):
+  sec/urel P2  gain +0.64 pts z +1.52 better False >=1pt False
+  sec/urel P3  gain +0.46 pts z +1.21 better False >=1pt False
+  sec/urel P4  gain +0.90 pts z +1.88 better False >=1pt False
+  sec/urel P5  gain +0.56 pts z +1.31 better False >=1pt False
+  sec/urel P6  gain -6.38 pts z -6.51 better False >=1pt False
+  sec/urel P7  gain -13.18 pts z -5.46 better False >=1pt False
+  sec/urel P8  gain +0.22 pts z +0.92 better False >=1pt False
+  -> sec/urel: no better
+  unique   P2  gain +1.02 pts z +2.28 better False >=1pt True
+  unique   P3  gain +1.17 pts z +2.54 better False >=1pt True
+  unique   P4  gain +1.19 pts z +2.30 better False >=1pt True
+  unique   P5  gain +0.83 pts z +2.01 better False >=1pt False
+  unique   P6  gain -9.76 pts z -6.75 better False >=1pt False
+  unique   P7  gain -13.06 pts z -4.87 better False >=1pt False
+  unique   P8  gain +0.75 pts z +2.23 better False >=1pt False
+  -> unique: inconclusive
+
+##### sizes [100, 110, 120], 72 composites
+pred  regret spu (SE)   regret uniq (SE)  paired d spu pts (SE) [t]   b/=/w      paired d uniq pts (SE) [t]  b/=/w      tau (SE)       
+P1     1.43 (0.32)      2.09 (0.42)      +0.00 (0.00) [ +nan]       0/72/ 0    +0.00 (0.00) [ +nan]       0/72/ 0   0.686 (0.012)
+P2     0.92 (0.25)      1.18 (0.27)      -0.51 (0.34) [-1.53]      16/47/ 9    -0.92 (0.39) [-2.33]      17/47/ 8   0.768 (0.009)
+P3     1.01 (0.27)      1.05 (0.26)      -0.42 (0.31) [-1.33]      16/47/ 9    -1.05 (0.40) [-2.62]      18/47/ 7   0.766 (0.009)
+P4     0.71 (0.20)      0.98 (0.24)      -0.72 (0.37) [-1.94]      20/40/12    -1.11 (0.43) [-2.58]      23/40/ 9   0.799 (0.010)
+P5     0.94 (0.26)      1.24 (0.31)      -0.49 (0.34) [-1.46]      15/48/ 9    -0.85 (0.37) [-2.30]      17/48/ 7   0.770 (0.008)
+P8     1.33 (0.30)      1.53 (0.34)      -0.10 (0.24) [-0.42]       5/62/ 5    -0.56 (0.33) [-1.67]       7/62/ 3   0.690 (0.011)
+P9a    0.77 (0.22)      1.05 (0.25)      -0.66 (0.37) [-1.76]      16/47/ 9    -1.04 (0.41) [-2.54]      18/47/ 7   0.769 (0.008)
+P9b    0.89 (0.25)      1.08 (0.26)      -0.54 (0.34) [-1.60]      17/45/10    -1.01 (0.40) [-2.55]      19/45/ 8   0.765 (0.009)
+P6     7.99 (0.74)     11.23 (1.00)      +6.56 (0.77) [+8.50]       4/17/51    +9.14 (1.11) [+8.20]       5/17/50   0.329 (0.020)
+P7    18.05 (2.97)     18.49 (3.15)     +16.62 (3.02) [+5.50]       6/ 6/60   +16.39 (3.21) [+5.10]      11/ 6/55   0.155 (0.021)
+per size paired d vs P1, spu | unique, mean (SE):
+  P2   c100 -0.98 (0.52) | -1.33 (0.70)   c110 -0.29 (0.66) | -0.70 (0.56)   c120 -0.27 (0.57) | -0.72 (0.79)
+  P3   c100 -0.98 (0.52) | -1.33 (0.70)   c110 +0.06 (0.54) | -1.01 (0.62)   c120 -0.33 (0.56) | -0.80 (0.78)
+  P4   c100 -1.03 (0.82) | -1.18 (0.94)   c110 -0.78 (0.52) | -1.21 (0.46)   c120 -0.36 (0.58) | -0.95 (0.79)
+  P5   c100 -0.82 (0.51) | -0.97 (0.62)   c110 -0.30 (0.70) | -0.69 (0.55)   c120 -0.36 (0.56) | -0.89 (0.76)
+  P8   c100 -0.34 (0.36) | -1.07 (0.60)   c110 -0.10 (0.31) | -0.43 (0.31)   c120 +0.13 (0.57) | -0.18 (0.75)
+decision (gain = P1 regret - P regret, z = gain/SE; better = gain >= 2 and z >= 2; no better = no P2-P8 gain >= 1):
+  sec/urel P2  gain +0.51 pts z +1.53 better False >=1pt False
+  sec/urel P3  gain +0.42 pts z +1.33 better False >=1pt False
+  sec/urel P4  gain +0.72 pts z +1.94 better False >=1pt False
+  sec/urel P5  gain +0.49 pts z +1.46 better False >=1pt False
+  sec/urel P6  gain -6.56 pts z -8.50 better False >=1pt False
+  sec/urel P7  gain -16.62 pts z -5.50 better False >=1pt False
+  sec/urel P8  gain +0.10 pts z +0.42 better False >=1pt False
+  -> sec/urel: no better
+  unique   P2  gain +0.92 pts z +2.33 better False >=1pt False
+  unique   P3  gain +1.05 pts z +2.62 better False >=1pt True
+  unique   P4  gain +1.11 pts z +2.58 better False >=1pt True
+  unique   P5  gain +0.85 pts z +2.30 better False >=1pt False
+  unique   P6  gain -9.14 pts z -8.20 better False >=1pt False
+  unique   P7  gain -16.39 pts z -5.10 better False >=1pt False
+  unique   P8  gain +0.56 pts z +1.67 better False >=1pt False
+  -> unique: inconclusive
+
+##### sizes [120], 24 composites
+pred  regret spu (SE)   regret uniq (SE)  paired d spu pts (SE) [t]   b/=/w      paired d uniq pts (SE) [t]  b/=/w      tau (SE)       
+P1     0.88 (0.47)      1.56 (0.71)      +0.00 (0.00) [ +nan]       0/24/ 0    +0.00 (0.00) [ +nan]       0/24/ 0   0.730 (0.019)
+P2     0.61 (0.28)      0.84 (0.25)      -0.27 (0.57) [-0.47]       3/17/ 4    -0.72 (0.79) [-0.91]       3/17/ 4   0.795 (0.013)
+P3     0.55 (0.28)      0.76 (0.24)      -0.33 (0.56) [-0.59]       3/18/ 3    -0.80 (0.78) [-1.03]       3/18/ 3   0.798 (0.016)
+P4     0.51 (0.27)      0.61 (0.24)      -0.36 (0.58) [-0.63]       5/14/ 5    -0.95 (0.79) [-1.20]       6/14/ 4   0.839 (0.011)
+P5     0.52 (0.28)      0.67 (0.20)      -0.36 (0.56) [-0.65]       3/18/ 3    -0.89 (0.76) [-1.18]       3/18/ 3   0.800 (0.011)
+P8     1.00 (0.44)      1.38 (0.46)      +0.13 (0.57) [+0.22]       1/21/ 2    -0.18 (0.75) [-0.23]       1/21/ 2   0.743 (0.016)
+P9a    0.52 (0.28)      0.67 (0.20)      -0.36 (0.56) [-0.65]       3/18/ 3    -0.89 (0.76) [-1.18]       3/18/ 3   0.798 (0.011)
+P9b    0.61 (0.28)      0.84 (0.25)      -0.27 (0.57) [-0.47]       3/17/ 4    -0.72 (0.79) [-0.91]       3/17/ 4   0.793 (0.013)
+P6     7.79 (1.18)      9.44 (1.55)      +6.92 (1.26) [+5.51]       1/ 3/20    +7.88 (1.68) [+4.68]       2/ 3/19   0.377 (0.039)
+P7    24.38 (7.52)     24.62 (7.81)     +23.51 (7.60) [+3.09]       2/ 0/22   +23.06 (7.96) [+2.90]       3/ 0/21   0.102 (0.039)
+decision (gain = P1 regret - P regret, z = gain/SE; better = gain >= 2 and z >= 2; no better = no P2-P8 gain >= 1):
+  sec/urel P2  gain +0.27 pts z +0.47 better False >=1pt False
+  sec/urel P3  gain +0.33 pts z +0.59 better False >=1pt False
+  sec/urel P4  gain +0.36 pts z +0.63 better False >=1pt False
+  sec/urel P5  gain +0.36 pts z +0.65 better False >=1pt False
+  sec/urel P6  gain -6.92 pts z -5.51 better False >=1pt False
+  sec/urel P7  gain -23.51 pts z -3.09 better False >=1pt False
+  sec/urel P8  gain -0.13 pts z -0.22 better False >=1pt False
+  -> sec/urel: no better
+  unique   P2  gain +0.72 pts z +0.91 better False >=1pt False
+  unique   P3  gain +0.80 pts z +1.03 better False >=1pt False
+  unique   P4  gain +0.95 pts z +1.20 better False >=1pt False
+  unique   P5  gain +0.89 pts z +1.18 better False >=1pt False
+  unique   P6  gain -7.88 pts z -4.68 better False >=1pt False
+  unique   P7  gain -23.06 pts z -2.90 better False >=1pt False
+  unique   P8  gain +0.18 pts z +0.23 better False >=1pt False
+  -> unique: no better

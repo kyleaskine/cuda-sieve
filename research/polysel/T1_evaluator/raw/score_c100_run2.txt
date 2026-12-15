@@ -1,0 +1,10 @@
+T0c100_14 done in 34.9 s
+T0c100_15 done in 33.3 s
+T0c100_16 done in 32.3 s
+T0c100_17 done in 31.8 s
+T0c100_18 done in 32.5 s
+T0c100_19 done in 32.4 s
+T0c100_20 done in 32.4 s
+T0c100_21 done in 32.2 s
+T0c100_22 done in 32.5 s
+T0c100_23 done in 32.1 s

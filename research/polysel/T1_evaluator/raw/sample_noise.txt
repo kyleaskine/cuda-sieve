@@ -1,0 +1,33 @@
+passes parsed for 480 runs
+sd over candidates of log(s_pass0 / spu_full), mean over composites: 2.41% (SE 0.45)
+sd of log(s_rest / spu_full): 2.65% (SE 0.41)
+sd of log(s_pass0 / s_rest): 1.78% (SE 0.12)
+Kendall tau pass0 sample vs full spu over the 20 measured: 0.877 (SE 0.015); rest vs full: 0.852 (SE 0.017); pass0 vs rest: 0.896 (SE 0.010)
+for scale: sd of log spu over the 20 measured candidates, mean over composites: 11.95% (SE 0.96)
+sd of log spu over the top 15 by E: 5.83% (SE 0.37)
+
+sample sieving with the pass-0 / pass-1 half-band sample as the measurement (regret on full-band spu, percent, mean (SE)); zero = composites with regret 0
+pred   k   sample = pass 0 (53%)  sample = rest         
+P1     1   1.54 (0.49) zero 13    1.54 (0.49) zero 13   
+P1     2   0.56 (0.31) zero 20    0.47 (0.30) zero 20   
+P1     3   0.72 (0.32) zero 18    0.47 (0.30) zero 20   
+P1     5   0.88 (0.51) zero 19    0.85 (0.50) zero 19   
+P1     20  0.94 (0.51) zero 17    0.85 (0.50) zero 19   
+P2     1   1.25 (0.49) zero 16    1.25 (0.49) zero 16   
+P2     2   0.81 (0.35) zero 17    0.86 (0.41) zero 18   
+P2     3   0.58 (0.31) zero 18    0.59 (0.40) zero 21   
+P2     5   0.60 (0.30) zero 17    0.42 (0.28) zero 20   
+P2     20  0.94 (0.51) zero 17    0.85 (0.50) zero 19   
+P4     1   0.76 (0.35) zero 18    0.76 (0.35) zero 18   
+P4     2   0.91 (0.51) zero 18    0.71 (0.51) zero 22   
+P4     3   0.91 (0.51) zero 18    0.79 (0.51) zero 20   
+P4     5   0.91 (0.51) zero 18    0.85 (0.50) zero 19   
+P4     20  0.94 (0.51) zero 17    0.85 (0.50) zero 19   
+P5     1   1.24 (0.51) zero 16    1.24 (0.51) zero 16   
+P5     2   0.72 (0.34) zero 17    0.99 (0.47) zero 18   
+P5     3   0.69 (0.33) zero 17    0.88 (0.42) zero 18   
+P5     5   0.58 (0.31) zero 18    0.42 (0.28) zero 20   
+P5     20  0.94 (0.51) zero 17    0.85 (0.50) zero 19   
+
+sum of the two pass sieve seconds / bench driver wall: mean 0.942 min 0.684 max 0.969 (rest = setup, factor-base build, teardown)
+pass-0 share of the sieve seconds: mean 0.566; pass-0 share of the (q,root) pairs: mean 0.532 min 0.486 max 1.000; passes: {1: 7, 2: 173, 3: 300}

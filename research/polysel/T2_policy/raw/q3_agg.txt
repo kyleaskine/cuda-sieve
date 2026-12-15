@@ -1,0 +1,151 @@
+gamma used for net job seconds: 0.940 ; S0 = 109.2 s ; job = 284.8 s ; mean baseline cost B0 = 33.41 s (stage 1+size 24.72 + 12 ropt); baseline sanity: Y12 == Ybase: True
+stage-1 model per composite: files F 14.8, w_wu 5.45 s, c_start 2.94 s, c2 0.724 s per ropt
+sanity: config rounds=4 k=12 net saving 0.0000 s, dY 0.00000
+
+================ (b) fixed cascade ================
+ -- restricted to rounds=4 (f = 15/15 of the work-unit files)
+  in-sample best net: rounds=4 k=2               net saving 3.96 +- 1.06 s (1.39% of job), search cost saved 7.24 s, dlnE -0.0305, mean #ropt 2.0, imputed share 0.000
+  LOCO (net criterion): held-out net saving 3.96 +- 1.06 s = 1.39% of job [95% CI 0.65%, 2.06%], held-out dlnE -0.0305, cost saved 7.24 s ; most chosen: rounds=4 k=2
+  LOCO (strict equal E: mean dlnE >= 0 on the 23, then min cost): held-out cost saving 0.00 +- 0.00 s = 0.00% of job [95% CI 0.00%, 0.00%]; held-out dlnE +0.0000 ; net-with-E 0.00 s (0.00%); chosen rounds=4 k=12
+  in-sample strict equal-E cheapest: rounds=4 k=12              cost saved 0.00 s (0.00%), dlnE +0.0000
+ -- restricted to rounds=1 (f = 4/15 of the work-unit files)
+  in-sample best net: rounds=1 k=3               net saving 16.31 +- 0.67 s (5.73% of job), search cost saved 22.85 s, dlnE -0.0604, mean #ropt 3.0, imputed share 0.000
+  LOCO (net criterion): held-out net saving 16.31 +- 0.67 s = 5.73% of job [95% CI 5.25%, 6.17%], held-out dlnE -0.0604, cost saved 22.85 s ; most chosen: rounds=1 k=3
+  strict equal E: INFEASIBLE (no configuration of this family reaches the baseline mean E)
+ -- restricted to rounds=2 (f = 8/15 of the work-unit files)
+  in-sample best net: rounds=2 k=3               net saving 13.09 +- 0.69 s (4.60% of job), search cost saved 17.41 s, dlnE -0.0403, mean #ropt 3.0, imputed share 0.000
+  LOCO (net criterion): held-out net saving 13.09 +- 0.69 s = 4.60% of job [95% CI 4.10%, 5.02%], held-out dlnE -0.0403, cost saved 17.41 s ; most chosen: rounds=2 k=3
+  strict equal E: INFEASIBLE (no configuration of this family reaches the baseline mean E)
+ -- restricted to rounds=3 (f = 12/15 of the work-unit files)
+  in-sample best net: rounds=3 k=3               net saving 8.75 +- 0.82 s (3.07% of job), search cost saved 11.96 s, dlnE -0.0301, mean #ropt 3.0, imputed share 0.000
+  LOCO (net criterion): held-out net saving 8.34 +- 0.87 s = 2.93% of job [95% CI 2.34%, 3.47%], held-out dlnE -0.0341, cost saved 11.99 s ; most chosen: rounds=3 k=3
+  LOCO (strict equal E: mean dlnE >= 0 on the 23, then min cost): held-out cost saving -9.78 +- 0.77 s = -3.43% of job [95% CI -3.99%, -2.97%]; held-out dlnE +0.0013 ; net-with-E -9.68 s (-3.40%); chosen rounds=3 k=32
+  in-sample strict equal-E cheapest: rounds=3 k=32              cost saved -9.03 s (-3.17%), dlnE +0.0013
+ -- all rounds (the f<1 direction is the SECONDARY question)
+  in-sample best net: rounds=1 k=3               net saving 16.31 +- 0.67 s (5.73% of job), search cost saved 22.85 s, dlnE -0.0604, mean #ropt 3.0, imputed share 0.000
+  LOCO (net criterion): held-out net saving 16.31 +- 0.67 s = 5.73% of job [95% CI 5.24%, 6.14%], held-out dlnE -0.0604, cost saved 22.85 s ; most chosen: rounds=1 k=3
+  LOCO (strict equal E: mean dlnE >= 0 on the 23, then min cost): held-out cost saving 0.00 +- 0.00 s = 0.00% of job [95% CI 0.00%, 0.00%]; held-out dlnE +0.0000 ; net-with-E 0.00 s (0.00%); chosen rounds=4 k=12
+  in-sample strict equal-E cheapest: rounds=4 k=12              cost saved 0.00 s (0.00%), dlnE +0.0000
+================ (c) online Weitzman sorted-stop ================
+ -- c1 rounds=4
+  in-sample best net: rounds=4 m=0.75            net saving 5.09 +- 0.85 s (1.79% of job), search cost saved 7.11 s, dlnE -0.0189, mean #ropt 2.2, imputed share 0.000
+  LOCO (net criterion): held-out net saving 4.65 +- 0.99 s = 1.63% of job [95% CI 0.89%, 2.25%], held-out dlnE -0.0237, cost saved 7.18 s ; most chosen: rounds=4 m=0.75
+  LOCO (strict equal E: mean dlnE >= 0 on the 23, then min cost): held-out cost saving 2.52 +- 0.99 s = 0.89% of job [95% CI 0.20%, 1.50%]; held-out dlnE -0.0020 ; net-with-E 2.30 s (0.81%); chosen rounds=4 m=12.00
+  in-sample strict equal-E cheapest: rounds=4 m=12.00           cost saved 2.68 s (0.94%), dlnE +0.0004
+ -- c1 rounds=3
+  in-sample best net: rounds=3 m=0.75            net saving 9.87 +- 0.78 s (3.47% of job), search cost saved 12.56 s, dlnE -0.0253, mean #ropt 2.2, imputed share 0.000
+  LOCO (net criterion): held-out net saving 9.87 +- 0.78 s = 3.47% of job [95% CI 2.92%, 3.95%], held-out dlnE -0.0253, cost saved 12.56 s ; most chosen: rounds=3 m=0.75
+  LOCO (strict equal E: mean dlnE >= 0 on the 23, then min cost): held-out cost saving 4.00 +- 1.79 s = 1.40% of job [95% CI 0.12%, 2.51%]; held-out dlnE +0.0013 ; net-with-E 4.09 s (1.44%); chosen rounds=3 m=20.00
+  in-sample strict equal-E cheapest: rounds=3 m=20.00           cost saved 4.76 s (1.67%), dlnE +0.0012
+ -- c1 rounds=2
+  in-sample best net: rounds=2 m=0.75            net saving 14.02 +- 0.67 s (4.92% of job), search cost saved 17.99 s, dlnE -0.0373, mean #ropt 2.2, imputed share 0.000
+  LOCO (net criterion): held-out net saving 13.87 +- 0.66 s = 4.87% of job [95% CI 4.40%, 5.27%], held-out dlnE -0.0368, cost saved 17.79 s ; most chosen: rounds=2 m=0.75
+  strict equal E: INFEASIBLE (no configuration of this family reaches the baseline mean E)
+ -- c1, all rounds
+  in-sample best net: rounds=1 m=1.00            net saving 17.11 +- 0.66 s (6.01% of job), search cost saved 23.11 s, dlnE -0.0558, mean #ropt 2.7, imputed share 0.002
+  LOCO (net criterion): held-out net saving 17.03 +- 0.66 s = 5.98% of job [95% CI 5.52%, 6.39%], held-out dlnE -0.0569, cost saved 23.14 s ; most chosen: rounds=1 m=1.00
+  LOCO (strict equal E: mean dlnE >= 0 on the 23, then min cost): held-out cost saving 4.63 +- 1.28 s = 1.63% of job [95% CI 0.75%, 2.51%]; held-out dlnE -0.0034 ; net-with-E 4.27 s (1.50%); chosen rounds=3 m=20.00
+  in-sample strict equal-E cheapest: rounds=3 m=20.00           cost saved 4.76 s (1.67%), dlnE +0.0012
+ -- c2 rounds=4
+  in-sample best net: rounds=4 m=0.75            net saving 5.08 +- 0.87 s (1.78% of job), search cost saved 7.16 s, dlnE -0.0196, mean #ropt 2.1, imputed share 0.000
+  LOCO (net criterion): held-out net saving 4.50 +- 1.00 s = 1.58% of job [95% CI 0.89%, 2.20%], held-out dlnE -0.0244, cost saved 7.11 s ; most chosen: rounds=4 m=0.75
+  LOCO (strict equal E: mean dlnE >= 0 on the 23, then min cost): held-out cost saving 2.79 +- 0.91 s = 0.98% of job [95% CI 0.37%, 1.56%]; held-out dlnE -0.0011 ; net-with-E 2.67 s (0.94%); chosen rounds=4 m=12.00
+  in-sample strict equal-E cheapest: rounds=4 m=12.00           cost saved 2.74 s (0.96%), dlnE +0.0004
+ -- c2 rounds=3
+  in-sample best net: rounds=3 m=0.75            net saving 9.86 +- 0.79 s (3.46% of job), search cost saved 12.59 s, dlnE -0.0257, mean #ropt 2.2, imputed share 0.000
+  LOCO (net criterion): held-out net saving 9.86 +- 0.79 s = 3.46% of job [95% CI 2.88%, 3.94%], held-out dlnE -0.0257, cost saved 12.59 s ; most chosen: rounds=3 m=0.75
+  LOCO (strict equal E: mean dlnE >= 0 on the 23, then min cost): held-out cost saving 0.07 +- 2.58 s = 0.02% of job [95% CI -1.86%, 1.65%]; held-out dlnE +0.0020 ; net-with-E 0.24 s (0.08%); chosen rounds=3 m=40.00
+  in-sample strict equal-E cheapest: rounds=3 m=40.00           cost saved -0.83 s (-0.29%), dlnE +0.0024
+ -- c2 rounds=2
+  in-sample best net: rounds=2 m=1.00            net saving 14.01 +- 0.65 s (4.92% of job), search cost saved 17.85 s, dlnE -0.0360, mean #ropt 2.4, imputed share 0.000
+  LOCO (net criterion): held-out net saving 13.79 +- 0.65 s = 4.84% of job [95% CI 4.36%, 5.24%], held-out dlnE -0.0361, cost saved 17.64 s ; most chosen: rounds=2 m=1.00
+  strict equal E: INFEASIBLE (no configuration of this family reaches the baseline mean E)
+ -- c2, all rounds
+  in-sample best net: rounds=1 m=1.00            net saving 17.13 +- 0.66 s (6.02% of job), search cost saved 23.16 s, dlnE -0.0560, mean #ropt 2.6, imputed share 0.001
+  LOCO (net criterion): held-out net saving 17.09 +- 0.65 s = 6.00% of job [95% CI 5.55%, 6.40%], held-out dlnE -0.0566, cost saved 23.17 s ; most chosen: rounds=1 m=1.00
+  LOCO (strict equal E: mean dlnE >= 0 on the 23, then min cost): held-out cost saving 4.26 +- 1.16 s = 1.50% of job [95% CI 0.69%, 2.30%]; held-out dlnE -0.0033 ; net-with-E 3.90 s (1.37%); chosen rounds=4 m=12.00
+  in-sample strict equal-E cheapest: rounds=4 m=12.00           cost saved 2.74 s (0.96%), dlnE +0.0004
+
+---- table (b) at f=1 (rounds=4): k, cost saved vs B0, dlnE, net, P(imputed) ----
+  k= 1: search cost 25.4 s (saves +7.96), dlnE -0.0596, net saving +1.50 +- 1.36 s = +0.53% job, imputed 0.000
+  k= 2: search cost 26.2 s (saves +7.24), dlnE -0.0305, net saving +3.96 +- 1.06 s = +1.39% job, imputed 0.000
+  k= 3: search cost 26.9 s (saves +6.51), dlnE -0.0245, net saving +3.90 +- 0.91 s = +1.37% job, imputed 0.000
+  k= 4: search cost 27.6 s (saves +5.79), dlnE -0.0210, net saving +3.56 +- 0.83 s = +1.25% job, imputed 0.000
+  k= 6: search cost 29.1 s (saves +4.34), dlnE -0.0132, net saving +2.94 +- 0.66 s = +1.03% job, imputed 0.000
+  k= 8: search cost 30.5 s (saves +2.90), dlnE -0.0110, net saving +1.73 +- 0.61 s = +0.61% job, imputed 0.000
+  k=10: search cost 32.0 s (saves +1.45), dlnE -0.0039, net saving +1.04 +- 0.30 s = +0.36% job, imputed 0.000
+  k=12: search cost 33.4 s (saves +0.00), dlnE +0.0000, net saving +0.00 +- 0.00 s = +0.00% job, imputed 0.000
+  k=14: search cost 34.9 s (saves -1.45), dlnE +0.0000, net saving -1.45 +- 0.02 s = -0.51% job, imputed 0.000
+  k=16: search cost 36.3 s (saves -2.90), dlnE +0.0021, net saving -2.69 +- 0.23 s = -0.94% job, imputed 0.000
+  k=20: search cost 39.2 s (saves -5.79), dlnE +0.0059, net saving -5.20 +- 0.35 s = -1.83% job, imputed 0.000
+  k=24: search cost 42.1 s (saves -8.69), dlnE +0.0059, net saving -8.09 +- 0.36 s = -2.84% job, imputed 0.000
+  k=32: search cost 47.9 s (saves -14.48), dlnE +0.0059, net saving -13.88 +- 0.41 s = -4.88% job, imputed 0.000
+  k=48: search cost 59.5 s (saves -26.06), dlnE +0.0092, net saving -25.13 +- 0.57 s = -8.83% job, imputed 0.000
+  k=60: search cost 68.2 s (saves -34.74), dlnE +0.0092, net saving -33.82 +- 0.68 s = -11.88% job, imputed 0.000
+---- table (b) at k=12, vs search effort (rounds of 4 work units) ----
+  rounds=1: search cost 17.1 s (saves +16.34), dlnE -0.0413, net saving +11.89 +- 0.61 s = +4.18% job, imputed 0.017, composites with net<0: 0
+  rounds=2: search cost 22.5 s (saves +10.89), dlnE -0.0169, net saving +9.08 +- 0.41 s = +3.19% job, imputed 0.000, composites with net<0: 0
+  rounds=3: search cost 28.0 s (saves +5.45), dlnE -0.0057, net saving +4.84 +- 0.16 s = +1.70% job, imputed 0.000, composites with net<0: 0
+  rounds=4: search cost 33.4 s (saves +0.00), dlnE +0.0000, net saving +0.00 +- 0.00 s = +0.00% job, imputed 0.000, composites with net<0: 0
+
+---- expected best E at equal total search cost (in-sample best config per family under each budget; dlnE vs B0 mean +- se) ----
+  budget<= 5 s: b: n/a ; c1: n/a ; c2: n/a ; 
+  budget<=10 s: b: -0.0714+-0.0061 (rounds=1 k=2, cost 9.8) ; c1: -0.0617+-0.0049 (rounds=1 m=0.50, cost 9.8) ; c2: -0.0621+-0.0049 (rounds=1 m=0.50, cost 9.8) ; 
+  budget<=15 s: b: -0.0454+-0.0054 (rounds=1 k=8, cost 14.2) ; c1: -0.0429+-0.0056 (rounds=1 m=5.00, cost 13.2) ; c2: -0.0395+-0.0056 (rounds=1 m=8.00, cost 14.7) ; 
+  budget<=20 s: b: -0.0213+-0.0031 (rounds=2 k=8, cost 19.6) ; c1: -0.0180+-0.0043 (rounds=2 m=8.00, cost 19.4) ; c2: -0.0178+-0.0043 (rounds=2 m=8.00, cost 19.2) ; 
+  budget<=25 s: b: -0.0160+-0.0041 (rounds=2 k=14, cost 24.0) ; c1: -0.0076+-0.0042 (rounds=3 m=8.00, cost 24.3) ; c2: -0.0066+-0.0036 (rounds=3 m=8.00, cost 24.2) ; 
+  budget<=34 s: b: +0.0000+-0.0000 (rounds=4 k=12, cost 33.4) ; c1: +0.0072+-0.0046 (rounds=4 m=20.00, cost 33.8) ; c2: +0.0044+-0.0037 (rounds=4 m=20.00, cost 33.8) ; 
+  (a) all-ropt at f=1: best lnE of the completed pool - B0 = +0.0123 (imputed almost entirely), cost = stage-1 24.7 + 3630 x 0.72 s = 2652 s
+
+---- (c) at its own frontier: mean cost and dlnE per m (rounds=4), and the cost at which each reaches the baseline E (linear interpolation) ----
+ c1: m=0.03: cost 25.4 dlnE -0.0596 ropt 1.0 | m=0.1: cost 25.5 dlnE -0.0508 ropt 1.1 | m=0.2: cost 25.6 dlnE -0.0326 ropt 1.2 | m=0.35: cost 25.8 dlnE -0.0278 ropt 1.5 | m=0.5: cost 26.0 dlnE -0.0278 ropt 1.7 | m=0.75: cost 26.3 dlnE -0.0189 ropt 2.2 | m=1: cost 26.5 dlnE -0.0189 ropt 2.4 | m=1.5: cost 26.7 dlnE -0.0182 ropt 2.8 | m=2: cost 27.1 dlnE -0.0129 ropt 3.4 | m=3: cost 27.7 dlnE -0.0105 ropt 4.2 | m=5: cost 29.0 dlnE -0.0073 ropt 6.0 | m=8: cost 29.6 dlnE -0.0035 ropt 6.8 | m=12: cost 30.7 dlnE +0.0004 ropt 8.3 | m=20: cost 33.8 dlnE +0.0072 ropt 12.5 | m=40: cost 39.2 dlnE +0.0075 ropt 19.6 | m=100: cost 52.7 dlnE +0.0091 ropt 38.1
+   c1 reaches dlnE=0 at cost 30.6 s (B0 costs 33.4 s): saving at equal E = 2.81 s = 0.99% of job
+   at cost 33.8 (m=20): dlnE +0.0072 vs B0 0 at the same cost
+ c2: m=0.03: cost 25.4 dlnE -0.0596 ropt 1.0 | m=0.1: cost 25.5 dlnE -0.0508 ropt 1.1 | m=0.2: cost 25.6 dlnE -0.0326 ropt 1.2 | m=0.35: cost 25.8 dlnE -0.0278 ropt 1.5 | m=0.5: cost 25.9 dlnE -0.0278 ropt 1.7 | m=0.75: cost 26.2 dlnE -0.0196 ropt 2.1 | m=1: cost 26.4 dlnE -0.0189 ropt 2.4 | m=1.5: cost 26.7 dlnE -0.0182 ropt 2.8 | m=2: cost 27.1 dlnE -0.0130 ropt 3.3 | m=3: cost 27.7 dlnE -0.0105 ropt 4.2 | m=5: cost 28.8 dlnE -0.0094 ropt 5.7 | m=8: cost 29.6 dlnE -0.0011 ropt 6.8 | m=12: cost 30.7 dlnE +0.0004 ropt 8.2 | m=20: cost 33.8 dlnE +0.0044 ropt 12.4 | m=40: cost 39.2 dlnE +0.0083 ropt 19.5 | m=100: cost 53.5 dlnE +0.0093 ropt 38.7
+   c2 reaches dlnE=0 at cost 30.4 s (B0 costs 33.4 s): saving at equal E = 3.04 s = 1.07% of job
+   at cost 33.8 (m=20): dlnE +0.0044 vs B0 0 at the same cost
+
+================ (d) successive halving on the k0 best-E of the driver 12 (arms with measured yield share in brackets) ================
+ -- sigma_q=0.2 setup=0 s per arm
+   k0= 2 [meas 1.00, oracle gross 1.10 s]: T=0.5: gross 0.86 net 0.36 (0.13%) netL 0.61 | T=1: gross 0.99 net -0.01 (-0.00%) netL 0.49 | T=2: gross 1.05 net -0.95 (-0.33%) netL 0.05 | T=4: gross 1.07 net -2.93 (-1.03%) netL -0.93 | T=8: gross 1.08 net -6.92 (-2.43%) netL -2.92 | T=16: gross 1.09 net -14.91 (-5.24%) netL -6.91
+   k0= 3 [meas 1.00, oracle gross 1.22 s]: T=0.5: gross 0.74 net 0.24 (0.09%) netL 0.45 | T=1: gross 0.99 net -0.01 (-0.00%) netL 0.40 | T=2: gross 1.11 net -0.89 (-0.31%) netL -0.06 | T=4: gross 1.18 net -2.82 (-0.99%) netL -1.15 | T=8: gross 1.20 net -6.80 (-2.39%) netL -3.46 | T=16: gross 1.21 net -14.79 (-5.19%) netL -8.12
+   k0= 4 [meas 1.00, oracle gross 1.22 s]: T=0.5: gross 0.45 net -0.05 (-0.02%) netL 0.14 | T=1: gross 0.86 net -0.14 (-0.05%) netL 0.23 | T=2: gross 1.05 net -0.95 (-0.33%) netL -0.20 | T=4: gross 1.14 net -2.86 (-1.00%) netL -1.36 | T=8: gross 1.19 net -6.81 (-2.39%) netL -3.81 | T=16: gross 1.21 net -14.79 (-5.19%) netL -8.79
+   k0= 6 [meas 0.95, oracle gross 1.23 s]: T=0.5: gross 0.13 net -0.37 (-0.13%) netL -0.20 | T=1: gross 0.70 net -0.30 (-0.11%) netL 0.03 | T=2: gross 0.97 net -1.03 (-0.36%) netL -0.36 | T=4: gross 1.11 net -2.89 (-1.01%) netL -1.55 | T=8: gross 1.17 net -6.83 (-2.40%) netL -4.16 | T=16: gross 1.21 net -14.79 (-5.20%) netL -9.46
+   k0= 8 [meas 0.80, oracle gross 1.24 s]: T=0.5: gross -0.04 net -0.54 (-0.19%) netL -0.39 | T=1: gross 0.64 net -0.36 (-0.13%) netL -0.07 | T=2: gross 0.93 net -1.07 (-0.38%) netL -0.49 | T=4: gross 1.08 net -2.92 (-1.02%) netL -1.75 | T=8: gross 1.17 net -6.83 (-2.40%) netL -4.49 | T=16: gross 1.21 net -14.79 (-5.19%) netL -10.12
+   k0=12 [meas 0.57, oracle gross 1.24 s]: T=0.5: gross -0.29 net -0.79 (-0.28%) netL -0.65 | T=1: gross 0.50 net -0.50 (-0.18%) netL -0.23 | T=2: gross 0.92 net -1.08 (-0.38%) netL -0.54 | T=4: gross 1.12 net -2.88 (-1.01%) netL -1.80 | T=8: gross 1.18 net -6.82 (-2.40%) netL -4.66 | T=16: gross 1.21 net -14.79 (-5.19%) netL -10.46
+ -- sigma_q=0.4 setup=0 s per arm
+   k0= 2 [meas 1.00, oracle gross 1.10 s]: T=0.5: gross 0.21 net -0.29 (-0.10%) netL -0.04 | T=1: gross 0.63 net -0.37 (-0.13%) netL 0.13 | T=2: gross 0.88 net -1.12 (-0.39%) netL -0.12 | T=4: gross 1.00 net -3.00 (-1.05%) netL -1.00 | T=8: gross 1.05 net -6.95 (-2.44%) netL -2.95 | T=16: gross 1.07 net -14.93 (-5.24%) netL -6.93
+   k0= 3 [meas 1.00, oracle gross 1.22 s]: T=0.5: gross -0.27 net -0.77 (-0.27%) netL -0.56 | T=1: gross 0.33 net -0.67 (-0.24%) netL -0.25 | T=2: gross 0.74 net -1.26 (-0.44%) netL -0.42 | T=4: gross 1.01 net -2.99 (-1.05%) netL -1.32 | T=8: gross 1.13 net -6.87 (-2.41%) netL -3.54 | T=16: gross 1.18 net -14.82 (-5.20%) netL -8.15
+   k0= 4 [meas 1.00, oracle gross 1.22 s]: T=0.5: gross -0.96 net -1.46 (-0.51%) netL -1.27 | T=1: gross -0.22 net -1.22 (-0.43%) netL -0.84 | T=2: gross 0.47 net -1.53 (-0.54%) netL -0.78 | T=4: gross 0.87 net -3.13 (-1.10%) netL -1.63 | T=8: gross 1.05 net -6.95 (-2.44%) netL -3.95 | T=16: gross 1.15 net -14.85 (-5.22%) netL -8.85
+   k0= 6 [meas 0.95, oracle gross 1.23 s]: T=0.5: gross -1.96 net -2.46 (-0.86%) netL -2.29 | T=1: gross -0.68 net -1.68 (-0.59%) netL -1.34 | T=2: gross 0.24 net -1.76 (-0.62%) netL -1.10 | T=4: gross 0.71 net -3.29 (-1.16%) netL -1.96 | T=8: gross 0.99 net -7.01 (-2.46%) netL -4.34 | T=16: gross 1.11 net -14.89 (-5.23%) netL -9.56
+   k0= 8 [meas 0.80, oracle gross 1.24 s]: T=0.5: gross -2.61 net -3.11 (-1.09%) netL -2.97 | T=1: gross -1.12 net -2.12 (-0.75%) netL -1.83 | T=2: gross 0.02 net -1.98 (-0.70%) netL -1.40 | T=4: gross 0.58 net -3.42 (-1.20%) netL -2.25 | T=8: gross 0.92 net -7.08 (-2.49%) netL -4.75 | T=16: gross 1.09 net -14.91 (-5.24%) netL -10.24
+   k0=12 [meas 0.57, oracle gross 1.24 s]: T=0.5: gross -3.51 net -4.01 (-1.41%) netL -3.88 | T=1: gross -1.71 net -2.71 (-0.95%) netL -2.44 | T=2: gross -0.41 net -2.41 (-0.85%) netL -1.87 | T=4: gross 0.49 net -3.51 (-1.23%) netL -2.43 | T=8: gross 0.93 net -7.07 (-2.48%) netL -4.90 | T=16: gross 1.09 net -14.91 (-5.24%) netL -10.58
+ -- sigma_q=0.8 setup=0 s per arm
+   k0= 2 [meas 1.00, oracle gross 1.10 s]: T=0.5: gross -0.64 net -1.14 (-0.40%) netL -0.89 | T=1: gross -0.30 net -1.30 (-0.46%) netL -0.80 | T=2: gross 0.23 net -1.77 (-0.62%) netL -0.77 | T=4: gross 0.64 net -3.36 (-1.18%) netL -1.36 | T=8: gross 0.89 net -7.11 (-2.50%) netL -3.11 | T=16: gross 1.00 net -15.00 (-5.27%) netL -7.00
+   k0= 3 [meas 1.00, oracle gross 1.22 s]: T=0.5: gross -1.85 net -2.35 (-0.82%) netL -2.14 | T=1: gross -1.23 net -2.23 (-0.78%) netL -1.81 | T=2: gross -0.35 net -2.35 (-0.83%) netL -1.52 | T=4: gross 0.29 net -3.71 (-1.30%) netL -2.04 | T=8: gross 0.76 net -7.24 (-2.54%) netL -3.91 | T=16: gross 1.01 net -14.99 (-5.27%) netL -8.33
+   k0= 4 [meas 1.00, oracle gross 1.22 s]: T=0.5: gross -2.92 net -3.42 (-1.20%) netL -3.23 | T=1: gross -2.03 net -3.03 (-1.06%) netL -2.65 | T=2: gross -1.14 net -3.14 (-1.10%) netL -2.39 | T=4: gross -0.14 net -4.14 (-1.45%) netL -2.64 | T=8: gross 0.50 net -7.50 (-2.63%) netL -4.50 | T=16: gross 0.89 net -15.11 (-5.30%) netL -9.11
+   k0= 6 [meas 0.95, oracle gross 1.23 s]: T=0.5: gross -4.13 net -4.63 (-1.63%) netL -4.46 | T=1: gross -3.08 net -4.08 (-1.43%) netL -3.74 | T=2: gross -1.89 net -3.89 (-1.37%) netL -3.23 | T=4: gross -0.75 net -4.75 (-1.67%) netL -3.42 | T=8: gross 0.14 net -7.86 (-2.76%) netL -5.19 | T=16: gross 0.73 net -15.27 (-5.36%) netL -9.93
+   k0= 8 [meas 0.80, oracle gross 1.24 s]: T=0.5: gross -5.39 net -5.89 (-2.07%) netL -5.75 | T=1: gross -4.22 net -5.22 (-1.83%) netL -4.92 | T=2: gross -2.58 net -4.58 (-1.61%) netL -4.00 | T=4: gross -1.07 net -5.07 (-1.78%) netL -3.90 | T=8: gross -0.03 net -8.03 (-2.82%) netL -5.70 | T=16: gross 0.59 net -15.41 (-5.41%) netL -10.74
+   k0=12 [meas 0.57, oracle gross 1.24 s]: T=0.5: gross -7.14 net -7.64 (-2.68%) netL -7.51 | T=1: gross -5.26 net -6.26 (-2.20%) netL -5.99 | T=2: gross -3.45 net -5.45 (-1.91%) netL -4.91 | T=4: gross -1.65 net -5.65 (-1.98%) netL -4.57 | T=8: gross -0.30 net -8.30 (-2.91%) netL -6.13 | T=16: gross 0.47 net -15.53 (-5.45%) netL -11.19
+ -- sigma_q=0.2 setup=1 s per arm
+   k0= 2 [meas 1.00, oracle gross 1.10 s]: T=0.5: gross -1.83 net -3.83 (-1.34%) netL -2.83 | T=1: gross -1.91 net -3.91 (-1.37%) netL -2.91 | T=2: gross -1.85 net -3.85 (-1.35%) netL -2.85 | T=4: gross 1.05 net -2.95 (-1.04%) netL -0.95 | T=8: gross 1.08 net -6.92 (-2.43%) netL -2.92 | T=16: gross 1.09 net -14.91 (-5.24%) netL -6.91
+   k0= 3 [meas 1.00, oracle gross 1.22 s]: T=0.5: gross -3.64 net -6.64 (-2.33%) netL -5.64 | T=1: gross -3.61 net -6.61 (-2.32%) netL -5.61 | T=2: gross -3.64 net -6.64 (-2.33%) netL -5.64 | T=4: gross 0.99 net -3.01 (-1.06%) netL -1.59 | T=8: gross 1.18 net -6.82 (-2.39%) netL -3.73 | T=16: gross 1.21 net -14.79 (-5.19%) netL -8.38
+   k0= 4 [meas 1.00, oracle gross 1.22 s]: T=0.5: gross -5.07 net -9.07 (-3.18%) netL -8.07 | T=1: gross -4.94 net -8.95 (-3.14%) netL -7.94 | T=2: gross -4.88 net -8.88 (-3.12%) netL -7.88 | T=4: gross -4.95 net -8.95 (-3.14%) netL -7.95 | T=8: gross 1.14 net -6.86 (-2.41%) netL -4.36 | T=16: gross 1.20 net -14.80 (-5.20%) netL -9.30
+   k0= 6 [meas 0.95, oracle gross 1.23 s]: T=0.5: gross -6.91 net -12.91 (-4.54%) netL -11.91 | T=1: gross -7.13 net -13.13 (-4.61%) netL -12.13 | T=2: gross -7.03 net -13.03 (-4.58%) netL -12.03 | T=4: gross -6.89 net -12.89 (-4.53%) netL -11.89 | T=8: gross 0.98 net -7.02 (-2.47%) netL -5.36 | T=16: gross 1.19 net -14.81 (-5.20%) netL -10.47
+   k0= 8 [meas 0.80, oracle gross 1.24 s]: T=0.5: gross -8.71 net -16.71 (-5.87%) netL -15.71 | T=1: gross -8.71 net -16.71 (-5.87%) netL -15.71 | T=2: gross -8.91 net -16.91 (-5.94%) netL -15.91 | T=4: gross -8.86 net -16.86 (-5.92%) netL -15.86 | T=8: gross -8.80 net -16.80 (-5.90%) netL -15.80 | T=16: gross 1.17 net -14.83 (-5.21%) netL -11.50
+   k0=12 [meas 0.57, oracle gross 1.24 s]: T=0.5: gross -12.66 net -24.66 (-8.66%) netL -23.66 | T=1: gross -12.86 net -24.86 (-8.73%) netL -23.86 | T=2: gross -12.57 net -24.57 (-8.63%) netL -23.57 | T=4: gross -12.66 net -24.66 (-8.66%) netL -23.66 | T=8: gross -12.56 net -24.56 (-8.62%) netL -23.56 | T=16: gross 1.10 net -14.90 (-5.23%) netL -12.81
+ -- sigma_q=0.4 setup=1 s per arm
+   k0= 2 [meas 1.00, oracle gross 1.10 s]: T=0.5: gross -1.94 net -3.94 (-1.38%) netL -2.94 | T=1: gross -1.99 net -3.99 (-1.40%) netL -2.99 | T=2: gross -1.98 net -3.98 (-1.40%) netL -2.98 | T=4: gross 0.91 net -3.09 (-1.08%) netL -1.09 | T=8: gross 1.03 net -6.97 (-2.45%) netL -2.97 | T=16: gross 1.07 net -14.93 (-5.24%) netL -6.93
+   k0= 3 [meas 1.00, oracle gross 1.22 s]: T=0.5: gross -3.90 net -6.90 (-2.42%) netL -5.90 | T=1: gross -3.89 net -6.89 (-2.42%) netL -5.89 | T=2: gross -3.83 net -6.83 (-2.40%) netL -5.83 | T=4: gross 0.34 net -3.66 (-1.28%) netL -2.24 | T=8: gross 1.04 net -6.96 (-2.44%) netL -3.87 | T=16: gross 1.17 net -14.83 (-5.21%) netL -8.42
+   k0= 4 [meas 1.00, oracle gross 1.22 s]: T=0.5: gross -5.29 net -9.29 (-3.26%) netL -8.29 | T=1: gross -5.12 net -9.12 (-3.20%) netL -8.12 | T=2: gross -5.09 net -9.09 (-3.19%) netL -8.09 | T=4: gross -5.25 net -9.25 (-3.25%) netL -8.25 | T=8: gross 0.88 net -7.12 (-2.50%) netL -4.62 | T=16: gross 1.11 net -14.89 (-5.23%) netL -9.39
+   k0= 6 [meas 0.95, oracle gross 1.23 s]: T=0.5: gross -7.39 net -13.39 (-4.70%) netL -12.39 | T=1: gross -7.35 net -13.35 (-4.69%) netL -12.35 | T=2: gross -7.31 net -13.31 (-4.67%) netL -12.31 | T=4: gross -7.42 net -13.43 (-4.71%) netL -12.43 | T=8: gross 0.16 net -7.84 (-2.75%) netL -6.17 | T=16: gross 1.04 net -14.96 (-5.25%) netL -10.63
+   k0= 8 [meas 0.80, oracle gross 1.24 s]: T=0.5: gross -9.26 net -17.26 (-6.06%) netL -16.26 | T=1: gross -9.31 net -17.31 (-6.08%) netL -16.31 | T=2: gross -9.18 net -17.18 (-6.03%) netL -16.18 | T=4: gross -9.19 net -17.19 (-6.04%) netL -16.19 | T=8: gross -9.14 net -17.14 (-6.02%) netL -16.14 | T=16: gross 0.92 net -15.08 (-5.29%) netL -11.74
+   k0=12 [meas 0.57, oracle gross 1.24 s]: T=0.5: gross -13.59 net -25.60 (-8.99%) netL -24.60 | T=1: gross -13.15 net -25.15 (-8.83%) netL -24.15 | T=2: gross -13.20 net -25.20 (-8.85%) netL -24.20 | T=4: gross -13.39 net -25.39 (-8.92%) netL -24.39 | T=8: gross -13.34 net -25.35 (-8.90%) netL -24.35 | T=16: gross 0.47 net -15.53 (-5.45%) netL -13.44
+ -- sigma_q=0.8 setup=1 s per arm
+   k0= 2 [meas 1.00, oracle gross 1.10 s]: T=0.5: gross -2.12 net -4.12 (-1.45%) netL -3.12 | T=1: gross -2.21 net -4.21 (-1.48%) netL -3.21 | T=2: gross -2.08 net -4.08 (-1.43%) netL -3.08 | T=4: gross 0.20 net -3.80 (-1.33%) netL -1.80 | T=8: gross 0.79 net -7.21 (-2.53%) netL -3.21 | T=16: gross 0.96 net -15.04 (-5.28%) netL -7.04
+   k0= 3 [meas 1.00, oracle gross 1.22 s]: T=0.5: gross -3.88 net -6.88 (-2.42%) netL -5.88 | T=1: gross -3.95 net -6.96 (-2.44%) netL -5.96 | T=2: gross -4.02 net -7.02 (-2.47%) netL -6.02 | T=4: gross -1.17 net -5.17 (-1.82%) netL -3.75 | T=8: gross 0.51 net -7.49 (-2.63%) netL -4.41 | T=16: gross 0.94 net -15.06 (-5.29%) netL -8.65
+   k0= 4 [meas 1.00, oracle gross 1.22 s]: T=0.5: gross -5.23 net -9.23 (-3.24%) netL -8.23 | T=1: gross -5.31 net -9.31 (-3.27%) netL -8.31 | T=2: gross -5.32 net -9.32 (-3.27%) netL -8.32 | T=4: gross -5.17 net -9.17 (-3.22%) netL -8.17 | T=8: gross -0.13 net -8.13 (-2.86%) netL -5.63 | T=16: gross 0.73 net -15.27 (-5.36%) netL -9.77
+   k0= 6 [meas 0.95, oracle gross 1.23 s]: T=0.5: gross -7.43 net -13.43 (-4.72%) netL -12.43 | T=1: gross -7.34 net -13.34 (-4.69%) netL -12.34 | T=2: gross -7.47 net -13.47 (-4.73%) netL -12.47 | T=4: gross -7.47 net -13.47 (-4.73%) netL -12.47 | T=8: gross -1.82 net -9.82 (-3.45%) netL -8.15 | T=16: gross 0.39 net -15.61 (-5.48%) netL -11.28
+   k0= 8 [meas 0.80, oracle gross 1.24 s]: T=0.5: gross -9.35 net -17.35 (-6.09%) netL -16.35 | T=1: gross -9.42 net -17.42 (-6.12%) netL -16.42 | T=2: gross -9.37 net -17.37 (-6.10%) netL -16.37 | T=4: gross -9.31 net -17.31 (-6.08%) netL -16.31 | T=8: gross -9.24 net -17.24 (-6.05%) netL -16.24 | T=16: gross -0.00 net -16.00 (-5.62%) netL -12.67
+   k0=12 [meas 0.57, oracle gross 1.24 s]: T=0.5: gross -13.62 net -25.62 (-9.00%) netL -24.62 | T=1: gross -13.93 net -25.93 (-9.11%) netL -24.93 | T=2: gross -13.63 net -25.63 (-9.00%) netL -24.63 | T=4: gross -13.93 net -25.94 (-9.11%) netL -24.94 | T=8: gross -13.73 net -25.73 (-9.04%) netL -24.73 | T=16: gross -1.72 net -17.72 (-6.22%) netL -15.64
+best (d) cell over ALL noise/setup assumptions (optimistic): losers-only accounting k0=2 T=0.5 s sigma_q=0.2 setup=0: net 0.61 +- 0.52 s = 0.21% of job, CI [-0.09  0.61]%

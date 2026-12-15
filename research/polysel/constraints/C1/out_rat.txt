@@ -1,0 +1,80 @@
+== std seed 2
+relations 241 columns 184
+stats {'ndeps': 83, 'tried': 80, 'sqrt_fail': 0, 'nontriv': 37, 'trivial': 43}
+factors found [43597, 44683] true [43597, 44683]
+== std seed 3
+relations 58 columns 161
+stats {'ndeps': 0, 'tried': 0, 'sqrt_fail': 0, 'nontriv': 0, 'trivial': 0}
+factors found [] true [71191, 117679]
+== shift seed 2
+relations 241 columns 184
+stats {'ndeps': 83, 'tried': 80, 'sqrt_fail': 0, 'nontriv': 37, 'trivial': 43}
+factors found [43597, 44683] true [43597, 44683]
+== shift seed 3
+relations 58 columns 161
+stats {'ndeps': 0, 'tried': 0, 'sqrt_fail': 0, 'nontriv': 0, 'trivial': 0}
+factors found [] true [71191, 117679]
+== other seed 2
+relations 179 columns 184
+stats {'ndeps': 24, 'tried': 24, 'sqrt_fail': 0, 'nontriv': 0, 'trivial': 24}
+factors found [] true [43597, 44683]
+== other seed 3
+relations 60 columns 161
+stats {'ndeps': 0, 'tried': 0, 'sqrt_fail': 0, 'nontriv': 0, 'trivial': 0}
+factors found [] true [71191, 117679]
+== modp seed 2
+relations 182 columns 184
+stats {'ndeps': 27, 'tried': 27, 'sqrt_fail': 0, 'nontriv': 27, 'trivial': 0}
+factors found [44683] true [43597, 44683]
+== modp seed 3
+relations 43 columns 161
+stats {'ndeps': 0, 'tried': 0, 'sqrt_fail': 0, 'nontriv': 0, 'trivial': 0}
+factors found [] true [71191, 117679]
+== std seed 3
+relations 118 columns 161
+stats {'ndeps': 0, 'tried': 0, 'sqrt_fail': 0, 'nontriv': 0, 'trivial': 0}
+factors found [] true [71191, 117679]
+== std seed 4
+relations 314 columns 174
+stats {'ndeps': 166, 'tried': 80, 'sqrt_fail': 0, 'nontriv': 33, 'trivial': 47}
+factors found [47713, 77929] true [47713, 77929]
+== std seed 5
+relations 686 columns 179
+stats {'ndeps': 532, 'tried': 80, 'sqrt_fail': 0, 'nontriv': 44, 'trivial': 36}
+factors found [43801, 86993] true [43801, 86993]
+== std seed 6
+relations 217 columns 179
+stats {'ndeps': 68, 'tried': 68, 'sqrt_fail': 0, 'nontriv': 28, 'trivial': 40}
+factors found [75743, 115211] true [75743, 115211]
+== other seed 3
+relations 97 columns 161
+stats {'ndeps': 0, 'tried': 0, 'sqrt_fail': 0, 'nontriv': 0, 'trivial': 0}
+factors found [] true [71191, 117679]
+== other seed 4
+relations 322 columns 174
+stats {'ndeps': 175, 'tried': 80, 'sqrt_fail': 0, 'nontriv': 0, 'trivial': 80}
+factors found [] true [47713, 77929]
+== other seed 5
+relations 837 columns 179
+stats {'ndeps': 683, 'tried': 80, 'sqrt_fail': 0, 'nontriv': 0, 'trivial': 80}
+factors found [] true [43801, 86993]
+== other seed 6
+relations 199 columns 179
+stats {'ndeps': 50, 'tried': 50, 'sqrt_fail': 0, 'nontriv': 0, 'trivial': 50}
+factors found [] true [75743, 115211]
+== modp seed 3
+relations 90 columns 161
+stats {'ndeps': 0, 'tried': 0, 'sqrt_fail': 0, 'nontriv': 0, 'trivial': 0}
+factors found [] true [71191, 117679]
+== modp seed 4
+relations 239 columns 174
+stats {'ndeps': 93, 'tried': 80, 'sqrt_fail': 0, 'nontriv': 80, 'trivial': 0}
+factors found [77929] true [47713, 77929]
+== modp seed 5
+relations 816 columns 179
+stats {'ndeps': 661, 'tried': 80, 'sqrt_fail': 0, 'nontriv': 80, 'trivial': 0}
+factors found [86993] true [43801, 86993]
+== modp seed 6
+relations 130 columns 179
+stats {'ndeps': 0, 'tried': 0, 'sqrt_fail': 0, 'nontriv': 0, 'trivial': 0}
+factors found [] true [75743, 115211]

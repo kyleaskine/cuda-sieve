@@ -1,0 +1,51 @@
+=== 1a: rho between size score S=-s and Y (ln E | -ropt_exp_E), per composite, mean +- se over composites ===
+-- Y = ln E (common evaluator)
+  Spearman top-60 census (range-restricted)                      0.398 +- 0.025 (n=24)   composites with rho<0: 0, rho<0.3: 4
+  Pearson   top-60 census                                        0.440 +- 0.020 (n=24)   composites with rho<0: 0, rho<0.3: 2
+  Spearman random-20 (unbiased for ranks 61..N)                  0.611 +- 0.028 (n=24)   composites with rho<0: 0, rho<0.3: 1
+  Pearson   random-20                                            0.821 +- 0.028 (n=24)   composites with rho<0: 0, rho<0.3: 0
+  Spearman HT-weighted pool-wide (headline)                      0.627 +- 0.026 (n=24)   composites with rho<0: 0, rho<0.3: 1
+  Pearson   HT-weighted pool-wide (headline)                     0.827 +- 0.025 (n=24)   composites with rho<0: 0, rho<0.3: 0
+  Spearman unweighted all 80 (NOT valid for pool; label only)    0.701 +- 0.011 (n=24)   composites with rho<0: 0, rho<0.3: 0
+  Pearson   unweighted all 80 (label only)                       0.871 +- 0.009 (n=24)   composites with rho<0: 0, rho<0.3: 0
+-- Y = -ropt_exp_E (CADO log score)
+  Spearman top-60 census (range-restricted)                      0.392 +- 0.029 (n=24)   composites with rho<0: 0, rho<0.3: 7
+  Pearson   top-60 census                                        0.438 +- 0.022 (n=24)   composites with rho<0: 0, rho<0.3: 2
+  Spearman random-20 (unbiased for ranks 61..N)                  0.746 +- 0.020 (n=24)   composites with rho<0: 0, rho<0.3: 0
+  Pearson   random-20                                            0.864 +- 0.017 (n=24)   composites with rho<0: 0, rho<0.3: 0
+  Spearman HT-weighted pool-wide (headline)                      0.756 +- 0.018 (n=24)   composites with rho<0: 0, rho<0.3: 0
+  Pearson   HT-weighted pool-wide (headline)                     0.870 +- 0.015 (n=24)   composites with rho<0: 0, rho<0.3: 0
+  Spearman unweighted all 80 (NOT valid for pool; label only)    0.708 +- 0.013 (n=24)   composites with rho<0: 0, rho<0.3: 0
+  Pearson   unweighted all 80 (label only)                       0.896 +- 0.007 (n=24)   composites with rho<0: 0, rho<0.3: 0
+
+=== 1b-A: design-exact within the top-60 stratum: size rank (1..60) of the E-best, P[<= x% of 60] ===
+size rank of the E-best of the top 60, per composite: [1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 4, 5, 6, 6, 9, 9, 10, 11, 11, 15, 17, 20, 37, 40]
+median 5.5, mean 8.9
+x= 5% of 60 (size rank <=  3.0): P[E-best in]=0.417 [0.208,0.625]  P[any of E-top-3 in]=0.667 [0.499,0.833]  mean fraction of E-top-3 in=0.264
+x=10% of 60 (size rank <=  6.0): P[E-best in]=0.583 [0.375,0.792]  P[any of E-top-3 in]=0.750 [0.583,0.917]  mean fraction of E-top-3 in=0.431
+x=20% of 60 (size rank <= 12.0): P[E-best in]=0.792 [0.625,0.958]  P[any of E-top-3 in]=0.917 [0.792,1.000]  mean fraction of E-top-3 in=0.639
+x=50% of 60 (size rank <= 30.0): P[E-best in]=0.917 [0.792,1.000]  P[any of E-top-3 in]=0.958 [0.875,1.000]  mean fraction of E-top-3 in=0.861
+driver set (best 12 by size): size rank of the E-best of those 12: [1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 4, 5, 6, 6, 7, 8, 9, 9, 10, 11, 11]
+  P[E-best of driver 12 is within the best 1 by size] = 0.375 [0.207,0.583]
+  P[E-best of driver 12 is within the best 2 by size] = 0.542 [0.333,0.750]
+  P[E-best of driver 12 is within the best 3 by size] = 0.542 [0.333,0.750]
+  P[E-best of driver 12 is within the best 4 by size] = 0.583 [0.375,0.792]
+  P[E-best of driver 12 is within the best 6 by size] = 0.708 [0.500,0.875]
+  P[E-best of driver 12 is within the best 8 by size] = 0.792 [0.625,0.958]
+
+=== 1b-A2: how often does a random-stratum candidate (rank > 60) beat the E-best of the top 60? (HT-unbiased share of the rest) ===
+random draws beating the top-60 best: 0 of 480
+  share of random draws with Y >= the 1-th best of the top 60: 0/480 = 0.0000 -> about 0.0 of ~3550 rest candidates per composite
+  share of random draws with Y >= the 3-th best of the top 60: 0/480 = 0.0000 -> about 0.0 of ~3550 rest candidates per composite
+  share of random draws with Y >= the 6-th best of the top 60: 0/480 = 0.0000 -> about 0.0 of ~3550 rest candidates per composite
+  share of random draws with Y >= the 12-th best of the top 60: 1/480 = 0.0021 -> about 7.4 of ~3550 rest candidates per composite
+  share of random draws with Y >= the 30-th best of the top 60: 6/480 = 0.0125 -> about 44.4 of ~3550 rest candidates per composite
+
+=== 1c: rho2, yield vs E (20 yields per composite: top15 by E + rand5 of the other 65) ===
+Spearman(lnE, yield)      per composite: 0.807 +- 0.018 (n=24)
+Pearson (lnE, yield)      per composite: 0.914 +- 0.014 (n=24)
+HT-weighted Pearson/Spearman           : 0.936 +- 0.011 (n=24) / 0.869 +- 0.020 (n=24)
+Spearman(size score S, yield)          : 0.449 +- 0.046 (n=24)
+slope d ln(sec/urel)/d lnE per composite: -0.928 +- 0.017 (n=24) ; pooled fixed-effect gamma_hat = -0.940 +- 0.017 (sec/urel falls with E: gamma = 0.940)
+residual sd of ln(sec/urel) after the E fit (per composite mean): 0.043 +- 0.004 (n=24)
+P[E-best of the 20 is the yield-best of the 20] = 0.542; regret of the E-best vs the yield-best of the 20 (sec/urel): mean 0.0154 +- 0.0049, max 0.0895

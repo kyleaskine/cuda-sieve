@@ -1,0 +1,7 @@
+H=  10  C3 cubics  9930 / 2857283 = 3.475 e-3
+H=  20  C3 cubics  3618 / 2926716 = 1.236 e-3   local exponent of fraction vs H: -1.49
+H=  40  C3 cubics  1392 / 2963187 = 4.698 e-4   local exponent of fraction vs H: -1.40
+H=  80  C3 cubics   447 / 2981449 = 1.499 e-4   local exponent of fraction vs H: -1.65
+H= 160  C3 cubics   143 / 2990737 = 4.781 e-5   local exponent of fraction vs H: -1.65
+H= 320  C3 cubics    35 / 2995351 = 1.168 e-5   local exponent of fraction vs H: -2.03
+H= 640  C3 cubics    13 / 2997652 = 4.337 e-6   local exponent of fraction vs H: -1.43

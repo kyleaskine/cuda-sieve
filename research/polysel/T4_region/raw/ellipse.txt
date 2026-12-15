@@ -1,0 +1,2 @@
+c110: per-area yield level 2.9492e-06 | ellipse 2.8740e-06 (0.9745 of level, aspect 0.905) | rectangle 2.8396e-06 (0.9628) | fraction of level-set gain over rect captured by ellipse = 0.31
+c135: per-area yield level 1.1437e-06 | ellipse 1.1058e-06 (0.9669 of level, aspect 1.11) | rectangle 1.0995e-06 (0.9613) | fraction of level-set gain over rect captured by ellipse = 0.14

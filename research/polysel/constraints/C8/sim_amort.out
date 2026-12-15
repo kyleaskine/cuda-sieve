@@ -1,0 +1,28 @@
+== exp-tail gamma=1, baseline f*(m=1)=0.0540
+ m   n*/n_w   search/one-job-sieve   per-job search share   C_m/C_1   (power-law prediction m^(-b/(1+b)), b=0.054: )
+ 1      0.989     0.053                0.0534               1.000     1.000
+ 3      2.71      0.154                0.0514               0.947     0.945
+ 10     8.14      0.489                0.0489               0.894     0.889
+ 30     21.8      1.373                0.0458               0.851     0.840
+ 100    67        4.437                0.0444               0.808     0.790
+ 1000   551       39.891               0.0399               0.736     0.702
+ 10000  4.75e+03  373.359              0.0373               0.676     0.624
+ break-even m for a shared polynomial that is worse by delta in E (per-N tuned alternative costs C_1):
+   delta=2%: m* = 2   (formula (1+delta)^((1+b)/eps) with eps=0.052: 1.5)
+   delta=5%: m* = 3   (formula (1+delta)^((1+b)/eps) with eps=0.052: 2.7)
+   delta=10%: m* = 8   (formula (1+delta)^((1+b)/eps) with eps=0.052: 6.9)
+   delta=20%: m* = 104   (formula (1+delta)^((1+b)/eps) with eps=0.052: 40.3)
+== pareto gamma=1, baseline f*(m=1)=0.0515
+ m   n*/n_w   search/one-job-sieve   per-job search share   C_m/C_1   (power-law prediction m^(-b/(1+b)), b=0.054: )
+ 1      0.989     0.051                0.0510               1.000     1.000
+ 3      2.84      0.154                0.0515               0.948     0.945
+ 10     8.92      0.515                0.0515               0.893     0.889
+ 30     25.6      1.560                0.0520               0.846     0.840
+ 100    80.4      5.203                0.0520               0.798     0.790
+ 1000   709       51.303               0.0513               0.713     0.702
+ 10000  6.39e+03  518.200              0.0518               0.636     0.624
+ break-even m for a shared polynomial that is worse by delta in E (per-N tuned alternative costs C_1):
+   delta=2%: m* = 2   (formula (1+delta)^((1+b)/eps) with eps=0.052: 1.5)
+   delta=5%: m* = 3   (formula (1+delta)^((1+b)/eps) with eps=0.052: 2.7)
+   delta=10%: m* = 8   (formula (1+delta)^((1+b)/eps) with eps=0.052: 6.9)
+   delta=20%: m* = 78   (formula (1+delta)^((1+b)/eps) with eps=0.052: 40.3)

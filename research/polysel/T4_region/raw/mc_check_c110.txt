@@ -1,0 +1,3 @@
+c110: S0=5.793e+12; box x<=1.556e+09 y<=3.955e+06 area 1.231e+16 = 2125.1 x S0; polar: level Y/area 2.9492e-06
+MC level set: area 6.120e+12, yield/area 2.8958e-06
+MC best rectangle (aspect X/Y 0.819): area 5.777e+12 yield/area 2.8744e-06; ratio rect/level = 0.9926   (polar code: 0.9628)

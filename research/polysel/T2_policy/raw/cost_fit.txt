@@ -1,0 +1,5 @@
+wall_stage1_sopt = c0 + m * sum(WU WCT)/4 : c0 = 14.98 s, m = 0.486, resid sd 0.56 s; wall mean 24.72 sd 0.66; sumWCT mean 80.3 sd 3.1; files mean 14.8
+per-file wall share (sumWCT/4/files) = 1.361 s
+alt: wall = c0 + m*files:  [32.526 -0.529]  (little files variation)
+wall per candidate (all-in) mean 6.82 ms; ropt wall per candidate (table 80) mean 0.724 s sd 0.059; driver ropt wall mean 9.11
+yield wall_bench mean 23.49 sd 1.08 n=480

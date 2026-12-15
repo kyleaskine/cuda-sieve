@@ -1,0 +1,45 @@
+pairwise paired differences of savings (mean, se, boot95):
+  A12 - A20: +0.0113 se 0.0046 [+0.0023, +0.0199]
+  A12 - A6: +0.0107 se 0.0088 [-0.0040, +0.0289]
+  A20 - A6: -0.0006 se 0.0085 [-0.0154, +0.0164]
+decomposition per arm, seconds (mean over composites): polyselect wall saved vs A34, sieve increase (109.2 x (spu ratio - 1))
+  A6   wall saved +25.06 s, sieve cost +15.35 s, net  +9.71 s (n=24)
+  A12  wall saved +19.90 s, sieve cost  +7.11 s, net +12.78 s (n=24)
+  A20  wall saved +13.30 s, sieve cost  +3.73 s, net  +9.56 s (n=24)
+  R34  wall saved  +0.90 s, sieve cost  +0.24 s, net  +0.66 s (n=12)
+spu ratio from unique only (wall fixed):  {'A6': 1.1439, 'A12': 1.0868, 'A20': 1.0452}
+
+stage-1 file completion times (s from start, sorted), mean per rank, by arm; mean wall_stage1; ads per file:
+ A6   files mean 2.8; first file 1.35 s (sd 0.07); rank means: 1.4 5.0 5.6 5.7 5.7 ; ad-span per file (incr 60 -> ads): [60]
+ A12  files mean 5.2; first file 1.34 s (sd 0.07); rank means: 1.3 5.0 5.9 6.7 7.3 8.1 ; ad-span per file (incr 60 -> ads): [60]
+ A20  files mean 10.1; first file 1.35 s (sd 0.07); rank means: 1.3 5.0 5.9 6.7 7.7 9.7 10.9 11.9 13.1 13.8 14.1 14.3 ; ad-span per file (incr 60 -> ads): [60]
+ A34  files mean 14.8; first file 5.44 s (sd 1.29); rank means: 5.4 6.4 7.2 8.5 10.9 11.9 13.2 14.4 16.3 17.8 19.0 20.5 21.7 23.1 23.7 ; ad-span per file (incr 60 -> ads): [120]
+ A34 mean completion times of files 1..14:  5.4 6.4 7.2 8.5 10.9 11.9 13.2 14.4 16.3 17.8 19.0 20.5
+
+root-opt wall by arm and k done (mean wall, n):
+  A12  k=5 killed=True: mean 8.13 sd 0.03 n=4
+  A12  k=6 killed=False: mean 5.30 sd 1.59 n=18
+  A12  k=6 killed=True: mean 8.01 sd 0.00 n=2
+  A20  k=7 killed=False: mean 6.58 sd 1.99 n=24
+  A34  k=8 killed=False: mean 8.05 sd 0.71 n=2
+  A34  k=12 killed=False: mean 10.38 sd 2.86 n=22
+  A6   k=3 killed=True: mean 5.11 sd 0.00 n=1
+  A6   k=4 killed=True: mean 5.11 sd 0.00 n=4
+  A6   k=5 killed=True: mean 5.11 sd 0.63 n=6
+  A6   k=6 killed=False: mean 3.14 sd 1.85 n=12
+  A6   k=6 killed=True: mean 5.01 sd 0.00 n=1
+  R34  k=8 killed=False: mean 7.55 sd 0.00 n=2
+  R34  k=12 killed=False: mean 10.55 sd 2.46 n=10
+
+root-opt, completed batches only (not killed, all nrkeep done): mean wall by arm:
+  A6   n=13 mean 3.29 sd 1.85
+  A12  n=20 mean 5.57 sd 1.72
+  A20  n=24 mean 6.58 sd 1.99
+  A34  n=22 mean 10.38 sd 2.86
+  R34  n=10 mean 10.55 sd 2.46
+
+fraction of runs where the batch was killed at the hard limit:  {'A6': 12, 'A12': 6, 'A20': 0, 'A34': 0}
+confirmation stage sieve      B12 - default per composite: +3 -12 +2 +7 -7 -3 +21 -2  mean +1.0 sd 9.9 se 3.5
+confirmation stage filter     B12 - default per composite: -2 +2 -4 -0 -4 +1 +0 -1  mean -0.9 sd 2.0 se 0.7
+confirmation stage polyselect B12 - default per composite: -24 -21 -18 -16 -22 -19 -22 -17  mean -19.8 sd 2.8 se 1.0
+confirmation CADO E: default mean 5.279e-06, B12 mean 5.007e-06, ratio of means 0.9486, mean paired ratio 0.9497

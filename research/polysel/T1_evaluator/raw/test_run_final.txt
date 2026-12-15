@@ -1,0 +1,68 @@
+   c100_x1_w0/cado          nfs.poly          Bf=6.71e+07 mine=1.4232e-05 cado=1.4232e-05 dev=2.73e-05
+   c100_x1_w0/cado          nfs.poly          Bf=2.68e+08 mine=3.7674e-05 cado=3.7674e-05 dev=1.17e-05
+   c100_x1_w1/hyb-b         best_common.poly  Bf=6.71e+07 mine=1.3114e-05 cado=1.3114e-05 dev=4.74e-06
+   c100_x1_w1/hyb-b         best_common.poly  Bf=2.68e+08 mine=3.5272e-05 cado=3.5272e-05 dev=4.18e-06
+   c100_x1_w0/ms-cpu        best_common.poly  Bf=6.71e+07 mine=1.5431e-05 cado=1.5431e-05 dev=2.28e-05
+   c100_x1_w0/ms-cpu        best_common.poly  Bf=2.68e+08 mine=3.6484e-05 cado=3.6484e-05 dev=7.73e-06
+   c100_x3_w0/ms-gpu        best_common.poly  Bf=6.71e+07 mine=1.5836e-05 cado=1.5836e-05 dev=1.47e-05
+   c100_x3_w0/ms-gpu        best_common.poly  Bf=2.68e+08 mine=3.7273e-05 cado=3.7273e-05 dev=1.11e-05
+   c110_x1_w0/cado          nfs.poly          Bf=1.34e+08 mine=5.4066e-06 cado=5.4066e-06 dev=3.54e-06
+   c110_x1_w0/cado          nfs.poly          Bf=2.68e+08 mine=6.8612e-06 cado=6.8611e-06 dev=8.00e-06
+   c110_x1_w1/cado          nfs.poly          Bf=1.34e+08 mine=6.0093e-06 cado=6.0093e-06 dev=5.24e-07
+   c110_x1_w1/cado          nfs.poly          Bf=2.68e+08 mine=7.6199e-06 cado=7.6198e-06 dev=7.33e-06
+   c110_x1_w0/ms-cpu        best_common.poly  Bf=1.34e+08 mine=5.3884e-06 cado=5.3884e-06 dev=6.42e-06
+   c110_x1_w0/ms-cpu        best_common.poly  Bf=2.68e+08 mine=6.9142e-06 cado=6.9142e-06 dev=4.08e-06
+   c110_x1_w0/pool_k240     best_common.poly  Bf=1.34e+08 mine=5.5347e-06 cado=5.5347e-06 dev=8.06e-06
+   c110_x1_w0/pool_k240     best_common.poly  Bf=2.68e+08 mine=7.0669e-06 cado=7.0669e-06 dev=4.92e-06
+   c120_x1_w0/cado          nfs.poly          Bf=2.68e+08 mine=3.5242e-06 cado=3.5242e-06 dev=6.59e-06
+   c120_x1_w0/cado          nfs.poly          Bf=2.68e+08 mine=1.9146e-06 cado=1.9146e-06 dev=2.56e-07
+   c120_x1_w2/cado          nfs.poly          Bf=2.68e+08 mine=3.1397e-06 cado=3.1397e-06 dev=1.52e-05
+   c120_x1_w2/cado          nfs.poly          Bf=2.68e+08 mine=1.721e-06 cado=1.721e-06 dev=1.29e-05
+   c120_x1_w0/ms-gpu        best_common.poly  Bf=2.68e+08 mine=3.2764e-06 cado=3.2764e-06 dev=7.66e-06
+   c120_x1_w0/ms-gpu        best_common.poly  Bf=2.68e+08 mine=1.8048e-06 cado=1.8048e-06 dev=3.76e-06
+   c120_x1_w0/pool_k320     best_common.poly  Bf=2.68e+08 mine=3.3914e-06 cado=3.3914e-06 dev=1.91e-06
+   c120_x1_w0/pool_k320     best_common.poly  Bf=2.68e+08 mine=1.8436e-06 cado=1.8436e-06 dev=2.32e-05
+   c135_x1_w0/cado          nfs.poly          Bf=1.07e+09 mine=1.825e-06 cado=1.825e-06 dev=1.95e-05
+   c135_x1_w0/cado          nfs.poly          Bf=2.68e+08 mine=1.5759e-07 cado=1.5759e-07 dev=6.99e-06
+   c135_x1_w1/hyb-b         best_common.poly  Bf=1.07e+09 mine=1.9887e-06 cado=1.9887e-06 dev=6.43e-06
+   c135_x1_w1/hyb-b         best_common.poly  Bf=2.68e+08 mine=1.7373e-07 cado=1.7373e-07 dev=2.14e-05
+   c135_x3_w0/ms-cpu        best_common.poly  Bf=1.07e+09 mine=1.8135e-06 cado=1.8135e-06 dev=1.64e-05
+   c135_x3_w0/ms-cpu        best_common.poly  Bf=2.68e+08 mine=1.5831e-07 cado=1.5831e-07 dev=2.85e-05
+   c150_x1_w0/cado          nfs.poly          Bf=2.15e+09 mine=6.368e-07 cado=6.368e-07 dev=3.05e-06
+   c150_x1_w0/cado          nfs.poly          Bf=2.68e+08 mine=1.2223e-08 cado=1.2223e-08 dev=1.43e-05
+   c150_x1_w0/ms-gpu        best_common.poly  Bf=2.15e+09 mine=5.8289e-07 cado=5.8289e-07 dev=5.54e-06
+   c150_x1_w0/ms-gpu        best_common.poly  Bf=2.68e+08 mine=1.1122e-08 cado=1.1122e-08 dev=2.65e-05
+   c150_x1_w0/hyb-a         best_common.poly  Bf=2.15e+09 mine=5.8199e-07 cado=5.8199e-07 dev=7.08e-06
+   c150_x1_w0/hyb-a         best_common.poly  Bf=2.68e+08 mine=1.11e-08 cado=1.11e-08 dev=4.08e-05
+PASS C1 murphy_e vs CADO score: 18 polynomials, 36 (poly,setting) pairs, max |dev| = 4.08e-05 (tolerance 1e-2; CADO prints 5 digits)
+   (check_c1 0.5 s)
+PASS C2a closed form == Algorithm 2 (exact Fractions): 165 (poly,prime) pairs with simple roots, 0 mismatches
+PASS C2a2 moments equal derivatives of the exact generating function: 18 (poly,prime) cases, max abs deviation 3.48e-05 (finite difference eps=1e-3)
+   x^2-1215, p=3                  MC mean 0.6937 var 1.7659 | corrected 1.7677 (1.0 SE) printed -0.4823 (1214.5 SE) | mean 0.6944 (1.1 SE)
+   x^3-2, p=3                     MC mean 0.2501 var 0.1875 | corrected 0.1875 (0.3 SE) printed -0.0625 (2310.0 SE) | mean 0.2500 (0.3 SE)
+   x^3-2, p=2                     MC mean 0.3335 var 0.2223 | corrected 0.2222 (0.7 SE) printed -0.1111 (4247.2 SE) | mean 0.3333 (0.7 SE)
+   9x^3+3x^2+x+4, p=3 (p | lc)    MC mean 0.9583 var 1.2490 | corrected 1.2483 (0.8 SE) printed -0.1684 (1605.8 SE) | mean 0.9583 (0.0 SE)
+   x^2+4, p=2                     MC mean 0.8331 var 1.4717 | corrected 1.4722 (0.7 SE) printed -0.6944 (2964.3 SE) | mean 0.8333 (0.4 SE)
+   c110 poly, p=2                 MC mean 2.8341 var 5.1449 | corrected 5.1389 (1.7 SE) printed -0.3611 (1522.6 SE) | mean 2.8333 (0.7 SE)
+   c110 poly, p=3                 MC mean 1.3763 var 1.3592 | corrected 1.3594 (0.2 SE) printed 0.1094 (926.6 SE) | mean 1.3750 (2.2 SE)
+   c120 poly, p=2                 MC mean 3.1668 var 2.9734 | corrected 2.9722 (0.4 SE) printed -3.3611 (2374.5 SE) | mean 3.1667 (0.2 SE)
+PASS C2b corrected variance matches Monte Carlo: 8 cases (primes 2, 3 and non-simple primes of the polynomials), 4000000 samples each, max z = 2.22 (tol 3.5)
+PASS C2c printed Algorithm 1 is wrong: largest deviation of the printed variance from Monte Carlo: 4247.2 SE (must exceed 5)
+   (check_c2 7.4 s)
+PASS C7 speed of eprime (c110, B=2000, K=1000): median 0.020 s, max 0.024 s over 5 calls (limit 5 s)
+   (check_speed 0.1 s)
+PASS C8a/b smooth_lp structure: nlp=0 vs rho: max rel diff 3.7e-07; rho <= P1 <= P2 <= 1 and nonincreasing: True; P2/rho at x=60,90: 180.06, 666.09
+   34-bit integers, lim=2^10 lpb=14 mfb=28: empirical 0.139, model nlp=2 0.1559 (ratio 1.12), plain rho(x/ln lim) 0.02254 (ratio 0.16)
+   38-bit integers, lim=2^10 lpb=14 mfb=28: empirical 0.07659, model nlp=2 0.08731 (ratio 1.14), plain rho(x/ln lim) 0.008924 (ratio 0.12)
+   42-bit integers, lim=2^10 lpb=14 mfb=28: empirical 0.04012, model nlp=2 0.04563 (ratio 1.14), plain rho(x/ln lim) 0.003336 (ratio 0.08)
+PASS C8c smooth_lp vs Monte Carlo factorisation: model/empirical ratios [1.12, 1.14, 1.14] (tolerance [0.6, 1.6]); plain rho ratios [0.16, 0.12, 0.08]
+   (check_lp 4.2 s)
+   cut multiplier -> E'1/E'2 : 3c: 2.594, 4c: 2.442, 6c: 2.334, 10c: 2.315
+PASS C9a cut-off variants: E' nondecreasing in the cut; ratio c110/c120: 3c 2.594, 4c 2.442, 6c 2.334, 10c 2.315
+PASS C9b fallback when k<0 (c110 poly, B=300000): k=-9.90 var/mean=5.13; E' gamma 2.2e-05, clamp 1.41e-05, exact 1.91e-05
+PASS C9c exact law of Y: mass 1.00000, mean 12.392 vs 12.392, var 38.69 vs 38.69 (grid smoothing 0.05^2 removed)
+PASS C9f exact law saturates in the cut-off: c110 poly: exact-law E' 10c 9.003e-06, 25c 9.004e-06 (rel diff 4.3e-06); fitted-law 10c 9.292e-06, 25c 9.293e-06
+PASS C9d per-side large-prime version: c110 poly: E' rho(2^lpb) 9.057e-06; E'_lp per-side 3.72e-06; E'_lp with side-0 params on both sides 2.158e-06
+PASS C9e B = factor-base-size bound (8e5) runs: 0.5 s; var/mean 5.56 (chi2 fit needs <= 4), law used: gamma
+   (check_variants 19.5 s)
+14 checks, 0 FAIL

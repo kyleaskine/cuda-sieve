@@ -1,0 +1,4 @@
+c110_x3_w0/cado/nfs.poly header: # MurphyE = 6.009e-06  CADO log prints for this poly: alpha -6.13 (proj -1.93)
+  pmax=200: alpha_F -5.891 (projective part -1.927) alpha_G 0.565
+  pmax=2000: alpha_F -6.128 (projective part -1.927) alpha_G 0.571
+  E(own alpha_F -6.13, alpha_G 0.57) = 6.006e-06;  alphaG=0: 6.434e-06; alpha_F-proj: 4.484e-06

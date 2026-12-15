@@ -1,0 +1,1 @@
+C5 poly, C5 model, S=1e15: rect/level per area 0.7605; area saved at equal yield 36.8%; local slope d ln(Y/area)/d ln S = -0.401

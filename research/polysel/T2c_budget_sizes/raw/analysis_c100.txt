@@ -1,0 +1,90 @@
+c100: failed runs: []; composites with data: 24; mean wall_bench 18.64 s; R=62.508 S=41.496
+
+PRIMARY (spu = wall_bench/unique), all composites
+arm     n     mean      se      sd  95% boot            neg verdict    n_up n_dn
+XS     24  +0.0339  0.0093  0.0455  [+0.0161,+0.0516]     5 POSITIVE     14   inf
+S      24  +0.0264  0.0089  0.0436  [+0.0092,+0.0427]     4 UNDECIDED    27   inf
+M      24  +0.0364  0.0053  0.0262  [+0.0255,+0.0462]     2 POSITIVE      4   inf
+RD     12  +0.0007  0.0016  0.0057  [-0.0024,+0.0037]     5 noise       inf     0
+
+secondary spu_u (fixed work), all composites
+arm     n     mean      se      sd  95% boot            neg verdict    n_up n_dn
+XS     24  +0.0259  0.0109  0.0532  [+0.0052,+0.0469]     6 UNDECIDED    43   inf
+S      24  +0.0231  0.0099  0.0484  [+0.0044,+0.0413]     5 UNDECIDED    52   inf
+M      24  +0.0365  0.0065  0.0317  [+0.0236,+0.0486]     2 POSITIVE      5   inf
+RD     12  -0.0010  0.0011  0.0038  [-0.0031,+0.0009]     7 noise       inf     0
+
+secondary: first 12 composites, primary spu
+arm     n     mean      se      sd  95% boot            neg verdict    n_up n_dn
+XS     12  +0.0289  0.0128  0.0445  [+0.0043,+0.0525]     3 UNDECIDED    21   inf
+S      12  +0.0172  0.0135  0.0467  [-0.0097,+0.0420]     3 UNDECIDED   164  1030
+M      12  +0.0428  0.0079  0.0273  [+0.0261,+0.0564]     1 POSITIVE      3   inf
+RD     12  +0.0007  0.0016  0.0057  [-0.0024,+0.0037]     5 noise       inf     0
+
+SIZE VERDICT: winner M (largest mean among POSITIVE)
+
+per-arm means: n, requested B, realised wall, wall-B, stage1, ropt, files, nrkeep, k done, #killed, #tail skipped, #retry, E driver, E common, E/E_D, spu/spu_D, uniq/uniq_D
+arm     n      B   wall wall-B    st1   ropt  files nrkeep  kdone  kill  skip retry          E    E/E_D    spu/D   uniq/D
+XS     24   3.00    6.4    3.4    2.3    4.2    3.2    6.0   5.58     9     0     0  1.106e-05   0.8904   1.1228   0.8815
+S      24   5.25    7.6    2.4    3.1    4.5    3.6    6.0   5.88     0     0     0  1.121e-05   0.9026   1.1161   0.8948
+M      24   9.00   10.8    1.8    6.0    4.8    9.8    9.0   8.38     1    14     0   1.24e-05   0.9969   1.0106   0.9956
+D      24  15.00   15.6    0.6   10.9    4.7   19.9   15.0  12.04     2    10     0  1.245e-05   1.0000   1.0000   1.0000
+RD     12  15.00   15.4    0.4   11.0    4.4   20.2   15.0  12.08     0     5     0  1.272e-05   1.0000   0.9952   1.0000
+
+sd of wall_polyselect per arm: {'XS': 1.75, 'S': 2.1, 'M': 1.95, 'D': 1.88, 'RD': 1.35}
+wall_polyselect max per arm: {'XS': 8.2, 'S': 10.5, 'M': 14.0, 'D': 20.1, 'RD': 18.5}
+
+root-opt kills / candidates done below nrkeep (per run)
+  T2cc100_01 XS   B=3.0    wall   8.1 st1   2.0 ropt   6.1 nrkeep  6 done 5 killed=True skipped=False
+  T2cc100_02 XS   B=3.0    wall   7.5 st1   2.0 ropt   5.5 nrkeep  6 done 5 killed=False skipped=False
+  T2cc100_03 XS   B=3.0    wall   8.1 st1   2.0 ropt   6.1 nrkeep  6 done 5 killed=True skipped=False
+  T2cc100_04 XS   B=3.0    wall   8.1 st1   2.0 ropt   6.1 nrkeep  6 done 5 killed=True skipped=False
+  T2cc100_09 XS   B=3.0    wall   8.0 st1   2.0 ropt   6.0 nrkeep  6 done 6 killed=True skipped=False
+  T2cc100_12 XS   B=3.0    wall   8.2 st1   2.0 ropt   6.2 nrkeep  6 done 5 killed=True skipped=False
+  T2cc100_15 XS   B=3.0    wall   8.1 st1   4.0 ropt   4.1 nrkeep  6 done 5 killed=True skipped=False
+  T2cc100_17 XS   B=3.0    wall   8.0 st1   2.0 ropt   6.0 nrkeep  6 done 6 killed=True skipped=False
+  T2cc100_19 XS   B=3.0    wall   5.0 st1   2.0 ropt   3.0 nrkeep  6 done 5 killed=False skipped=False
+  T2cc100_20 XS   B=3.0    wall   8.1 st1   2.1 ropt   6.0 nrkeep  6 done 5 killed=True skipped=False
+  T2cc100_22 XS   B=3.0    wall   8.1 st1   2.0 ropt   6.1 nrkeep  6 done 4 killed=True skipped=False
+  T2cc100_04 S    B=5.25   wall  10.2 st1   3.0 ropt   7.2 nrkeep  6 done 5 killed=False skipped=False
+  T2cc100_19 S    B=5.25   wall   7.5 st1   3.0 ropt   4.5 nrkeep  6 done 5 killed=False skipped=False
+  T2cc100_20 S    B=5.25   wall  10.0 st1   3.0 ropt   7.0 nrkeep  6 done 5 killed=False skipped=False
+  T2cc100_00 M    B=9.0    wall  13.0 st1   6.0 ropt   7.0 nrkeep  9 done 8 killed=False skipped=True
+  T2cc100_01 M    B=9.0    wall  10.0 st1   6.0 ropt   4.0 nrkeep  9 done 8 killed=False skipped=True
+  T2cc100_02 M    B=9.0    wall   9.0 st1   6.0 ropt   3.0 nrkeep  9 done 8 killed=False skipped=True
+  T2cc100_03 M    B=9.0    wall  11.0 st1   6.0 ropt   5.0 nrkeep  9 done 8 killed=False skipped=True
+  T2cc100_04 M    B=9.0    wall   9.0 st1   6.0 ropt   3.0 nrkeep  9 done 8 killed=False skipped=True
+  T2cc100_05 M    B=9.0    wall   9.5 st1   6.0 ropt   3.5 nrkeep  9 done 8 killed=False skipped=True
+  T2cc100_07 M    B=9.0    wall   9.0 st1   6.0 ropt   3.0 nrkeep  9 done 8 killed=False skipped=True
+  T2cc100_08 M    B=9.0    wall   9.6 st1   6.1 ropt   3.5 nrkeep  9 done 8 killed=False skipped=True
+  T2cc100_09 M    B=9.0    wall  12.0 st1   6.0 ropt   6.0 nrkeep  9 done 8 killed=False skipped=True
+  T2cc100_11 M    B=9.0    wall  10.5 st1   6.0 ropt   4.5 nrkeep  9 done 8 killed=False skipped=True
+  T2cc100_12 M    B=9.0    wall  13.0 st1   6.0 ropt   7.0 nrkeep  9 done 8 killed=False skipped=True
+  T2cc100_13 M    B=9.0    wall  14.0 st1   6.0 ropt   8.0 nrkeep  9 done 8 killed=True skipped=False
+  T2cc100_15 M    B=9.0    wall  12.5 st1   6.0 ropt   6.4 nrkeep  9 done 8 killed=False skipped=True
+  T2cc100_17 M    B=9.0    wall   9.0 st1   6.0 ropt   3.0 nrkeep  9 done 8 killed=False skipped=True
+  T2cc100_19 M    B=9.0    wall  13.0 st1   6.0 ropt   7.0 nrkeep  9 done 8 killed=False skipped=True
+  T2cc100_00 D    B=15.0   wall  14.0 st1  11.0 ropt   3.0 nrkeep 15 done 8 killed=False skipped=True
+  T2cc100_02 D    B=15.0   wall  14.0 st1  11.0 ropt   3.0 nrkeep 15 done 8 killed=False skipped=True
+  T2cc100_04 D    B=15.0   wall  14.0 st1  11.0 ropt   3.0 nrkeep 15 done 8 killed=False skipped=True
+  T2cc100_08 D    B=15.0   wall  14.5 st1  11.0 ropt   3.5 nrkeep 15 done 8 killed=False skipped=True
+  T2cc100_09 D    B=15.0   wall  14.0 st1  11.0 ropt   3.0 nrkeep 15 done 8 killed=False skipped=True
+  T2cc100_11 D    B=15.0   wall  15.5 st1  11.0 ropt   4.5 nrkeep 15 done 8 killed=False skipped=True
+  T2cc100_12 D    B=15.0   wall  14.0 st1  11.0 ropt   3.0 nrkeep 15 done 8 killed=False skipped=True
+  T2cc100_13 D    B=15.0   wall  20.1 st1  11.0 ropt   9.1 nrkeep 15 done 14 killed=True skipped=False
+  T2cc100_15 D    B=15.0   wall  16.5 st1  11.0 ropt   5.5 nrkeep 15 done 8 killed=False skipped=True
+  T2cc100_17 D    B=15.0   wall  14.0 st1  11.0 ropt   3.0 nrkeep 15 done 8 killed=False skipped=True
+  T2cc100_18 D    B=15.0   wall  17.2 st1  11.0 ropt   6.1 nrkeep 15 done 8 killed=False skipped=True
+  T2cc100_19 D    B=15.0   wall  20.0 st1  11.0 ropt   9.0 nrkeep 15 done 15 killed=True skipped=False
+  T2cc100_00 RD   B=15.0   wall  14.5 st1  11.0 ropt   3.5 nrkeep 15 done 8 killed=False skipped=True
+  T2cc100_04 RD   B=15.0   wall  14.1 st1  11.0 ropt   3.1 nrkeep 15 done 8 killed=False skipped=True
+  T2cc100_08 RD   B=15.0   wall  15.0 st1  11.0 ropt   4.0 nrkeep 15 done 8 killed=False skipped=True
+  T2cc100_09 RD   B=15.0   wall  14.5 st1  11.0 ropt   3.5 nrkeep 15 done 8 killed=False skipped=True
+  T2cc100_11 RD   B=15.0   wall  15.5 st1  11.0 ropt   4.5 nrkeep 15 done 8 killed=False skipped=True
+
+stage-1 model wall = 2.9 + 5.45*ceil(F/4): mean residual per arm
+  XS    -6.76 (n=24)
+  S     -6.34 (n=24)
+  M    -11.87 (n=24)
+  D    -21.02 (n=24)
+  RD   -21.85 (n=12)

@@ -1,0 +1,36 @@
+--- best skew from E: S=1.00e+13 skew=665.1 lnB=20.72
+  opt    area/S=1.000  Y=2.5145e-05  Y/Yopt=1.0000
+  rect   area/S=1.000  Y=1.9668e-05  Y/Yopt=0.7822  best aspect X/Y=0.549
+  ell    area/S=1.000  Y=2.0369e-05  Y/Yopt=0.8101  best aspect X/Y=0.741
+  disc   area/S=1.000  Y=2.0356e-05  Y/Yopt=0.8095
+  square area/S=1.000  Y=1.9614e-05  Y/Yopt=0.7800
+  optimum: rmax/rmin=34.97  hull area / region area = 89.698  (1 = convex)
+  wing at theta=0.0003 rad (skewed coords), r*=4.219e+07; r* at pi/2=9.424e+06
+--- best skew from E: S=1.00e+15 skew=665.1 lnB=20.72
+  opt    area/S=1.000  Y=4.1422e-06  Y/Yopt=1.0000
+  rect   area/S=1.000  Y=3.2209e-06  Y/Yopt=0.7776  best aspect X/Y=0.549
+  ell    area/S=1.000  Y=3.3382e-06  Y/Yopt=0.8059  best aspect X/Y=0.741
+  disc   area/S=1.000  Y=3.3353e-06  Y/Yopt=0.8052
+  square area/S=1.000  Y=3.2122e-06  Y/Yopt=0.7755
+  optimum: rmax/rmin=34.97  hull area / region area = 91.520  (1 = convex)
+  wing at theta=0.0003 rad (skewed coords), r*=4.261e+08; r* at pi/2=9.518e+07
+--- best skew from E: S=1.00e+17 skew=665.1 lnB=20.72
+  opt    area/S=1.000  Y=6.3078e-07  Y/Yopt=1.0000
+  rect   area/S=1.000  Y=4.8807e-07  Y/Yopt=0.7738  best aspect X/Y=0.577
+  ell    area/S=1.000  Y=5.0615e-07  Y/Yopt=0.8024  best aspect X/Y=0.779
+  disc   area/S=1.000  Y=5.0584e-07  Y/Yopt=0.8019
+  square area/S=1.000  Y=4.8674e-07  Y/Yopt=0.7716
+  optimum: rmax/rmin=34.97  hull area / region area = 91.350  (1 = convex)
+  wing at theta=0.0003 rad (skewed coords), r*=4.303e+09; r* at pi/2=9.612e+08
+--- skew 1 (no skew), for reference: S=1.00e+15 skew=1.0 lnB=20.72
+  opt    area/S=1.001  Y=3.4671e-06  Y/Yopt=1.0000
+  rect   area/S=1.000  Y=3.1346e-06  Y/Yopt=0.9041  best aspect X/Y=211
+  ell    area/S=1.000  Y=3.2180e-06  Y/Yopt=0.9282  best aspect X/Y=257
+  disc   area/S=1.000  Y=1.7596e-06  Y/Yopt=0.5075
+  square area/S=1.000  Y=1.6971e-06  Y/Yopt=0.4895
+  optimum: rmax/rmin=143.67  hull area / region area = 12.740  (1 = convex)
+  wing at theta=0.0003 rad (skewed coords), r*=6.538e+08; r* at pi/2=4.551e+06
+
+real	0m3.028s
+user	0m2.605s
+sys	0m0.423s

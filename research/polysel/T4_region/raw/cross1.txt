@@ -1,0 +1,22 @@
+C5rand(c5=148,skew665)   Dickman B=1e9 no-alpha           S=1e+13: rect/level = 0.7667  (best aspect X/Y 0.508, level Y/area 2.645e-05)
+C5rand(c5=148,skew665)   Dickman B=1e9 no-alpha           S=1e+15: rect/level = 0.7614  (best aspect X/Y 0.512, level Y/area 4.367e-06)
+C5rand(c5=148,skew665)   Dickman B=1e9 no-alpha           S=1e+17: rect/level = 0.7569  (best aspect X/Y 0.525, level Y/area 6.663e-07)
+C5rand(c5=148,skew665)   Silverman L=ln(B lnB), B=1e9     S=1e+13: rect/level = 0.7935  (best aspect X/Y 0.521, level Y/area 1.859e-04)
+C5rand(c5=148,skew665)   Silverman L=ln(B lnB), B=1e9     S=1e+15: rect/level = 0.7892  (best aspect X/Y 0.508, level Y/area 4.531e-05)
+C5rand(c5=148,skew665)   Silverman L=ln(B lnB), B=1e9     S=1e+17: rect/level = 0.7856  (best aspect X/Y 0.499, level Y/area 1.048e-05)
+CADO c110                Dickman B=1e9 no-alpha           S=1e+13: rect/level = 0.9661  (best aspect X/Y 0.91, level Y/area 2.913e-05)
+CADO c110                Dickman B=1e9 no-alpha           S=1e+15: rect/level = 0.9654  (best aspect X/Y 0.914, level Y/area 4.852e-06)
+CADO c110                Dickman B=1e9 no-alpha           S=1e+17: rect/level = 0.9649  (best aspect X/Y 0.915, level Y/area 7.463e-07)
+CADO c110                Silverman L=ln(B lnB), B=1e9     S=1e+13: rect/level = 0.9703  (best aspect X/Y 0.883, level Y/area 1.965e-04)
+CADO c110                Silverman L=ln(B lnB), B=1e9     S=1e+15: rect/level = 0.9696  (best aspect X/Y 0.893, level Y/area 4.822e-05)
+CADO c110                Silverman L=ln(B lnB), B=1e9     S=1e+17: rect/level = 0.9690  (best aspect X/Y 0.898, level Y/area 1.123e-05)
+CADO c135                Dickman B=1e9 no-alpha           S=1e+13: rect/level = 0.9638  (best aspect X/Y 1.02, level Y/area 3.822e-06)
+CADO c135                Dickman B=1e9 no-alpha           S=1e+15: rect/level = 0.9631  (best aspect X/Y 1.01, level Y/area 5.929e-07)
+CADO c135                Dickman B=1e9 no-alpha           S=1e+17: rect/level = 0.9626  (best aspect X/Y 1, level Y/area 8.543e-08)
+CADO c135                Silverman L=ln(B lnB), B=1e9     S=1e+13: rect/level = 0.9683  (best aspect X/Y 1.04, level Y/area 3.892e-05)
+CADO c135                Silverman L=ln(B lnB), B=1e9     S=1e+15: rect/level = 0.9675  (best aspect X/Y 1.03, level Y/area 9.105e-06)
+CADO c135                Silverman L=ln(B lnB), B=1e9     S=1e+17: rect/level = 0.9669  (best aspect X/Y 1.03, level Y/area 2.028e-06)
+
+real	0m14.551s
+user	0m11.684s
+sys	0m2.866s

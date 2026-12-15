@@ -1,0 +1,29 @@
+records 108 failed 0 retries(attempts>1) 0 budget_eff!=req 0 retry_half 0
+composites 24 arms per composite [4, 5]
+job-model saving A6                n=24 mean +0.0340 sd 0.0429 se 0.0088 boot95 [+0.0167,+0.0499] neg 6
+job-model saving A12               n=24 mean +0.0447 sd 0.0315 se 0.0064 boot95 [+0.0325,+0.0569] neg 2
+job-model saving A20               n=24 mean +0.0334 sd 0.0227 se 0.0046 boot95 [+0.0245,+0.0422] neg 2
+job-model saving R34               n=12 mean +0.0023 sd 0.0080 se 0.0023 boot95 [-0.0021,+0.0064] neg 3
+A12 first 12 comps                 n=12 mean +0.0401 sd 0.0367 se 0.0106 boot95 [+0.0216,+0.0605] neg 2
+A12 last 12 comps                  n=12 mean +0.0492 sd 0.0261 se 0.0075 boot95 [+0.0341,+0.0623] neg 0
+mean wall_polyselect A12 15.02 A34 34.92 R34 35.16
+mean spu ratio A12/A34 1.0652 ; mean E ratio 0.9535
+decomposition of mean A12 saving: poly-time part 0.0696, yield part -0.0250 (fractions of job(A34))
+R34 chose the same polynomial E as A34 on 12 of 12 composites
+A12 same E as A34 on 3 of 24
+A12 saving, sieve sensitivity x1.0 n=24 mean +0.0447 sd 0.0315 se 0.0064 boot95 [+0.0325,+0.0569] neg 2
+A12 saving, sieve sensitivity x0.5 n=24 mean +0.0571 sd 0.0177 se 0.0036 boot95 [+0.0506,+0.0641] neg 0
+A12 saving, sieve sensitivity x0.0 n=24 mean +0.0696 sd 0.0091 se 0.0019 boot95 [+0.0659,+0.0730] neg 0
+plan length 108 executed 108 order of executed == plan order: True
+plan reproduces from seed T2b-order-<id>: True
+corr(position in composite, yield wall relative to composite mean) = 0.083
+A34 position mean 1.58 (A12 1.79)
+load1 at start A6  mean 2.57  concurrent heavy proc seen in top ps lines: 2 of 24
+load1 at start A12 mean 2.60  concurrent heavy proc seen in top ps lines: 3 of 24
+load1 at start A20 mean 2.61  concurrent heavy proc seen in top ps lines: 2 of 24
+load1 at start A34 mean 2.48  concurrent heavy proc seen in top ps lines: 2 of 24
+load1 at start R34 mean 2.74  concurrent heavy proc seen in top ps lines: 2 of 12
+A6 fault 6000), adrange 60 (default 120), incr 60, 8 leading coefficients; root-opt 6 candidates (default 30) at ropteffort 1 (default 3)
+A12 fault 6000), adrange 60 (default 120), incr 60, 8 leading coefficients; root-opt 6 candidates (default 30) at ropteffort 2 (default 3)
+A20 fault 6000), adrange 60 (default 120), incr 60, 14 leading coefficients; root-opt 7 candidates (default 30) at ropteffort 3 (default 3)
+A34 efault 6000), adrange 120 (default 120), incr 60, 30 leading coefficients; root-opt 12 candidates (default 30) at ropteffort 3 (default 3)

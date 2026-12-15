@@ -1,0 +1,24 @@
+runs 12 factored 12 factors match recorded p,q 12 rc!=0 0 signfix fired in 4 runs; sessions per run [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+id          wall_def   wall_B   saving |  ps_def    ps_B |    E_def      E_B | order
+T2cf100_00     110.8    106.3  +0.0404 |    14.0     9.0 | 1.452e-05 1.452e-05 | default>B
+T2cf100_01     123.8    118.8  +0.0401 |    19.0    12.0 | 1.209e-05 1.209e-05 | B>default
+T2cf100_02     119.5    119.5  +0.0004 |    14.1    11.5 | 1.291e-05 1.291e-05 | default>B
+T2cf100_03     125.2    112.8  +0.0998 |    14.0     9.0 | 1.259e-05 1.228e-05 | B>default
+T2cf100_04     120.2    112.9  +0.0613 |    19.0    11.5 | 1.264e-05 1.264e-05 | B>default
+T2cf100_05     124.9    118.3  +0.0529 |    16.0     8.5 | 1.243e-05 1.243e-05 | B>default
+mean saving +0.0492  se 0.0132  sd 0.0324  95% boot [+0.0246, +0.0735]  composites with negative saving: 0 of 6
+mean wall default 120.7, B 114.7, diff 6.0 s
+  stage polyselect default    16.0  B    10.2  (B - default -5.8)
+  stage sieve      default    94.6  B    94.4  (B - default -0.3)
+  stage filter     default    50.1  B    50.0  (B - default -0.1)
+  stage linalg     default     4.2  B     4.3  (B - default +0.0)
+  stage sqrt       default     5.6  B     5.6  (B - default +0.0)
+
+POST HOC (not pre-registered): wall minus work lost to session cuts (nc1 attempt / LA in flight at a cut)
+adjusted saving mean +0.0492 se 0.0132 95% boot [+0.0260, +0.0727]; lost work default [0, 0, 0, 0, 0, 0] B [0, 0, 0, 0, 0, 0]
+  T2cf100_00 cuts default: [] | B: []
+  T2cf100_01 cuts default: [] | B: []
+  T2cf100_02 cuts default: [] | B: []
+  T2cf100_03 cuts default: [] | B: []
+  T2cf100_04 cuts default: [] | B: []
+  T2cf100_05 cuts default: [] | B: []

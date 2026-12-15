@@ -1,0 +1,14 @@
+N 1833528397 p 49877 q 36761 relations 220 nullspace dim 81 sqrt(N/2) 30278
+collision after 26421 samples (0.9s): w^2=1, gcd(w-1,N)=36761 NONTRIVIAL
+samples 26421 factor [36761] true [36761, 49877]
+N 1143563053 p 35281 q 32413 relations 375 nullspace dim 234 sqrt(N/2) 23911
+collision after 22931 samples (1.6s): w^2=1, gcd(w-1,N)=35281 NONTRIVIAL
+samples 22931 factor [35281] true [32413, 35281]
+N 1385953589 p 39887 q 34747 relations 1145 nullspace dim 978 sqrt(N/2) 26324
+collision after 9565 samples (2.3s): w^2=1, gcd(w-1,N)=1 trivial
+collision after 16729 samples (3.9s): w^2=1, gcd(w-1,N)=1385953589 trivial
+collision after 32240 samples (7.6s): w^2=1, gcd(w-1,N)=34747 NONTRIVIAL
+samples 32240 factor [34747] true [34747, 39887]
+N 1794680269 p 54601 q 32869 relations 191 nullspace dim 45 sqrt(N/2) 29955
+collision after 24947 samples (0.7s): w^2=1, gcd(w-1,N)=32869 NONTRIVIAL
+samples 24947 factor [32869] true [32869, 54601]

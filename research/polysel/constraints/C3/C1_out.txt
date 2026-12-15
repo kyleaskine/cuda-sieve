@@ -1,0 +1,14 @@
+N has 100 digits
+c=1 (monic), rotations |u|,|v|<=60 n= 2500  mean=  1.162  sd= 0.756  min= -2.001  q01= -0.608  q05= -0.089  median=  1.171  max=  3.826
+c = 210*j, j<=40, with rotation    n= 1200  mean= -0.412  sd= 0.774  min= -2.973  q01= -2.184  q05= -1.697  median= -0.397  max=  1.751
+c = 2310*j, j<=10, with rotation   n=  800  mean= -0.527  sd= 0.761  min= -2.892  q01= -2.330  q05= -1.891  median= -0.499  max=  1.814
+c random in same range, with rotation n= 1200  mean=  0.609  sd= 0.855  min= -2.210  q01= -1.468  q05= -0.903  median=  0.655  max=  3.044
+best-of-n expected alpha (monic, rotated sample):
+  n=    1  E[min alpha]=  1.164
+  n=   10  E[min alpha]= -0.024
+  n=  100  E[min alpha]= -0.843
+  n= 1000  E[min alpha]= -1.599
+smoothness-probability ratio for a shift of alpha (model: P = rho((ln|F|+alpha)/ln B)):
+  ln|F|=75 (|F|~1e33), B=2^25: u=4.33 rho=2.144 e-3 ;  alpha -1 -> x1.16  alpha -2 -> x1.34  alpha -3 -> x1.56  alpha -5 -> x2.08
+  ln|F|=90 (|F|~1e39), B=2^26: u=4.99 rho=3.607 e-4 ;  alpha -1 -> x1.17  alpha -2 -> x1.36  alpha -3 -> x1.58  alpha -5 -> x2.13
+  ln|F|=110 (|F|~1e48), B=2^27: u=5.88 rho=2.829 e-5 ;  alpha -1 -> x1.17  alpha -2 -> x1.37  alpha -3 -> x1.61  alpha -5 -> x2.20

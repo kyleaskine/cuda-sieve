@@ -1,0 +1,4 @@
+c110 polar: level set in box: area 5.7580e+12 integral 1.7033e+07 ; rect X=1.620e+06 Y=1.787e+06: area 5.7928e+12 integral 1.6453e+07; lam(ln)=-13.466
+MC (100000000 samples, box area 5.214e+13): level set area 5.7619e+12 (+-1.7e+09) integral 1.7022e+07 ; rect area 5.7913e+12 integral 1.6434e+07
+MC/polar: level area 1.0007 level integral 0.9994 ; rect area 0.9997 rect integral 0.9989
+MC rect/level (per area, within box) = 0.9605 ; polar = 0.9601

@@ -1,0 +1,15 @@
+CADO c110 |c_i| skew^i : ['5.1e+23', '2.2e+24', '4.2e+24', '3.9e+24', '1.5e+24', '1.8e+22']
+C5 random   |c_i| skew^i : ['7.1e+18', '1.7e+21', '1.1e+24', '4.9e+24', '1.5e+19', '1.9e+16']
+  c4,c5 / lam (large a/b end): lam=1: rect/level = 0.9628  level gain 3.9%
+  c4,c5 / lam (large a/b end): lam=100: rect/level = 0.9395  level gain 6.4%
+  c4,c5 / lam (large a/b end): lam=10000: rect/level = 0.9224  level gain 8.4%
+  c4,c5 / lam (large a/b end): lam=1e+06: rect/level = 0.9134  level gain 9.5%
+  c0,c1 / lam (small a/b end): lam=1: rect/level = 0.9628  level gain 3.9%
+  c0,c1 / lam (small a/b end): lam=100: rect/level = 0.9314  level gain 7.4%
+  c0,c1 / lam (small a/b end): lam=10000: rect/level = 0.9147  level gain 9.3%
+  c0,c1 / lam (small a/b end): lam=1e+06: rect/level = 0.9113  level gain 9.7%
+  c0,c1,c4,c5 / lam: lam=1: rect/level = 0.9628  level gain 3.9%
+  c0,c1,c4,c5 / lam: lam=100: rect/level = 0.9092  level gain 10.0%
+  c0,c1,c4,c5 / lam: lam=10000: rect/level = 0.8767  level gain 14.1%
+  c0,c1,c4,c5 / lam: lam=1e+06: rect/level = 0.8678  level gain 15.2%
+C5 poly (own alpha_F -1.15, alpha_G 0.57) under c100 row M2, S0=9.528e+14: rect/level = 0.7309

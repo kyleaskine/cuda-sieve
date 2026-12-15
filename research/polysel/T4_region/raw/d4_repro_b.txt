@@ -1,0 +1,4 @@
+f=x^5+2, M=2^124: reference rectangle area 8.000e+13 yield 1.0089e+06 per area 1.2611e-08
+   best rectangle at equal yield: area 5.4909e+13 aspect(X/Y) 1.45 -> A=6.316e+06 B=4.347e+06
+   level set at equal yield: area 5.3265e+13 yield 1.0091e+06; area ratio level/best-rect = 0.9701
+   equal area S=5.491e+13: per-area yield level 1.8679e-08 rect 1.8370e-08  rect/level = 0.9835

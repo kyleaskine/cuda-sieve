@@ -1,0 +1,35 @@
+full-fit: slopes (S+30, hinge knots [-28.3 -29.  -30.  -32. ]) = [ 0.1211  0.01   -0.0084  0.0305  0.1435] ; log-sd coef = [-2.539 -0.285  0.356] ; resid sd 0.0964
+sd(S) at S=-27,-28.5,-30,-32,-35:  [0.0514 0.0789 0.1211 0.1501 0.1215]
+standardised residual law: sd 1.051 skew -0.510 excess kurt 0.781 ; upper quantiles 99% 2.21 99.9% 2.93 (gauss 2.33 3.09)
+
+=== LOCO validation: model fitted on 23 composites predicts the held-out one ===
+  mean(Y_obs - pred) top-60                      +0.0007 +- 0.0010
+  mean(Y_obs - pred) random-20                   +0.0015 +- 0.0076
+  observed max - simulated mean max (top-60)     +0.0076 +- 0.0065
+  random draws at or above the q-th best of the composite top 60 (24 composites x 20 draws): observed vs model-expected
+    q= 1: observed   0  expected 0.1
+    q= 3: observed   0  expected 0.5
+    q= 6: observed   0  expected 1.2
+    q=12: observed   1  expected 2.9
+    q=30: observed   6  expected 13.3
+
+=== 1b-B model-based whole-pool: P[E-best of the whole pool is in the best x% by size] (completed pool, 200 completions per composite, LOCO law) ===
+x= 1% of pool (about   36 cands): top-1                0.764 [0.636, 0.885]
+x= 1% of pool (about   36 cands): any of top-3         0.921 [0.826, 0.991]
+x= 1% of pool (about   36 cands): mean frac of top-3   0.569 [0.473, 0.663]
+x= 2% of pool (about   72 cands): top-1                0.826 [0.722, 0.921]
+x= 2% of pool (about   72 cands): any of top-3         0.959 [0.897, 0.996]
+x= 2% of pool (about   72 cands): mean frac of top-3   0.640 [0.555, 0.725]
+x= 5% of pool (about  180 cands): top-1                0.908 [0.831, 0.968]
+x= 5% of pool (about  180 cands): any of top-3         0.982 [0.950, 1.000]
+x= 5% of pool (about  180 cands): mean frac of top-3   0.739 [0.663, 0.814]
+x=10% of pool (about  360 cands): top-1                0.967 [0.922, 0.994]
+x=10% of pool (about  360 cands): any of top-3         0.992 [0.977, 1.000]
+x=10% of pool (about  360 cands): mean frac of top-3   0.829 [0.770, 0.887]
+x=20% of pool (about  720 cands): top-1                0.991 [0.974, 1.000]
+x=20% of pool (about  720 cands): any of top-3         0.998 [0.994, 1.000]
+x=20% of pool (about  720 cands): mean frac of top-3   0.921 [0.885, 0.954]
+x=50% of pool (about 1800 cands): top-1                1.000 [0.999, 1.000]
+x=50% of pool (about 1800 cands): any of top-3         1.000 [1.000, 1.000]
+x=50% of pool (about 1800 cands): mean frac of top-3   0.998 [0.997, 1.000]
+P[pool E-best has size rank > 60] (model-based): 0.194 +- 0.058 ; median size rank of pool E-best over composites: 7.5

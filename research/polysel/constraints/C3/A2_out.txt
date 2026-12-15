@@ -1,0 +1,28 @@
+d=3 H=     2  reducible 6566 / 16021 = 0.40984   H*frac=0.820
+d=3 H=     5  reducible 4325 / 18216 = 0.23743   H*frac=1.187
+d=3 H=    10  reducible 2684 / 19094 = 0.14057   H*frac=1.406
+d=3 H=    30  reducible 1084 / 19667 = 0.05512   H*frac=1.654
+d=3 H=   100  reducible 298 / 19910 = 0.01497   H*frac=1.497
+d=3 H=  1000  reducible 42 / 19990 = 0.00210   H*frac=2.101
+d=3 H=100000  reducible 1 / 20000 = 0.00005   H*frac=5.000
+d=4 H=     2  reducible 6604 / 16097 = 0.41026   H*frac=0.821
+d=4 H=     5  reducible 3961 / 18196 = 0.21769   H*frac=1.088
+d=4 H=    10  reducible 2307 / 19006 = 0.12138   H*frac=1.214
+d=4 H=    30  reducible 862 / 19661 = 0.04384   H*frac=1.315
+d=4 H=   100  reducible 271 / 19897 = 0.01362   H*frac=1.362
+d=4 H=  1000  reducible 25 / 19992 = 0.00125   H*frac=1.251
+d=4 H=100000  reducible 0 / 20000 = 0.00000   H*frac=0.000
+d=5 H=     2  reducible 6593 / 15969 = 0.41286   H*frac=0.826
+d=5 H=     5  reducible 3621 / 18162 = 0.19937   H*frac=0.997
+d=5 H=    10  reducible 2075 / 19081 = 0.10875   H*frac=1.087
+d=5 H=    30  reducible 791 / 19690 = 0.04017   H*frac=1.205
+d=5 H=   100  reducible 250 / 19900 = 0.01256   H*frac=1.256
+d=5 H=  1000  reducible 22 / 19989 = 0.00110   H*frac=1.101
+d=5 H=100000  reducible 0 / 20000 = 0.00000   H*frac=0.000
+d=6 H=     2  reducible 6314 / 16057 = 0.39322   H*frac=0.786
+d=6 H=     5  reducible 3492 / 18214 = 0.19172   H*frac=0.959
+d=6 H=    10  reducible 1941 / 19058 = 0.10185   H*frac=1.018
+d=6 H=    30  reducible 650 / 19627 = 0.03312   H*frac=0.994
+d=6 H=   100  reducible 198 / 19887 = 0.00996   H*frac=0.996
+d=6 H=  1000  reducible 18 / 19989 = 0.00090   H*frac=0.900
+d=6 H=100000  reducible 0 / 20000 = 0.00000   H*frac=0.000

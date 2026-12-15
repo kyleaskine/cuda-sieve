@@ -1,0 +1,14 @@
+d=5:  random-mean alpha (q_p=1 for all p<=2000) = 0.56946500720338562144908851183452403186
+   max roots at all p<= 3 : alpha =  -1.591   (gain vs random mean 2.160)
+   max roots at all p<= 5 : alpha =  -2.932   (gain vs random mean 3.501)
+   max roots at all p<= 7 : alpha =  -4.067   (gain vs random mean 4.636)
+   max roots at all p<=11 : alpha =  -4.946   (gain vs random mean 5.516)
+   max roots at all p<=13 : alpha =  -5.740   (gain vs random mean 6.310)
+   max roots at all p<=23 : alpha =  -7.577   (gain vs random mean 8.146)
+d=6:  random-mean alpha (q_p=1 for all p<=2000) = 0.56946500720338562144908851183452403186
+   max roots at all p<= 3 : alpha =  -1.591   (gain vs random mean 2.160)
+   max roots at all p<= 5 : alpha =  -3.267   (gain vs random mean 3.837)
+   max roots at all p<= 7 : alpha =  -4.686   (gain vs random mean 5.256)
+   max roots at all p<=11 : alpha =  -5.785   (gain vs random mean 6.355)
+   max roots at all p<=13 : alpha =  -6.777   (gain vs random mean 7.347)
+   max roots at all p<=23 : alpha =  -9.074   (gain vs random mean 9.643)

@@ -1,0 +1,65 @@
+(a) paired differences vs P1 (mean, SE, t) over 24 composites
+pred  regret spu diff (pts)      regret unique diff (pts)   tau diff (20)              tau diff (top15)           sign test p (spu)
+P2     -0.291 (0.658) [-0.44]     -0.700 (0.559) [-1.25]     +0.107 (0.015) [+7.33]     +0.164 (0.026) [+6.40]    6 better / 3 worse, p=0.508
+P3     +0.059 (0.544) [+0.11]     -1.009 (0.617) [-1.63]     +0.103 (0.015) [+6.62]     +0.155 (0.029) [+5.39]    6 better / 4 worse, p=0.754
+P4     -0.778 (0.518) [-1.50]     -1.209 (0.459) [-2.63]     +0.144 (0.019) [+7.67]     +0.237 (0.034) [+6.93]    8 better / 3 worse, p=0.227
+P5     -0.301 (0.698) [-0.43]     -0.687 (0.550) [-1.25]     +0.105 (0.014) [+7.38]     +0.162 (0.026) [+6.19]    6 better / 4 worse, p=0.754
+P8     -0.097 (0.308) [-0.32]     -0.428 (0.309) [-1.39]     +0.002 (0.005) [+0.42]     +0.001 (0.009) [+0.08]    2 better / 2 worse, p=1.000
+P9a    -0.301 (0.698) [-0.43]     -0.687 (0.550) [-1.25]     +0.102 (0.015) [+6.96]     +0.160 (0.027) [+5.96]    6 better / 4 worse, p=0.754
+P9b    -0.370 (0.668) [-0.55]     -0.987 (0.583) [-1.69]     +0.105 (0.015) [+7.08]     +0.161 (0.027) [+6.07]    7 better / 4 worse, p=0.549
+P6     +6.520 (1.284) [+5.08]     +9.242 (1.894) [+4.88]     -0.324 (0.035) [-9.38]     -0.321 (0.040) [-7.97]    1 better / 15 worse, p=0.001
+
+(b) bootstrap over composites, paired regret difference vs P1 (percentile 95%% interval of the mean difference)
+  P2   mean -0.29  95% CI [-1.56, +0.97]  P(mean diff < 0) = 0.678
+  P3   mean +0.06  95% CI [-0.89, +1.20]  P(mean diff < 0) = 0.477
+  P4   mean -0.78  95% CI [-1.84, +0.15]  P(mean diff < 0) = 0.945
+  P5   mean -0.30  95% CI [-1.63, +1.10]  P(mean diff < 0) = 0.665
+  P8   mean -0.10  95% CI [-0.72, +0.49]  P(mean diff < 0) = 0.594
+  P9a  mean -0.30  95% CI [-1.61, +1.09]  P(mean diff < 0) = 0.682
+  P9b  mean -0.37  95% CI [-1.63, +0.94]  P(mean diff < 0) = 0.718
+  P6   mean +6.52  95% CI [+4.08, +9.08]  P(mean diff < 0) = 0.000
+
+(c) baselines (regret = percent over the best measured of the composite)
+  random pick among the top 15 by E: 11.45 (SE 0.84);  random pick among all measured: 17.81 (SE 1.24);  P1 pick: 1.54 (SE 0.49)
+  P1 pick E_rank: all 1 = True
+  E_rank of the measured-best candidate per composite: mean 1.67, values [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 4, 4]
+  P1 regret, composites with regret 0: 13 / 24; max regret 8.95
+
+(d) P4 per-composite regret vs P1 (spu), and E-rank of the picks
+  T0c110_00 P1 1.48  P2 1.48  P4 1.48  P5 1.48  P8 1.48   P4 pick E_rank  1, P2 pick  1, P5 pick  1, best-measured E_rank  4
+  T0c110_01 P1 0.00  P2 0.00  P4 2.88  P5 0.00  P8 0.00   P4 pick E_rank  3, P2 pick  1, P5 pick  1, best-measured E_rank  1
+  T0c110_02 P1 0.00  P2 0.00  P4 0.00  P5 0.00  P8 0.00   P4 pick E_rank  1, P2 pick  1, P5 pick  1, best-measured E_rank  1
+  T0c110_03 P1 0.00  P2 0.00  P4 0.00  P5 0.00  P8 0.00   P4 pick E_rank  1, P2 pick  1, P5 pick  1, best-measured E_rank  1
+  T0c110_04 P1 2.83  P2 2.83  P4 0.00  P5 0.00  P8 2.83   P4 pick E_rank  4, P2 pick  1, P5 pick  4, best-measured E_rank  4
+  T0c110_05 P1 3.08  P2 0.00  P4 0.00  P5 0.00  P8 3.08   P4 pick E_rank  2, P2 pick  2, P5 pick  2, best-measured E_rank  2
+  T0c110_06 P1 1.23  P2 1.23  P4 0.28  P5 1.23  P8 1.23   P4 pick E_rank  4, P2 pick  1, P5 pick  1, best-measured E_rank  2
+  T0c110_07 P1 0.00  P2 0.00  P4 0.00  P5 0.00  P8 0.00   P4 pick E_rank  1, P2 pick  1, P5 pick  1, best-measured E_rank  1
+  T0c110_08 P1 0.00  P2 0.00  P4 0.00  P5 0.00  P8 0.00   P4 pick E_rank  1, P2 pick  1, P5 pick  1, best-measured E_rank  1
+  T0c110_09 P1 4.86  P2 0.00  P4 0.00  P5 0.00  P8 0.00   P4 pick E_rank  2, P2 pick  2, P5 pick  2, best-measured E_rank  2
+  T0c110_10 P1 0.00  P2 0.00  P4 0.00  P5 0.00  P8 0.00   P4 pick E_rank  1, P2 pick  1, P5 pick  1, best-measured E_rank  1
+  T0c110_11 P1 0.00  P2 2.52  P4 2.52  P5 2.52  P8 2.52   P4 pick E_rank  2, P2 pick  2, P5 pick  2, best-measured E_rank  1
+  T0c110_12 P1 0.00  P2 0.00  P4 0.00  P5 0.00  P8 0.00   P4 pick E_rank  1, P2 pick  1, P5 pick  1, best-measured E_rank  1
+  T0c110_13 P1 0.00  P2 4.58  P4 0.00  P5 6.57  P8 0.00   P4 pick E_rank  1, P2 pick  2, P5 pick  3, best-measured E_rank  1
+  T0c110_14 P1 0.00  P2 0.00  P4 0.00  P5 0.00  P8 3.36   P4 pick E_rank  1, P2 pick  1, P5 pick  1, best-measured E_rank  1
+  T0c110_15 P1 0.00  P2 0.00  P4 0.00  P5 0.00  P8 0.00   P4 pick E_rank  1, P2 pick  1, P5 pick  1, best-measured E_rank  1
+  T0c110_16 P1 0.41  P2 0.00  P4 0.00  P5 0.59  P8 0.41   P4 pick E_rank  2, P2 pick  2, P5 pick  6, best-measured E_rank  2
+  T0c110_17 P1 0.00  P2 0.00  P4 0.00  P5 0.00  P8 0.00   P4 pick E_rank  1, P2 pick  1, P5 pick  1, best-measured E_rank  1
+  T0c110_18 P1 1.68  P2 1.68  P4 4.56  P5 1.68  P8 1.68   P4 pick E_rank 10, P2 pick  1, P5 pick  1, best-measured E_rank  2
+  T0c110_19 P1 3.36  P2 0.00  P4 0.00  P5 0.00  P8 0.00   P4 pick E_rank  2, P2 pick  2, P5 pick  2, best-measured E_rank  2
+  T0c110_20 P1 6.61  P2 6.61  P4 6.61  P5 6.61  P8 6.61   P4 pick E_rank  1, P2 pick  1, P5 pick  1, best-measured E_rank  3
+  T0c110_21 P1 2.49  P2 0.00  P4 0.00  P5 0.00  P8 2.49   P4 pick E_rank  2, P2 pick  2, P5 pick  2, best-measured E_rank  2
+  T0c110_22 P1 8.95  P2 0.00  P4 0.00  P5 0.00  P8 8.95   P4 pick E_rank  2, P2 pick  2, P5 pick  2, best-measured E_rank  2
+  T0c110_23 P1 0.00  P2 9.08  P4 0.00  P5 9.08  P8 0.00   P4 pick E_rank  1, P2 pick  2, P5 pick  2, best-measured E_rank  1
+
+(e) MODELLED: sample-sieve with multiplicative log-normal noise sd s on the measured spu of the top-k candidates (4000 draws per composite)
+pred  k   s=0     s=0.3%  s=1%    s=2%    s=3%    s=5%    s=8%   
+P1    1    1.54    1.54    1.54    1.54    1.54    1.54    1.54
+P1    2    0.19    0.19    0.24    0.43    0.66    1.13    1.64
+P1    3    0.18    0.19    0.25    0.50    0.83    1.58    2.40
+P1    5    0.00    0.01    0.11    0.38    0.80    1.83    3.02
+P1    10   0.00    0.01    0.12    0.47    0.98    2.32    4.08
+P4    1    0.76    0.76    0.76    0.76    0.76    0.76    0.76
+P4    2    0.12    0.12    0.16    0.32    0.55    1.03    1.53
+P4    3    0.11    0.12    0.19    0.44    0.75    1.44    2.17
+P4    5    0.11    0.12    0.22    0.54    0.97    1.95    3.02
+P4    10   0.00    0.01    0.13    0.48    1.01    2.41    4.13

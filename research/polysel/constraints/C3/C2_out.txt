@@ -1,0 +1,6 @@
+S5 (random, |a_i|<=7)        fields=150  alpha: mean=  1.141 sd= 0.502 min= -0.083 max=  2.396   freq of #roots mod p (p in 7..2000) = 0:0.379 1:0.372 2:0.164 3:0.077 4:0.000 5:0.007   mean q=0.970
+C5 (cyclic, prime conductor) fields= 41  alpha: mean=  0.953 sd= 1.483 min= -1.280 max=  4.380   freq of #roots mod p (p in 7..2000) = 0:0.799 1:0.003 2:0.000 3:0.000 4:0.004 5:0.194   mean q=0.990
+  C5 alpha by conductor (first 12): 11:2.38 31:1.36 41:1.17 61:1.05 71:2.06 101:2.94 131:1.88 151:0.16 181:0.45 191:0.22 211:1.99 241:-0.14 
+D5 (dihedral)                fields= 34  alpha: mean=  1.544 sd= 0.405 min=  0.719 max=  2.418   freq of #roots mod p (p in 7..2000) = 0:0.401 1:0.509 2:0.000 3:0.004 4:0.000 5:0.086   mean q=0.952
+F20 (x^5 - c, c squarefree)  fields= 49  alpha: mean=  0.813 sd= 0.503 min= -0.273 max=  1.571   freq of #roots mod p (p in 7..2000) = 0:0.195 1:0.757 2:0.000 3:0.000 4:0.000 5:0.047   mean q=0.994
+A5 (trinomials, square disc) fields=  2  alpha: mean=  0.594 sd= 0.000 min=  0.594 max=  0.594   freq of #roots mod p (p in 7..2000) = 0:0.410 1:0.250 2:0.330 3:0.000 4:0.000 5:0.010   mean q=0.960

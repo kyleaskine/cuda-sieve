@@ -1,0 +1,4 @@
+noise sd 0.00%: modelled mean measured regret of the P1 pick 1.54%
+noise sd 0.15%: modelled mean measured regret of the P1 pick 1.54%
+noise sd 0.30%: modelled mean measured regret of the P1 pick 1.55%
+noise sd 0.50%: modelled mean measured regret of the P1 pick 1.57%

@@ -1,0 +1,85 @@
+N = 1524619804949 bits 41
+base-m: m=1112  f0=1108*x^3 + 872*x^2 + 559*x + 749
+---- V0 baseline base-m, irreducible?
+  N=1524619804949  M=1112  deg f=3  factors: [deg 3 lead 1108 mult 1]
+  comp 1: disc(h)=-16987197735301969408 disc(K)=-3459252233368 index[O_K:Z[c*alpha]]=2216
+  smooth relations: 1100
+  parity rows: 471, relations: 1100
+  kernel dim: 646
+  kernel vectors tried=30  no-sqrt-in-K=0  denominators-not-invertible=0  vectors giving a factor=20  sign combos giving factor 40 of 60
+  FACTOR: 1027277 x 1484137
+monic: m=11509 f=x^3 + x^2 + 3371*x + 5800
+---- V0m monic base-m
+  N=1524619804949  M=11509  deg f=3  factors: [deg 3 lead 1 mult 1]
+  comp 1: disc(h)=-153772342403 disc(K)=-153772342403 index[O_K:Z[c*alpha]]=1
+  smooth relations: 1100
+  parity rows: 488, relations: 1100
+  kernel dim: 628
+  kernel vectors tried=30  no-sqrt-in-K=0  denominators-not-invertible=0  vectors giving a factor=13  sign combos giving factor 26 of 60
+  FACTOR: 1027277 x 1484137
+---- V1 non-monic (lead 6) via rotation
+  N=1524619804949  M=1112  deg f=3  factors: [deg 3 lead 6 mult 1]
+  comp 1: disc(h)=-198881002778970790351440 disc(K)=-5524472299415855287540 index[O_K:Z[c*alpha]]=6
+  smooth relations: 567
+  parity rows: 466, relations: 567
+  kernel dim: 119
+  kernel vectors tried=30  no-sqrt-in-K=0  denominators-not-invertible=0  vectors giving a factor=13  sign combos giving factor 26 of 60
+  FACTOR: 1027277 x 1484137
+---- V2 scaled x->7x (huge index, still primitive?)
+  N=1524619804949  M=7784  deg f=3  factors: [deg 3 lead 1108 mult 1]
+  comp 1: disc(h)=-1998526826360541398881792 disc(K)=-3459252233368 index[O_K:Z[c*alpha]]=760088
+  smooth relations: 821
+  parity rows: 463, relations: 821
+  kernel dim: 374
+  kernel vectors tried=30  no-sqrt-in-K=0  denominators-not-invertible=0  vectors giving a factor=18  sign combos giving factor 36 of 60
+  FACTOR: 1484137 x 1027277
+---- V3a reducible: f = f0*(x^2+x+2), N | f0(M), spurious quadratic
+  N=651787624913  M=899  deg f=5  factors: [deg 2 lead 1 mult 1] [deg 3 lead 897 mult 1]
+  comp 1: disc(h)=-7 disc(K)=-7 index[O_K:Z[c*alpha]]=1
+  comp 2: disc(h)=-1127656933009510176 disc(K)=-350374198216 index[O_K:Z[c*alpha]]=1794
+  smooth relations: 1100
+  parity rows: 711, relations: 1100
+  kernel dim: 423
+  kernel vectors tried=30  no-sqrt-in-K=0  denominators-not-invertible=0  vectors giving a factor=15  sign combos giving factor 60 of 120
+  FACTOR: 871177 x 748169
+---- V3b reducible: f = f0*(x-5), spurious linear factor
+  N=651787624913  M=899  deg f=4  factors: [deg 1 lead 1 mult 1] [deg 3 lead 897 mult 1]
+  comp 2: disc(h)=-1127656933009510176 disc(K)=-350374198216 index[O_K:Z[c*alpha]]=1794
+  smooth relations: 1100
+  parity rows: 596, relations: 1100
+  kernel dim: 539
+  kernel vectors tried=30  no-sqrt-in-K=0  denominators-not-invertible=0  vectors giving a factor=14  sign combos giving factor 56 of 120
+  FACTOR: 748169 x 871177
+
+split-case instance: M=1149 f1=6*x^2 - x + 2 f2=3*x^2 - 3*x + 5 p=1131437 q=7079   gcd(f1(M),N)=1131437
+---- V4 reducible split case #1
+  N=8009442523  M=1149  deg f=4  factors: [deg 2 lead 3 mult 1] [deg 2 lead 6 mult 1]
+  comp 1: disc(h)=-51 disc(K)=-51 index[O_K:Z[c*alpha]]=1
+  comp 2: disc(h)=-47 disc(K)=-47 index[O_K:Z[c*alpha]]=1
+  smooth relations: 1100
+  parity rows: 697, relations: 1100
+  kernel dim: 439
+  kernel vectors tried=30  no-sqrt-in-K=0  denominators-not-invertible=0  vectors giving a factor=30  sign combos giving factor 60 of 120
+  FACTOR: 7079 x 1131437
+
+split-case instance: M=1145 f1=4*x^2 - 3*x - 6 f2=4*x^2 - 2 p=7673 q=2622049   gcd(f1(M),N)=7673
+---- V4 reducible split case #2
+  N=20118981977  M=1145  deg f=4  factors: [deg 2 lead 2 mult 1] [deg 2 lead 4 mult 1]
+  comp 1: disc(h)=8 disc(K)=8 index[O_K:Z[c*alpha]]=1
+  comp 2: disc(h)=105 disc(K)=105 index[O_K:Z[c*alpha]]=1
+  smooth relations: 1100
+  parity rows: 693, relations: 1100
+  kernel dim: 446
+  kernel vectors tried=30  no-sqrt-in-K=0  denominators-not-invertible=0  vectors giving a factor=30  sign combos giving factor 60 of 120
+  FACTOR: 7673 x 2622049
+
+split-case instance: M=1067 f1=-4*x^2 - 5*x - 2 f2=-4*x^2 - 6*x - 5 p=157217 q=10781   gcd(f1(M),N)=157217
+---- V4 reducible split case #3
+  N=1694956477  M=1067  deg f=4  factors: [deg 2 lead 4 mult 1] [deg 2 lead 4 mult 1]
+  comp 1: disc(h)=-7 disc(K)=-7 index[O_K:Z[c*alpha]]=1
+  comp 2: disc(h)=-44 disc(K)=-11 index[O_K:Z[c*alpha]]=2
+  smooth relations: 1100
+  parity rows: 711, relations: 1100
+  kernel dim: 430
+  kernel vectors tried=30  no-sqrt-in-K=0  denominators-not-invertible=0  vectors giving a factor=30  sign combos giving factor 60 of 120
+  FACTOR: 10781 x 157217

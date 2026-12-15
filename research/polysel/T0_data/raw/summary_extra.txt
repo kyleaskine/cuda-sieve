@@ -1,0 +1,36 @@
+c100: yield runs 483 (incl. 3 repeats), bench wall total 2.45 GPU-h, rc!=0: 0
+  repeat p2 unique 2049885/2049885 wall 18.42/18.47
+  repeat p21 unique 1892267/1892267 wall 18.25/18.28
+  repeat p23 unique 2081019/2081019 wall 18.49/18.60
+  wall_stage1_sopt mean 11.0 sd 0.0 (n=24)
+  wall_driver_ropt mean 4.9 sd 2.0 (n=24)
+  wall_search_total mean 16.0 sd 2.0 (n=24)
+  wall_ropt_table mean 34.3 sd 3.8 (n=24)
+  pool_size mean 993 range 864-1120; driver_E mean 1.272e-05
+  budget_1x 15.0; yield unique mean 1864716; sec/urel mean 1.005e-05
+  yield_kind counts {'top15': 360, 'rand5': 120} usable per composite min 80
+  quick look E-pick / best-of-top15 sec/urel: mean 1.0188 se 0.0069 max 1.117; picks that are best: 14 of 24
+c110: yield runs 483 (incl. 3 repeats), bench wall total 3.15 GPU-h, rc!=0: 0
+  repeat p0 unique 2299465/2299465 wall 23.12/22.94
+  repeat p4 unique 2089555/2089555 wall 23.37/23.27
+  repeat p5 unique 2280242/2280242 wall 24.31/24.19
+  wall_stage1_sopt mean 24.7 sd 0.7 (n=24)
+  wall_driver_ropt mean 9.1 sd 2.5 (n=24)
+  wall_search_total mean 33.8 sd 2.4 (n=24)
+  wall_ropt_table mean 57.9 sd 4.7 (n=24)
+  pool_size mean 3631 range 3331-3844; driver_E mean 5.412e-06
+  budget_1x 34.2; yield unique mean 2036216; sec/urel mean 1.174e-05
+  yield_kind counts {'top15': 360, 'rand5': 120} usable per composite min 80
+  quick look E-pick / best-of-top15 sec/urel: mean 1.0154 se 0.0049 max 1.089; picks that are best: 13 of 24
+c120: yield runs 483 (incl. 3 repeats), bench wall total 2.93 GPU-h, rc!=0: 0
+  repeat p0 unique 1520927/1520927 wall 21.43/21.82
+  repeat p2 unique 1439843/1439843 wall 21.58/21.80
+  repeat p8 unique 1452719/1452719 wall 22.06/22.19
+  wall_stage1_sopt mean 62.1 sd 0.0 (n=24)
+  wall_driver_ropt mean 20.5 sd 4.1 (n=24)
+  wall_search_total mean 82.6 sd 4.1 (n=24)
+  wall_ropt_table mean 120.4 sd 10.6 (n=24)
+  pool_size mean 4571 range 3718-5484; driver_E mean 3.358e-06
+  budget_1x 82.8; yield unique mean 1318903; sec/urel mean 1.689e-05
+  yield_kind counts {'top15': 360, 'rand5': 120} usable per composite min 60
+  quick look E-pick / best-of-top15 sec/urel: mean 1.0088 se 0.0047 max 1.097; picks that are best: 19 of 24
