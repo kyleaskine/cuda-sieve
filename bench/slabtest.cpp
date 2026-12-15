@@ -572,12 +572,46 @@ static int check_cofbits_sat(void)
     return 0;
 }
 
+static int check_ss_phase(void)
+{
+    static const uint32_t mods[] = {
+        2u, 3u, 4u, 5u, 7u, 8u, 16u, 255u, 256u, 257u, 1024u,
+        4095u, 4096u, 32767u, 32768u, 32769u, 43690u, 43691u, 65534u, 65535u, 65536u
+    };
+    static const uint32_t js[] = { 0u, 1u, 2u, 16383u, 16384u, 32766u, 32767u };
+    static const int32_t ilos[] = { -32768, -32767, -16384, -1, 0, 1, 16384, 32767, 32768 };
+    for (unsigned mi = 0; mi < sizeof(mods) / sizeof(mods[0]); mi++) {
+        const uint32_t m = mods[mi];
+        const uint32_t unit = ss_phase_unit(m);
+        const uint32_t rts[5] = { 0u, 1u, m / 2u, m > 2u ? m - 2u : 0u, m - 1u };
+        for (unsigned ri = 0; ri < 5; ri++) {
+            const uint32_t rt = rts[ri];
+            const uint32_t root = ss_phase_root(m, rt);
+            for (unsigned ji = 0; ji < sizeof(js) / sizeof(js[0]); ji++) {
+                const uint32_t j = js[ji];
+                for (unsigned ii = 0; ii < sizeof(ilos) / sizeof(ilos[0]); ii++) {
+                    const int32_t ilo = ilos[ii];
+                    const uint32_t got = ss_phase_first(root, unit, m, j, ilo);
+                    int64_t ref = ((int64_t)rt * (int64_t)j - (int64_t)ilo) % (int64_t)m;
+                    if (ref < 0) ref += (int64_t)m;
+                    if (got != (uint32_t)ref) {
+                        fprintf(stderr, "slabtest: ss_phase mismatch m=%u rt=%u j=%u ilo=%d:"
+                                " got %u want %u\n", m, rt, j, ilo, got, (uint32_t)ref);
+                        return -1;
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 int main(void)
 {
     if (check_plan() || check_bkthresh_integration() || check_phase() ||
-        check_magic() || check_ss_tail() || check_walk_continuation() ||
-        check_bklay() || check_cofbits_sat()) return 1;
+        check_magic() || check_ss_tail() || check_ss_phase() ||
+        check_walk_continuation() || check_bklay() || check_cofbits_sat()) return 1;
     printf("slabtest: plan, bkthresh wiring, phase, reciprocal, small-sieve tail,"
-           " continued-walk, row-class bucket layout and cofbits saturation gates OK\n");
+           " Q32 phase, continued-walk, row-class bucket layout and cofbits saturation gates OK\n");
     return 0;
 }

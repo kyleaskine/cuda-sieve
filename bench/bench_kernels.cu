@@ -1187,7 +1187,7 @@ __device__ __forceinline__ void ss_table_build(uint32_t *T,
     }
 }
 
-template <int CELLBITS, int ATOMIC, bool SLABBED = false, bool SSTAIL = true>
+template <int CELLBITS, int ATOMIC, bool SLABBED = false, bool SSTAIL = true, bool PHASE = false>
 __device__ void sieve_small(uint32_t *S, uint32_t region, int logI, int log_region,
                             const uint32_t *__restrict sp,
                             const uint32_t *__restrict srt,
@@ -1336,18 +1336,47 @@ __device__ void sieve_small(uint32_t *S, uint32_t region, int logI, int log_regi
      * one-step reduction would give them silently wrong residues
      * (ss_magic_build); a launch site that skipped ss_needs_tail must fail
      * loudly instead. */
-    if constexpr (!SSTAIL) {
-        if (nsplit < nsmall) __trap();
-    }
-    for (uint32_t e = nwrp + tid; e < nsmall; e += nth) {
-        const uint32_t lp = slp[e];
-        uint32_t mm;
-        const uint32_t c0 = (SSTAIL && e >= nsplit)
-            ? ss_setup<true>(e, sp, srt, sg, smag, j, ilo, kshift, evenrow, &mm)
-            : SS_SETUP(e, mm);
-        if (!mm) continue;
-        for (uint32_t c = c0; c < width; c += mm)
-            ss_add<CELLBITS,ATOMIC>(S, c, lp);
+    if constexpr (PHASE) {
+        /* Q32 fixed-point thread tier (row 74): sp[e] packs (m-1) | ((g-1)<<16) |
+         * (lp<<24), srt[e] = round(2^32 * rt / m), smag[e] = round(2^32 / m).
+         * One loop, 3 coalesced loads instead of 5, no two-step tail. */
+        const uint32_t nilo = 0u - (uint32_t)ilo;
+        for (uint32_t e = nwrp + tid; e < nsmall; e += nth) {
+            const uint32_t meta = sp[e];
+            const uint32_t root = srt[e];
+            const uint32_t unit = smag[e];
+            const uint32_t m  = (meta & 0xFFFFu) + 1u;
+            const uint32_t g  = ((meta >> 16) & 0xFFu) + 1u;
+            const uint32_t lp = meta >> 24;
+            uint32_t jj = j;
+            if (g > 1u) {
+                if (j % g) continue;
+                jj = j / g;
+            }
+            const uint32_t u = root * jj + unit * nilo + 32768u;
+            uint32_t c0 = __umulhi(u, m);
+            uint32_t mm = m;
+            if (evenrow) {
+                if (m & 1u) { if (!(c0 & 1u)) c0 += m; mm = 2u * m; }
+                else if (!(c0 & 1u)) continue;
+            }
+            for (uint32_t c = c0; c < width; c += mm)
+                ss_add<CELLBITS,ATOMIC>(S, c, lp);
+        }
+    } else {
+        if constexpr (!SSTAIL) {
+            if (nsplit < nsmall) __trap();
+        }
+        for (uint32_t e = nwrp + tid; e < nsmall; e += nth) {
+            const uint32_t lp = slp[e];
+            uint32_t mm;
+            const uint32_t c0 = (SSTAIL && e >= nsplit)
+                ? ss_setup<true>(e, sp, srt, sg, smag, j, ilo, kshift, evenrow, &mm)
+                : SS_SETUP(e, mm);
+            if (!mm) continue;
+            for (uint32_t c = c0; c < width; c += mm)
+                ss_add<CELLBITS,ATOMIC>(S, c, lp);
+        }
     }
     #undef SS_SETUP
 }
@@ -1493,7 +1522,7 @@ __device__ __forceinline__ void apply_eval_norm(const norm_t &N, int32_t ii, uin
 template <int D> struct deg_c { static constexpr int value = D; };
 
 template <int CELLBITS, int ATOMIC, int NORMMODE, bool SLABBED = false,
-          bool SSTAIL = true, bool NGATE = false>
+          bool SSTAIL = true, bool NGATE = false, bool PHASE = false>
 /* NGATE: --norm-gate's instance, which reads ngate (the init comment). A
  * template parameter, not a test of ngate, because the test alone cost both
  * sides' apply 2.5-4.0% with the gate off (finding 141) -- SSTAIL's lesson
@@ -1882,7 +1911,7 @@ __device__ __forceinline__ void apply_region_dense(
 
     /* ---- small primes: line-sieved straight into the same shared region ---- */
     if (nsmall)
-        sieve_small<CELLBITS, ATOMIC, SLABBED, SSTAIL>(S, b, logI, log_region, sp, srt, sg, slp,
+        sieve_small<CELLBITS, ATOMIC, SLABBED, SSTAIL, PHASE>(S, b, logI, log_region, sp, srt, sg, slp,
                                                smag,
                                                nsmall, nblk, nwrp, nsplit, nfold + ntab,
                                                tid, nth, j_base,
@@ -2056,7 +2085,7 @@ __device__ __forceinline__ void apply_region_dense(
 }
 
 template <int CELLBITS, int ATOMIC, int NORMMODE, bool SLABBED = false,
-          bool SSTAIL = true, bool NGATE = false>
+          bool SSTAIL = true, bool NGATE = false, bool PHASE = false>
 __global__ __launch_bounds__(512, 3)
 void k_apply(const uint32_t *__restrict buckets,
              const uint32_t *__restrict cnt, bklay_t lay,
@@ -2078,7 +2107,7 @@ void k_apply(const uint32_t *__restrict buckets,
              int rec_shift = 0)
 {
     extern __shared__ uint32_t sm[];
-    apply_region_dense<CELLBITS, ATOMIC, NORMMODE, SLABBED, SSTAIL, NGATE>(
+    apply_region_dense<CELLBITS, ATOMIC, NORMMODE, SLABBED, SSTAIL, NGATE, PHASE>(
         sm, blockIdx.x, buckets, cnt, lay, logI, log_region,
         N, CINIT, THRESH, tconst, dump, nsurv, dbg_cells, dbg_region,
         sp, srt, sg, slp, smag, nsmall, nblk, nwrp, nsplit, nfold, ntab,

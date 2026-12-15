@@ -29,7 +29,9 @@
 #include <cstdio>
 #include <cstdint>
 #include <vector>
+#include "bench.h"
 #include "plattice.cuh"
+#include "td.cuh"
 
 static int fails, checks;
 static void check(const char *what, long bad, long n)
@@ -427,6 +429,68 @@ static void run_compact_walk()
     check("compact walk exercised >32b inc & vertical", (wide_seen == 0 || vert_seen == 0) ? 1 : 0, wide_seen + vert_seen);
 }
 
+/* ---- 5. Q32 fixed-point small-prime offset, device against exact 64-bit - */
+
+struct ph_in { uint32_t m, rt, root, unit, j; int32_t ilo; };
+
+__global__ void k_ss_phase(const ph_in *in, uint32_t *out, long n)
+{
+    const long idx = blockIdx.x * (long)blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    const ph_in c = in[idx];
+    out[idx] = ss_phase_first(c.root, c.unit, c.m, c.j, c.ilo);
+}
+
+static void run_ss_phase()
+{
+    std::vector<ph_in> v;
+    static const uint32_t mods[] = {
+        2u, 3u, 4u, 5u, 7u, 8u, 255u, 256u, 257u, 4095u, 4096u,
+        32767u, 32768u, 32769u, 43690u, 43691u, 65534u, 65535u, 65536u
+    };
+    static const uint32_t js[] = { 0u, 1u, 16383u, 16384u, 32766u, 32767u };
+    static const int32_t ilos[] = { -32768, -32767, -16384, -1, 0, 1, 16384, 32767, 32768 };
+    for (uint32_t m : mods) {
+        const uint32_t u = ss_phase_unit(m);
+        const uint32_t rts[4] = { 0u, 1u, m / 2u, m - 1u };
+        for (uint32_t rt : rts) {
+            const uint32_t r = ss_phase_root(m, rt);
+            for (uint32_t j : js)
+                for (int32_t ilo : ilos)
+                    v.push_back({ m, rt, r, u, j, ilo });
+        }
+    }
+    for (int k = 0; k < 1000000; k++) {
+        const uint32_t m = 2u + (uint32_t)(rnd() % 65535u);
+        const uint32_t rt = (uint32_t)(rnd() % m);
+        const uint32_t j = (uint32_t)(rnd() & 32767u);
+        const int32_t ilo = (int32_t)(rnd() % 65537u) - 32768;
+        v.push_back({ m, rt, ss_phase_root(m, rt), ss_phase_unit(m), j, ilo });
+    }
+    const long n = (long)v.size();
+    ph_in *din = nullptr; uint32_t *dout = nullptr;
+    if (cudaMalloc(&din, n * sizeof(ph_in)) || cudaMalloc(&dout, n * 4)) {
+        cuda_ok("cudaMalloc (ss_phase)"); return;
+    }
+    cudaMemcpy(din, v.data(), n * sizeof(ph_in), cudaMemcpyHostToDevice);
+    k_ss_phase<<<(unsigned)((n + 255) / 256), 256>>>(din, dout, n);
+    std::vector<uint32_t> out(n);
+    cudaMemcpy(out.data(), dout, n * 4, cudaMemcpyDeviceToHost);
+    if (!cuda_ok("ss_phase kernel")) return;
+    cudaFree(din); cudaFree(dout);
+
+    long bad = 0;
+    for (long i = 0; i < n; i++) {
+        const ph_in &c = v[i];
+        int64_t ref = ((int64_t)c.rt * (int64_t)c.j - (int64_t)c.ilo) % (int64_t)c.m;
+        if (ref < 0) ref += (int64_t)c.m;
+        if (out[i] != (uint32_t)ref && bad++ < 5)
+            printf("    ss_phase(m=%u rt=%u j=%u ilo=%d): dev %u ref %u\n",
+                   c.m, c.rt, c.j, c.ilo, out[i], (uint32_t)ref);
+    }
+    check("ss_phase_first Q32 (device == exact mod)", bad, n);
+}
+
 int main()
 {
     printf("[xftest] the transform's fast path and its device primitives, device against host\n");
@@ -434,6 +498,7 @@ int main()
     run_fast();
     run_batch8();
     run_compact_walk();
+    run_ss_phase();
     printf("%d of %d checks failed\n", fails, checks);
     return (checks > 0 && fails == 0) ? 0 : 1;
 }

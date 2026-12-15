@@ -223,6 +223,8 @@ struct pside_t {
     uint32_t *smag;             /* ss_first reciprocals; see ss_magic_build */
     uint16_t *slp;
     uint32_t  nsmall, nblk, nwrp, nsplit, nfold, ntab, nfb;
+    int       ss_phase;         /* row 74: Q32 fixed-point thread tier packed in sp/srt/smag */
+    unsigned long long phase_q; /* row 74: q prepared with Q32 thread tier */
     unsigned long long tab_q, prep_q;   /* --tiny-table: q it was used for, of q prepared */
     unsigned long long sp_slabs[3];     /* --sparse-apply: joined slabs [0]=dense, [1]=1-row, [2]=2-row */
     unsigned long long sp_ovf_blocks;   /* --sparse-apply: joined blocks that overflowed to dense */
@@ -249,6 +251,7 @@ struct pside_t {
      * Montgomery qinv table. */
     uint32_t *sort_scratch;
     uint32_t *pre_smag[2];
+    uint32_t *pre_phase_u;
     uint32_t *pre_qinv;
     uint32_t *d_nsurv, *d_nproj;
     uint32_t *d_novf, *d_ovf_rows;      /* --sparse-apply overflow row queue */
@@ -327,6 +330,7 @@ static void pside_free(pside_t<COMPACT> *S)
     }
     free(S->sort_scratch);
     free(S->pre_smag[0]); free(S->pre_smag[1]);
+    free(S->pre_phase_u);
     free(S->pre_qinv);
     if (S->h_rb) cudaFreeHost(S->h_rb);
     for (int k = 0; k < 6; k++) if (S->ev[k]) cudaEventDestroy(S->ev[k]);
@@ -597,6 +601,7 @@ static int pipe_side_init(const fb_t *fb, const fb_t *fbs,
      * 54 KB; cudaHostAlloc per special-q would be worse than either. All five
      * arrays are packed 256-B aligned into one pinned and one device buffer so
      * pipe_side_prepare_q uploads them in a single cudaMemcpyAsync. */
+    S->ss_phase = 0;
     if (cfg->small_sieve && fbs && fbs->n) {
         const size_t n = (size_t)fbs->n;
         auto align256 = [](size_t x) -> size_t { return (x + 255u) & ~(size_t)255u; };
@@ -632,8 +637,10 @@ static int pipe_side_init(const fb_t *fb, const fb_t *fbs,
         S->sort_scratch = (uint32_t *)malloc(n * 5u * 4u);
         S->pre_smag[0]  = (uint32_t *)malloc(n * 4u);
         S->pre_smag[1]  = (uint32_t *)malloc(n * 4u);
+        S->pre_phase_u  = (uint32_t *)malloc(n * 4u);
         S->pre_qinv     = (uint32_t *)malloc(n * 4u);
-        if (!S->sort_scratch || !S->pre_smag[0] || !S->pre_smag[1] || !S->pre_qinv) {
+        if (!S->sort_scratch || !S->pre_smag[0] || !S->pre_smag[1] ||
+            !S->pre_phase_u || !S->pre_qinv) {
             fprintf(stderr, "  pipeline: out of memory for small-sieve prep tables\n");
             goto done;
         }
@@ -641,6 +648,7 @@ static int pipe_side_init(const fb_t *fb, const fb_t *fbs,
             const uint32_t p = fbs->primes[i];
             ss_magic_build(p, cfg->J, cfg->logI, 0, &S->pre_smag[0][i]);
             ss_magic_build(p, cfg->J, cfg->logI, 1, &S->pre_smag[1][i]);
+            S->pre_phase_u[i] = ss_phase_unit(p);
             S->pre_qinv[i] = pl_qinv32(p);
         }
     }
@@ -879,6 +887,7 @@ static int pipe_side_prepare_q(const fb_t *fb, const fb_t *fbs,
      * can continue past it. See the norm-width check below. */
 
 #define PERQ_CK(x) do { if (CUDA_CHECKED(x)) goto done; } while (0)
+    S->ss_phase = 0;
     if (cfg->small_sieve && fbs && fbs->n) {
         uint32_t *hsp = S->hsp, *hsrt = S->hsrt, *hsg = S->hsg;
         uint16_t *hslp = S->hslp;
@@ -925,17 +934,53 @@ static int pipe_side_prepare_q(const fb_t *fb, const fb_t *fbs,
         ss_tiers(hsp, k, cfg, &S->nblk, &S->nwrp);
         S->nsplit = ss_two_step_from(hsp, k, S->nwrp, cfg->J, cfg->logI);
         {
+            const uint32_t nw = S->nwrp;
             const uint32_t ns = S->nsplit;
             const uint32_t *pm0 = S->pre_smag[0];
             const uint32_t *pm1 = S->pre_smag[1];
             uint32_t *hsm = S->hsmag;
-            for (uint32_t i = 0; i < ns; i++) {
-                if (hsg[i] == 1u) hsm[i] = pm0[ord_idx[i]];
-                else ss_magic_build(hsp[i], cfg->J / hsg[i], cfg->logI, 0, &hsm[i]);
+            /* Row 74: Q32 fixed-point thread tier for dense side 1 when every
+             * entry in [nwrp, k) satisfies 2 <= m <= 65536, 1 <= g <= 256,
+             * lp <= 255 and geometry satisfies logI <= 16, J <= 32768. Falls
+             * back per-q to magic-multiply whenever any entry exceeds range. */
+            int use_phase = (side == 1 && cfg->logI <= 16 && cfg->J <= 32768u && nw < k);
+            if (use_phase) {
+                const char *ev = getenv("PIPE_TEST_NO_PHASE");
+                if (ev && atoi(ev) != 0) use_phase = 0;
             }
-            for (uint32_t i = ns; i < k; i++) {
-                if (hsg[i] == 1u) hsm[i] = pm1[ord_idx[i]];
-                else ss_magic_build(hsp[i], cfg->J / hsg[i], cfg->logI, 1, &hsm[i]);
+            if (use_phase) {
+                for (uint32_t i = nw; i < k; i++) {
+                    const uint32_t m = hsp[i], g = hsg[i];
+                    if (m < 2u || m > 65536u || g < 1u || g > 256u ||
+                        hslp[i] > 255u || hsrt[i] >= m) {
+                        use_phase = 0;
+                        break;
+                    }
+                }
+            }
+            if (use_phase) {
+                S->ss_phase = 1;
+                S->phase_q++;
+                for (uint32_t i = 0; i < nw; i++) {
+                    if (hsg[i] == 1u) hsm[i] = pm0[ord_idx[i]];
+                    else ss_magic_build(hsp[i], cfg->J / hsg[i], cfg->logI, 0, &hsm[i]);
+                }
+                const uint32_t *pu = S->pre_phase_u;
+                for (uint32_t i = nw; i < k; i++) {
+                    const uint32_t m = hsp[i], g = hsg[i], rt = hsrt[i];
+                    hsp[i]  = (m - 1u) | ((g - 1u) << 16) | ((uint32_t)hslp[i] << 24);
+                    hsrt[i] = ss_phase_root(m, rt);
+                    hsm[i]  = (g == 1u) ? pu[ord_idx[i]] : ss_phase_unit(m);
+                }
+            } else {
+                for (uint32_t i = 0; i < ns; i++) {
+                    if (hsg[i] == 1u) hsm[i] = pm0[ord_idx[i]];
+                    else ss_magic_build(hsp[i], cfg->J / hsg[i], cfg->logI, 0, &hsm[i]);
+                }
+                for (uint32_t i = ns; i < k; i++) {
+                    if (hsg[i] == 1u) hsm[i] = pm1[ord_idx[i]];
+                    else ss_magic_build(hsp[i], cfg->J / hsg[i], cfg->logI, 1, &hsm[i]);
+                }
             }
         }
         /* ASYNC on purpose. A synchronous cudaMemcpy on the legacy default
@@ -1218,16 +1263,21 @@ typedef struct {
  * so an instance cannot launch without its MaxDynamicSharedMemorySize or escape
  * the banner's check. */
 template <bool SLABBED>
-static auto pipe_apply_kern(int ngate, int tail, int interp = 0)
+static auto pipe_apply_kern(int ngate, int tail, int interp = 0, int phase = 0)
 {
-    if (interp)
-        return tail ? k_apply<PIPE_CELLBITS, 1, NORM_INTERP, SLABBED, true, false>
-                    : k_apply<PIPE_CELLBITS, 1, NORM_INTERP, SLABBED, false, false>;
+    if (interp) {
+        if (phase)
+            return k_apply<PIPE_CELLBITS, 1, NORM_INTERP, SLABBED, false, false, true>;
+        return tail ? k_apply<PIPE_CELLBITS, 1, NORM_INTERP, SLABBED, true, false, false>
+                    : k_apply<PIPE_CELLBITS, 1, NORM_INTERP, SLABBED, false, false, false>;
+    }
+    if (!ngate && phase)
+        return k_apply<PIPE_CELLBITS, 1, NORM_HORNER, SLABBED, false, false, true>;
     return ngate
-        ? (tail ? k_apply<PIPE_CELLBITS, 1, NORM_HORNER, SLABBED, true, true>
-                : k_apply<PIPE_CELLBITS, 1, NORM_HORNER, SLABBED, false, true>)
-        : (tail ? k_apply<PIPE_CELLBITS, 1, NORM_HORNER, SLABBED, true, false>
-                : k_apply<PIPE_CELLBITS, 1, NORM_HORNER, SLABBED, false, false>);
+        ? (tail ? k_apply<PIPE_CELLBITS, 1, NORM_HORNER, SLABBED, true, true, false>
+                : k_apply<PIPE_CELLBITS, 1, NORM_HORNER, SLABBED, false, true, false>)
+        : (tail ? k_apply<PIPE_CELLBITS, 1, NORM_HORNER, SLABBED, true, false, false>
+                : k_apply<PIPE_CELLBITS, 1, NORM_HORNER, SLABBED, false, false, false>);
 }
 
 /* Row 53 sparse side-0 apply kernels and their dense overflow fallback.
@@ -1488,6 +1538,13 @@ apply:
         const uint32_t *const app_bkt = use_u2
             ? (const uint32_t *)bk->index : (const uint32_t *)bk->bucket;
         const int rec_shift = use_u2 ? 1 : 0;
+        if (S->ss_phase && (side != 1 || ngate != NULL || sp_mode != 0)) {
+            fprintf(stderr, "  internal error: Q32 phase small-sieve table reached"
+                    " non-dense side-1 launch (side=%d ngate=%d sp_mode=%d)\n",
+                    side, ngate != NULL, sp_mode);
+            rc = -1;
+            goto done;
+        }
         if (sp_mode) {
             const uint32_t nrows = (uint32_t)sp_mode;
             SLAB_CK(cudaMemsetAsync(S->d_novf, 0, 4, st));
@@ -1517,7 +1574,8 @@ apply:
                                     norm_interp_shape_ok(cfg->logI, log_region,
                                                          (uint32_t)athr));
             auto *const apply_kern = pipe_apply_kern<SLABBED>(ngate != NULL, tail,
-                                                              use_interp);
+                                                              use_interp,
+                                                              S->ss_phase);
             apply_kern<<<nregion, athr, S->apply_smem, st>>>(
                 app_bkt, bk->cursor, lay, cfg->logI, log_region,
                 S->N, S->CINIT, S->CINIT - S->BOUND,
@@ -3549,6 +3607,10 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         for (int t = 0; t < 2; t++)
             PIPE_CK(cudaFuncSetAttribute(pipe_apply_kern<SLABBED>(0, t, 1),
                 cudaFuncAttributeMaxDynamicSharedMemorySize, (int)apply_smem));
+        PIPE_CK(cudaFuncSetAttribute(pipe_apply_kern<SLABBED>(0, 0, 1, 1),
+            cudaFuncAttributeMaxDynamicSharedMemorySize, (int)apply_smem));
+        PIPE_CK(cudaFuncSetAttribute(pipe_apply_kern<SLABBED>(0, 0, 0, 1),
+            cudaFuncAttributeMaxDynamicSharedMemorySize, (int)apply_smem));
         for (int t = 0; t < 2; t++)
             PIPE_CK(cudaFuncSetAttribute(pipe_apply_ovf_kern<SLABBED>(t),
                 cudaFuncAttributeMaxDynamicSharedMemorySize, (int)apply_smem));
@@ -3587,6 +3649,26 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                     if (n > nb_hi) nb_hi = n;
                     smem_limits |= n < n_nosmem;
                 }
+                {
+                    int n = 0, n_nosmem = 0;
+                    PIPE_CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n,
+                        pipe_apply_kern<SLABBED>(0, 0, 1, 1), apply_thr, apply_smem));
+                    PIPE_CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n_nosmem,
+                        pipe_apply_kern<SLABBED>(0, 0, 1, 1), apply_thr, 0));
+                    if (nb < 0 || n < nb) nb = n;
+                    if (n > nb_hi) nb_hi = n;
+                    smem_limits |= n < n_nosmem;
+                }
+            }
+            {
+                int n = 0, n_nosmem = 0;
+                PIPE_CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n,
+                    pipe_apply_kern<SLABBED>(0, 0, 0, 1), apply_thr, apply_smem));
+                PIPE_CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n_nosmem,
+                    pipe_apply_kern<SLABBED>(0, 0, 0, 1), apply_thr, 0));
+                if (nb < 0 || n < nb) nb = n;
+                if (n > nb_hi) nb_hi = n;
+                smem_limits |= n < n_nosmem;
             }
             if (cfg->sparse_apply) {
                 for (int t = 0; t < 2; t++) {
@@ -3606,6 +3688,20 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
             if (nb < nb_hi)
                 printf(" -- the fewest of its instances; another runs %d", nb_hi);
             printf("\n");
+            if (cfg->small_sieve && fbs1 && fbs1->n) {
+                const char *no_ph = getenv("PIPE_TEST_NO_PHASE");
+                const int ph_disabled = (no_ph && atoi(no_ph) != 0);
+                if (cfg->logI <= 16 && cfg->J <= 32768u && !ph_disabled) {
+                    printf("  small-sieve thread tier (side 1): Q32 fixed-point"
+                           " (per-q fallback if m>65536 or g>256)\n");
+                    runlog_note("ss-phase", "Q32 fixed-point (side 1)");
+                } else {
+                    const char *why = ph_disabled ? "PIPE_TEST_NO_PHASE"
+                                    : (cfg->logI > 16 ? "logI > 16" : "J > 32768");
+                    printf("  small-sieve thread tier (side 1): magic-multiply (%s)\n", why);
+                    runlog_note("ss-phase", "magic-multiply (%s)", why);
+                }
+            }
             if (cfg->sparse_apply) {
                 int sp_nb = -1, sp_hi = 0;
                 for (int r = 1; r <= 2; r++)

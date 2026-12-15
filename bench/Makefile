@@ -602,7 +602,7 @@ mulcheck: multest
 # self-check fails, every entry falls through, relations stay identical -- and
 # no CPU gate compiles the device spelling. Needs a card, like mulcheck. Rerun
 # work/twin/xfmutants.py against it after changing those primitives.
-xftest: xftest.cu plattice.cuh $(ARCH_STAMP) $(DEFS_STAMP)
+xftest: xftest.cu plattice.cuh td.cuh bench.h $(ARCH_STAMP) $(DEFS_STAMP)
 	$(NVCC) $(NVCC_FLAGS) -o $@ xftest.cu
 
 xfcheck: xftest

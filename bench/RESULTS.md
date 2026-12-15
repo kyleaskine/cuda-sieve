@@ -22193,3 +22193,52 @@ Alternating `AB/BA/AB/BA` rounds on an idle RTX 5070 (`sm_120`), inline `--cofac
 | `c147` | I14 J8192 | 300 | 5.605 | 5.590 | **−0.36%** | −0.88..+0.18% | 3/4 | −3.64% | −10.43% | 2.33 → 2.19 GB | −0.14 GB | 35,615 |
 
 All 7 jobs improved (26/28 rounds won) with zero regressions. Alongside the −1.5% to −3.8% wall-time wins across both 1-slab and 4-slab jobs, dropping NFS@Home I16 steady-state VRAM from 7.36 GB to 6.18 GB (and `c194`/`snfs301` to 5.95–6.00 GB) gives 8 GB cards over 1 GB of extra headroom to keep `--slab-fill-ahead` and interleaved `U2` enabled.
+
+
+## Finding 189 — Q32 fixed-point small-prime offset arithmetic on dense side-1 thread tier (row 74, 2026-12-15)
+
+Following GPT's sieve review (`work/sieve-review-20261215/phase.h`), we audited, lab-tested, and ported exact Q32 fixed-point offset calculation for side 1's dense small-prime thread tier (`sieve_small` inside `k_apply`, covering both `NORM_INTERP` and `NORM_HORNER`) stacked on top of Row 73 (`3dde6f1`).
+
+### 1. Encoding, exactness, and production architecture (`td.cuh`, `bench_kernels.cu`, `pipeline.cuh`)
+
+- **Exact Q32 arithmetic (`ss_phase_unit`, `ss_phase_root`, `ss_phase_first` in `td.cuh`):**
+  - For `2 <= m <= 65536`, `0 <= rt < m`, `0 <= j < 32768`, `-32768 <= ilo <= 32768`:
+    - `root = round(2^32 * rt / m) = ((rt << 32) + m/2) / m`
+    - `unit = round(2^32 / m) = ((1 << 32) + m/2) / m` (band-invariant for `g == 1`, precomputed once in `S->pre_phase_u`)
+    - `u = root * j + unit * (-ilo) + 32768` (mod `2^32`, loop-invariant `-ilo`), `c0 = __umulhi(u, m)`.
+  - Rounding error satisfies `|j * eps_r - ilo * eps_u| <= (32767 + 32768) / 2 = 32767.5`, so adding `+32768` keeps the error strictly inside `[0.5, 65535.5] < 2^32 / m` (`>= 65536`). Thus `u` never crosses a residue boundary and `floor(u * m / 2^32)` equals `(rt * j - ilo) mod m` identically across the entire domain, eliminating `SSTAIL`'s 2-step reduction and branch.
+- **Zero extra VRAM, 33% fewer thread-tier loads:** Reuses `S->sp`, `S->srt`, and `S->smag` in place for `[nwrp, nsmall)` (`sp[e]` packs `(m - 1) | ((g - 1) << 16) | (lp << 24)`, `srt[e]` holds `root`, `smag[e]` holds `unit`), cutting 5 loads (18 B/entry) to 3 coalesced loads (12 B/entry) while leaving `[0, nwrp)` (fold, table, block, and warp tiers) untouched.
+- **Per-q fallback & launch safety:** `pipe_side_prepare_q` checks `side == 1 && cfg->logI <= 16 && cfg->J <= 32768u && nw < k` and scans `[nwrp, k)` for `2 <= m <= 65536 && 1 <= g <= 256 && lp <= 255 && rt < m`. Any violation (e.g., `--bkthresh > 65536` or high prime-power `g > 256`) or `PIPE_TEST_NO_PHASE=1` falls back cleanly per-q to standard magic-multiply `k_apply`. `pipe_side_sieve_issue` guards against any non-dense side-1 launch seeing a packed table, and `cudaFuncSetAttribute` / occupancy checks register both `NORM_INTERP` and `NORM_HORNER` `PHASE=true` specializations.
+
+### 2. Multi-arch SASS and gates (`work/row74-phase/`, `work/port-r74/`)
+
+- **Fat 6-arch binary (`GPU_ARCH=all CF_LMAX=4`):** `bench/bench` = `678af502b404985a8fe0897c49dcd4f9fd0af20a28891e491917e9225c9970b3` (installed 2026-12-15 after `/code-review xhigh` passed with 0 important findings; archived at `work/port-r74/bench.r74.fat`, 39 MB vs 38 MB; 0 non-`.minnctapersm` warnings; `CF_LMAX=3` `GPU_ARCH=80` 0 warnings).
+- **Per-arch SASS audit (`sm_75..sm_120`):**
+  - Identical register and stack budgets to `PHASE=false` on every architecture (`40r / 0 B` stack on `sm_80`/`sm_86`/`sm_89`, `40r / 0..8 B` on `sm_90`, `40r / 8 B` on `sm_120`, `40..54r / 0 B` on `sm_75`, `LOCAL = 0` everywhere).
+  - Fewer static instructions and improved reconvergence structure: `sm_120` `YIELD` `3 → 2`, `BSSY` `106 → 101` (`NORM_INTERP` slabbed `10496 → 10144` insts); `sm_86`/`sm_89` `BSSY` `94 → 91` (`9136 → 8928` insts).
+  - Device SASS diff between A/B-timed lab (`a733f0cf`) and production (`678af502`): **167/167 device functions 100% instruction-identical** across all 6 architectures.
+- **Gates (all PASS):**
+  - `make -C bench check` (`work/port-r74/gate_check.log`): all gates passed, including new `slabtest` Q32 boundary gate and `xftest` 8/8 (`ss_phase_first Q32`: `0 of 1,004,104` GPU diffs vs exact 64-bit modulo).
+  - `abcheck.sh` vs Row 73 (`3bf44b88`, `work/port-r74/gate_abcheck.log`): **36/36 identical**, 0 failed, 0 skipped, 0 overflow warnings.
+  - `fillcheck.sh` (`work/port-r74/gate_fillcheck.log`): all arms byte-identical.
+  - `tunedgate.sh` (`work/port-r74/gate_tunedgate.log`): **48/48 passed**.
+  - `qhcheck.sh` (`work/port-r74/gate_qhcheck.log`): **16/16 passed** (incl. `c143.cc.mc` and `c194.cc.mc` memcheck 0 errors).
+  - `work/port-r74/gate_r74.sh` (`work/port-r74/gate_r74.log`): `c194` `NORM_INTERP` & `NORM_HORNER` Q32 vs `PIPE_TEST_NO_PHASE=1` identical (`325` rels), `c194 J=36864` fallback identical (`245` rels), `c183 --bkthresh 131072` (`m > 65536` per-q fallback) identical (`89` rels), `c183 --region 15` (64 KB opt-in SMEM) identical (`89` rels), `c183 --no-smallsieve` identical (`15` rels), and 3-mode `compute-sanitizer --tool memcheck` (`c135`, `c194` interp, `c194` horner) **0 errors**.
+
+### 3. Pinned 4-round fat A/B stacked on Row 73 (`3bf44b88` → `a733f0cf`/`678af502`, `--no-tuned`, `work/row74-phase/ab_r74_lab.log`)
+
+Alternating `AB/BA/AB/BA` rounds on an idle RTX 5070 (`sm_120`), inline `--cofactor`, 100% SHA-256 byte-identical relations on every pair (36/36):
+
+| Job | Shape / Flags | nq | OLD ms/q | NEW ms/q | Med Δ | Range | Wins | Apply Δ | Apply ms/q | HostQ ms/q | Rels |
+|---|---|---:|---:|---:|---:|---|---:|---:|---|---|---:|
+| `c194` | I16 J32768 | 32 | 79.370 | 77.070 | **−2.93%** | −3.08..−2.69% | 4/4 | −4.71% | 51.03 → 48.62 | 0.482 → 0.507 | 3,573 |
+| `nfs` | I16 J32768 | 32 | 77.830 | 75.640 | **−2.81%** | −3.38..−2.35% | 4/4 | −4.49% | 52.73 → 50.36 | 0.506 → 0.520 | 2,315 |
+| `nfs` | I16 `--norm horner` | 24 | 83.785 | 81.580 | **−2.58%** | −3.07..−2.41% | 4/4 | −4.23% | 58.71 → 56.23 | 0.475 → 0.487 | 1,730 |
+| `AS276` | I16 J32768 | 32 | 85.620 | 83.610 | **−2.35%** | −2.53..−2.19% | 4/4 | −5.13% | 55.29 → 52.45 | 0.473 → 0.476 | 3,793 |
+| `de222b73` | I16 J16384 `--sq-side 0` | 32 | 46.230 | 45.450 | **−1.72%** | −1.86..−1.49% | 4/4 | −4.60% | 25.38 → 24.21 | 0.440 → 0.457 | 3,369 |
+| `snfs301` | I16 J32768 | 32 | 115.070 | 113.765 | **−1.09%** | −1.34..−1.06% | 4/4 | −3.97% | 65.88 → 63.27 | 0.460 → 0.466 | 3,525 |
+| `c183` | I15 J8192 | 128 | 13.350 | 13.240 | **−0.90%** | −1.20..−0.68% | 4/4 | −0.78% | 5.64 → 5.60 | 0.279 → 0.280 | 3,926 |
+| `AS1560` | I14 J8192 | 510 | 9.445 | 9.415 | **−0.42%** | −0.53..+0.21% | 3/4 | −0.54% | 3.86 → 3.84 | 0.147 → 0.155 | 95,895 |
+| `c135` | I13 J4096 | 1200 | 2.035 | 2.020 | **−0.49%** | −1.46..+0.50% | 2/4 | −1.10% | 0.82 → 0.81 | 0.102 → 0.100 | 176,463 |
+
+All 9 configurations improved (33/36 rounds won, 28/28 on every I15/I16 job) with neutral host preparation and zero regressions. Combined with Row 73 (`bf35c54` → `678af502`), steady-state wall time is down ~**5.0%** on `nfs` and `c194` (with 0.95–1.18 GB VRAM saved), ~**3.7%** on `snfs301` (−1.07 GB), ~**4.3%** on `AS1560-2050` (−1.22 GB), and ~**2.3%** on `c183` (−0.52 GB).

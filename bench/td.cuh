@@ -354,6 +354,50 @@ static inline int ss_needs_tail(uint32_t nsplit, uint32_t nsmall)
     return nsplit < nsmall;
 }
 
+/* ---- Q32 fixed-point small-prime offset (row 74) ------------------------ *
+ *
+ * Exact replacement for ss_first's 1- and 2-step magic reduction on the dense
+ * side-1 thread tier when 2 <= m <= 65536, 0 <= j < 32768, -32768 <= ilo <= 32768,
+ * 0 <= rt < m (covers every job up through I16 J=32768):
+ *
+ *   root = round(2^32 * rt / m) = ((rt << 32) + m/2) / m
+ *   unit = round(2^32 / m)      = ((1 << 32)  + m/2) / m
+ *   u    = (root * j - unit * ilo + 32768) mod 2^32
+ *   c0   = floor(u * m / 2^32)  = __umulhi(u, m)
+ *
+ * Proof: |eps_r|, |eps_u| <= 1/2, so |j*eps_r - ilo*eps_u| <=
+ * (32767 + 32768)/2 = 32767.5. Adding +32768 puts the phase error strictly in
+ * [0.5, 65535.5], strictly below the step between adjacent residues
+ * 2^32 / m >= 65536, so u never crosses a residue boundary and floor(u*m/2^32)
+ * recovers (rt*j - ilo) mod m identically. */
+static inline uint32_t ss_phase_unit(uint32_t m)
+{
+    return (m >= 2u && m <= 65536u)
+        ? (uint32_t)(((1ull << 32) + (uint64_t)(m >> 1)) / (uint64_t)m)
+        : 0u;
+}
+
+static inline uint32_t ss_phase_root(uint32_t m, uint32_t rt)
+{
+    return (uint32_t)((((uint64_t)rt << 32) + (uint64_t)(m >> 1)) / (uint64_t)m);
+}
+
+#ifdef __CUDACC__
+__host__ __device__ static __forceinline__
+#else
+static inline
+#endif
+uint32_t ss_phase_first(uint32_t root, uint32_t unit, uint32_t m,
+                        uint32_t j, int32_t ilo)
+{
+    const uint32_t u = root * j + unit * (0u - (uint32_t)ilo) + 32768u;
+#ifdef __CUDA_ARCH__
+    return __umulhi(u, m);
+#else
+    return (uint32_t)(((uint64_t)u * (uint64_t)m) >> 32);
+#endif
+}
+
 #if defined(__CUDACC__)
 
 static inline uint32_t td_inv_odd32(uint32_t m)
