@@ -323,12 +323,117 @@ static void run_batch8()
     check("pl_transform_batch8, host == pl_transform_enc", nbad, ncase);
 }
 
+/* ---- 4. compact 8-byte walk encoding, device against host & pl_next64 -- */
+
+struct cw_in { uint32_t p, r, J, slabJ; int logI; };
+struct cw_out { uint64_t hash; uint32_t cnt, w, s; };
+
+__global__ void k_compact_walk(const cw_in *in, cw_out *out, long n)
+{
+    const long idx = blockIdx.x * (long)blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    const cw_in c = in[idx];
+    const uint32_t I = 1u << c.logI, Imask = I - 1u;
+    const plat_t P = pl_make(c.p, c.r, c.logI);
+    const plat_c_t pc = pl_pack(P, Imask);
+    const plat_c_dec_t pd = pl_unpack(pc, Imask);
+    uint32_t cur = pl_clip_walk32(pl_first64(&P, c.logI));
+    uint64_t h = 0x9e3779b97f4a7c15ull, base = 0;
+    uint32_t cnt = 0;
+    for (uint32_t j0 = 0; j0 < c.J; j0 += c.slabJ) {
+        const uint32_t rows = (c.J - j0 < c.slabJ) ? (c.J - j0) : c.slabJ;
+        const uint32_t sx = I * rows;
+        uint32_t x = cur;
+        while (x < sx) {
+            const uint64_t gx = base + x;
+            h = (h ^ (gx + 0x9e3779b97f4a7c15ull)) * 0xbf58476d1ce4e5b9ull;
+            cnt++;
+            x = pl_next_c(x, pd, Imask);
+        }
+        cur = x - sx;
+        base += sx;
+    }
+    cw_out r; r.hash = h; r.cnt = cnt; r.w = pc.w; r.s = pc.s;
+    out[idx] = r;
+}
+
+static void run_compact_walk()
+{
+    std::vector<cw_in> v;
+    const struct { int logI; uint32_t J, slabJ; } shapes[] = {
+        { 13,  4096u,  4096u },
+        { 14,  8192u,  2049u },
+        { 15, 16384u,  4095u },
+        { 16, 32768u,  8192u },
+        { 16, 32768u,  8191u },
+    };
+    for (const auto &sh : shapes) {
+        const uint32_t I = 1u << sh.logI;
+        /* Include r == 0 (PL_VERTICAL), small/medium/large primes up to 4e8 */
+        for (int k = 0; k < 4096; k++) {
+            uint32_t p;
+            if (k < 16)       p = I + (uint32_t)k * 2u + 1u;
+            else if (k < 512) p = I + (uint32_t)(rnd() % (I * 8u));
+            else if (k < 2048) p = 1000000u + (uint32_t)(rnd() % 50000000u);
+            else              p = 100000000u + (uint32_t)(rnd() % 300000000u);
+            p |= 1u;
+            uint32_t r = (k % 64 == 0) ? 0u : (k % 64 == 1) ? (p - 1u) : (uint32_t)(rnd() % p);
+            cw_in c = { p, r, sh.J, sh.slabJ, sh.logI };
+            v.push_back(c);
+        }
+    }
+    const long n = (long)v.size();
+    cw_in *din = nullptr; cw_out *dout = nullptr;
+    if (cudaMalloc(&din, n * sizeof(cw_in)) || cudaMalloc(&dout, n * sizeof(cw_out))) {
+        cuda_ok("cudaMalloc (compact_walk)"); return;
+    }
+    cudaMemcpy(din, v.data(), n * sizeof(cw_in), cudaMemcpyHostToDevice);
+    k_compact_walk<<<(unsigned)((n + 255) / 256), 256>>>(din, dout, n);
+    std::vector<cw_out> out(n);
+    cudaMemcpy(out.data(), dout, n * sizeof(cw_out), cudaMemcpyDeviceToHost);
+    if (!cuda_ok("compact_walk kernel")) return;
+    cudaFree(din); cudaFree(dout);
+
+    long bad = 0, wide_seen = 0, vert_seen = 0;
+    for (long i = 0; i < n; i++) {
+        const cw_in c = v[i];
+        const uint32_t I = 1u << c.logI, Imask = I - 1u;
+        const uint64_t xmax = (uint64_t)I * c.J;
+        const plat_t P = pl_make(c.p, c.r, c.logI);
+        if (P.inc_step == PL_VERTICAL) vert_seen++;
+        if ((P.inc_warp != PL_INVALID && P.inc_warp > 0xFFFFFFFFull) ||
+            (P.inc_step != PL_VERTICAL && P.inc_step > 0xFFFFFFFFull))
+            wide_seen++;
+        uint64_t x = pl_first64(&P, c.logI);
+        uint64_t h = 0x9e3779b97f4a7c15ull;
+        uint32_t cnt = 0;
+        while (x < xmax) {
+            h = (h ^ (x + 0x9e3779b97f4a7c15ull)) * 0xbf58476d1ce4e5b9ull;
+            cnt++;
+            x = pl_next64(x, &P, Imask);
+        }
+        const plat_c_t pc = pl_pack(P, Imask);
+        if (out[i].cnt != cnt || out[i].hash != h ||
+            out[i].w != pc.w || out[i].s != pc.s) {
+            if (bad++ < 5)
+                printf("    compact_walk(p=%u r=%u logI=%d J=%u slabJ=%u): "
+                       "dev(%u,%016llx) vs ref(%u,%016llx)\n",
+                       c.p, c.r, c.logI, c.J, c.slabJ,
+                       out[i].cnt, (unsigned long long)out[i].hash,
+                       cnt, (unsigned long long)h);
+        }
+    }
+    check("compact 8B walk (device == pl_next64)", bad, n);
+    check("compact walk exercised >32b inc & vertical", (wide_seen == 0 || vert_seen == 0) ? 1 : 0, wide_seen + vert_seen);
+}
+
 int main()
 {
     printf("[xftest] the transform's fast path and its device primitives, device against host\n");
     run_prim();
     run_fast();
     run_batch8();
+    run_compact_walk();
     printf("%d of %d checks failed\n", fails, checks);
     return (checks > 0 && fails == 0) ? 0 : 1;
 }

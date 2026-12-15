@@ -222,6 +222,102 @@ PL_FN uint64_t pl_first64(const plat_t *P, int logI)
     return pl_next64((uint64_t)1 << (logI - 1), P, (1u << logI) - 1);
 }
 
+/* ---- compact walk encoding for whole rectangles I * J <= 2^31 (row 73) -- *
+ *
+ * Full-width Franke-Kleinjung reduction (pl_make) still computes exact 64-bit
+ * increments. When the whole sieve rectangle satisfies I * J <= 2^31 (every
+ * job up through I16 J=32768), we compress each walk entry from 24 bytes to 8
+ * bytes (one aligned 64-bit load) and each slabbed continuation cursor from 8
+ * bytes to 4 bytes:
+ *
+ *   - Increments < 2^31 are stored verbatim; increments >= 2^31 are tagged
+ *     with PL_COMPACT_END | (inc & (I - 1)) so the strip thresholds still
+ *     decode identically from the low logI bits while the jump itself clips
+ *     to PL_COMPACT_END = 2^31.
+ *   - Sentinels: w == 0 denotes PL_INVALID (g > 1, empty walk); s == UINT32_MAX
+ *     denotes PL_VERTICAL (i1 >= I). Because bucketed primes have p >= I
+ *     (bkthresh >= I), pl_reduce gives j0 >= 1 (inc_warp >= 1) and for
+ *     logI <= 30, PL_COMPACT_END | (inc_step & (I - 1)) < UINT32_MAX, so both
+ *     sentinels are disjoint from every valid encoded increment.
+ *   - Any in-range position has x < I * J <= 2^31, so x + step <= 2^32 - 1
+ *     (never wraps uint32_t). After a terminal jump (step == 2^31), x stays
+ *     >= xmax through the final slab even after subtracting all preceding
+ *     slab lengths, because sum(xmax) = I * J <= 2^31.
+ *
+ * Rectangles with I * J > 2^31 (e.g. I17 or J = 65536 at I16) keep the wide
+ * 24-byte plat_t and 64-bit walk cursors. */
+#define PL_COMPACT_END 0x80000000u
+
+#ifdef __CUDACC__
+typedef struct __align__(8) { uint32_t w, s; } plat_c_t;
+#else
+typedef struct { uint32_t w, s; } plat_c_t;
+#endif
+
+typedef struct { uint32_t w, s, both, bw, bs; } plat_c_dec_t;
+
+PL_FN uint32_t pl_pack_delta(uint64_t d, uint32_t Imask)
+{
+    return d < (uint64_t)PL_COMPACT_END
+        ? (uint32_t)d
+        : (PL_COMPACT_END | ((uint32_t)d & Imask));
+}
+
+PL_FN plat_c_t pl_pack(plat_t P, uint32_t Imask)
+{
+    plat_c_t r;
+    r.w = (P.inc_warp == PL_INVALID)  ? 0u         : pl_pack_delta(P.inc_warp, Imask);
+    r.s = (P.inc_step == PL_VERTICAL) ? UINT32_MAX : pl_pack_delta(P.inc_step, Imask);
+    return r;
+}
+
+PL_FN plat_c_dec_t pl_unpack(plat_c_t P, uint32_t Imask)
+{
+    plat_c_dec_t d;
+    d.bs = (0u - P.w) & Imask;
+    d.bw = (P.s == UINT32_MAX) ? 0u : (Imask + 1u) - (P.s & Imask);
+    d.w  = (P.w < PL_COMPACT_END) ? P.w : PL_COMPACT_END;
+    d.s  = (P.s < PL_COMPACT_END) ? P.s : PL_COMPACT_END;
+    {
+        const uint64_t total = (uint64_t)d.w + (uint64_t)d.s;
+        d.both = total < (uint64_t)PL_COMPACT_END ? (uint32_t)total : PL_COMPACT_END;
+    }
+    return d;
+}
+
+PL_FN uint32_t pl_next_c(uint32_t x, plat_c_dec_t d, uint32_t Imask)
+{
+    const uint32_t i = x & Imask;
+    return x + (i < d.bw ? d.s : (i < d.bs ? d.both : d.w));
+}
+
+PL_FN uint32_t pl_first_c(plat_c_dec_t d, int logI)
+{
+    return pl_next_c(1u << (logI - 1), d, (1u << logI) - 1u);
+}
+
+PL_FN uint32_t pl_clip_walk32(uint64_t x)
+{
+    return x < (uint64_t)PL_COMPACT_END ? (uint32_t)x : PL_COMPACT_END;
+}
+
+#ifdef __cplusplus
+template <bool COMPACT>
+struct pl_traits {
+    typedef plat_t   entry_t;
+    typedef plat_t   dec_t;
+    typedef uint64_t walk_t;
+    static constexpr uint64_t walk_invalid = UINT64_MAX;
+};
+template <>
+struct pl_traits<true> {
+    typedef plat_c_t     entry_t;
+    typedef plat_c_dec_t dec_t;
+    typedef uint32_t     walk_t;
+    static constexpr uint32_t walk_invalid = UINT32_MAX;
+};
+#endif
+
 /* Rows from a row whose strip offset is `off` to the first row that holds a
  * strip point: the least t >= 0 with (off + t*rt) mod q < I, for off, rt < q
  * and q >= I (the row tier's lattice i + I/2 == (rt*j + I/2) mod q). The

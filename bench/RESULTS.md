@@ -22144,3 +22144,52 @@ At 88467db, tunecheck failed 103 of 154 on Greg's node, and its `/bin/sh` is GNU
 
 - **de222b73 on the H200, after this commit.** The job is `work/sfagrid-20261124/de222b73.job` (fingerprint 42dfda87feb6dea9). Its roots come from `fbgen_gpu --poly de222b73.job --lim 250000000 --maxbits 16 --out de222b73.roots1.m16`. The job line is the 5080's: `--pipeline --cofactor --poly de222b73.job --sq-side 0 --qrange 40000000:40002252 --fb1 de222b73.roots1.m16 --logI 16 --J 16384`. Two runs are wanted: the standard grid tune, and `-n -a "NOSA=--no-sparse-apply NONI=--norm,horner"` to confirm the new default on a second job.
 - **An H100,** for the per-architecture claim.
+
+
+## Finding 188 — Compact 8-byte lattice walks (`plat_c_t`) and 4-byte continuation cursors (row 73, 2026-12-15)
+
+Following GPT's sieve review (`work/sieve-review-20261215/`), we ported exact 8-byte walk compression (`plat_c_t`) and 4-byte slab continuation cursors into production for every pipeline plan whose whole sieve rectangle satisfies `I * J <= 2^31` (every job up through `I16, J = 32768`), with automatic dispatch to the existing wide 24-byte `plat_t` / 64-bit cursor path when `I * J > 2^31`.
+
+### 1. Encoding and production architecture (`plattice.cuh`, `bench_kernels.cu`, `td.cuh`, `pipeline.cuh`)
+
+- **Full-width reduction preserved:** `pl_make(m, rt, logI)` still computes exact 64-bit Franke–Kleinjung increments (`inc_warp`, `inc_step`).
+- **8-byte `plat_c_t` (`__align__(8) { uint32_t w, s; }`):**
+  - Increments `< 2^31` (`PL_COMPACT_END = 0x80000000u`) are stored verbatim.
+  - Increments `>= 2^31` are stored as `PL_COMPACT_END | ((uint32_t)inc & (I - 1))`, preserving the exact low `logI` strip bits so `pl_unpack` recovers `bound_step = (-w) & mask` and `bound_warp = (s == UINT32_MAX) ? 0 : I - (s & mask)` identically while clipping `w`, `s`, and `both = w + s` once outside the inner loop to `2^31`.
+  - Sentinels `w == 0` (`PL_INVALID`) and `s == UINT32_MAX` (`PL_VERTICAL`) are disjoint from every valid encoded increment (`bkthresh >= I` guarantees `j0 >= 1` so `inc_warp >= 1`, and `logI <= 30` guarantees `0x80000000u | (d & mask) < UINT32_MAX`).
+  - Any in-range position has `x < I * J <= 2^31`, so `x + step <= 2^32 - 1` never wraps `uint32_t`, and any terminal jump (`>= 2^31`) stays `>= xmax` through the final slab after subtracting every preceding slab's `xmax` (since `sum(xmax) = I * J <= 2^31`).
+- **Type-safe templated dispatch (`pl_traits<COMPACT>`):**
+  - `k_transform`, `fill_walk_thread`, `k_fill_atomic`, `k_fill_s0_dyn`, `k_fill_merged`, `k_rows_walk_next`, `rs_walk_one`, `k_resieve_scatter`, and `k_resieve_scatter_coarse` are templated on `bool COMPACT = false`, leaving standalone harness paths untouched with zero pointer casts.
+  - `run_pipeline` dispatches one-slab plans (`plan.enabled == 0`, which always satisfy `I * J <= 2^31` by `slab_area_jmax`) to `run_pipeline_impl<false, true>`, multi-slab plans with `I * J <= 2^31` to `run_pipeline_impl<true, true>`, and `I * J > 2^31` (or `PIPE_TEST_WIDE_WALK=1` for testing) to `run_pipeline_impl<true, false>`, logging `walk-state` in both stdout and the run log.
+  - Under `SLABBED`, `rs_walk_one` checks `walk_cur[k] >= xmax` before loading/unpacking `plat[k]`, and both fill and resieve check invalid entries before `pl_unpack`.
+
+### 2. Multi-arch SASS and gates (`work/port-r73/`)
+
+- **Fat 6-arch binary (`GPU_ARCH=all CF_LMAX=4`):** `bench/bench` = `3bf44b8865cd986225a720054ec367097f5aa7d14948c255cafeca12c7e07e7b` (installed 2026-12-15 after `/code-review xhigh` reported 0 important findings; archived at `work/port-r73/bench.r73.fat`; clean `HEAD` `bf35c54` fat baseline `50585eb08f0123d37573eda260787d71a8525196d5afd7582e390d68b00125b7` archived at `work/port-r73/bench.base.bf35c54`). Binary size 38 MB vs 37 MB; 0 non-`.minnctapersm` warnings.
+- **Per-arch SASS resource audit (`cuobjdump --dump-resource-usage`, `sm_75..sm_120`):** **0 B stack / 0 B local (0 spills)** across all 6 architectures for `k_transform` (24–34r), `k_fill_atomic` (24–40r), `k_fill_s0_dyn` (31–40r), `k_fill_merged` (31–40r), `k_resieve_scatter_coarse` (32–40r), and `k_resieve_scatter` (39–55r). `CF_LMAX=3` (`GPU_ARCH=80`) compiled cleanly with 0 warnings.
+- **Unit & pipeline gates (all PASS):**
+  - `make -C bench check` (`work/port-r73/gate_check.log`): all gates passed, including new `verify_walk_slabs` compact monolithic + multi-slab + sentinel + `I*J == 2^31` wide-increment checks (`slabtest`) and new `xftest` GPU-vs-`pl_next64` compact walk test (0 of 20,480 diffs across `logI = 13..16`, exercising 988 `>32b`-increment and vertical walks).
+  - `abcheck.sh` vs `50585eb0` (`work/port-r73/gate_abcheck.log`): **36/36 identical**, 0 failed, 0 skipped, 0 overflow warnings.
+  - `fillcheck.sh` (`work/port-r73/gate_fillcheck.log`): all arms byte-identical.
+  - `tunedgate.sh` (`work/port-r73/gate_tunedgate.log`): **48/48 passed**.
+  - `qhcheck.sh` (`work/port-r73/gate_qhcheck.log`): **16/16 passed** (0 errors on `c143.cc.mc` and `c194.cc.mc`).
+  - `work/port-r73/gate_r73.sh` (`work/port-r73/gate_r73.log`):
+    - Real `I * J > 2^31` (`c194`, `J = 36864`): auto-dispatched to `wide`, byte-identical (`245` rels) to `50585eb0`.
+    - `PIPE_TEST_WIDE_WALK=1` parity on `c183 --slab-j 4096 --fill-rows 4 --no-resieve-rows` (`k_rows_walk_next`, `126` rels), `c194` default (`--slab-fill-ahead` + `k_fill_s0_dyn` + `U2`, `325` rels), and `c194 --no-fill-s0-dyn --fill-u2` (`k_fill_atomic` + `U2`, `325` rels): 100% byte-identical.
+    - 4-mode `compute-sanitizer --tool memcheck`: **0 errors** on 1-slab compact (`c135`), multi-slab compact (`c194` SFA+`s0_dyn`+`U2`), multi-slab compact `k_rows_walk_next` (`c183`), and multi-slab wide fallback (`PIPE_TEST_WIDE_WALK=1`, `c183`).
+
+### 3. Pinned 4-round fat A/B on RTX 5070 (`50585eb0` → `3bf44b88`, `--no-tuned`, `work/port-r73/ab_r73_port.log`)
+
+Alternating `AB/BA/AB/BA` rounds on an idle RTX 5070 (`sm_120`), inline `--cofactor`, 100% SHA-256 byte-identical relations on every pair (28/28):
+
+| Job | Shape | nq | OLD ms/q | NEW ms/q | Med Δ | Range | Wins | Fill Δ | Resieve Δ | Steady VRAM | Saved | Rels |
+|---|---|---:|---:|---:|---:|---|---:|---:|---:|---|---:|---:|
+| `AS1560-2050` | I14 J8192 | 510 | 9.840 | 9.455 | **−3.77%** | −3.96..−3.25% | 4/4 | −6.83% | −7.86% | 4.32 → 3.10 GB | **−1.22 GB** | 95,895 |
+| `snfs301` | I16 J32768 | 32 | 118.175 | 115.345 | **−2.42%** | −2.54..−2.27% | 4/4 | −7.43% | −7.96% | 7.07 → 6.00 GB | **−1.07 GB** | 3,525 |
+| `nfs` | I16 J32768 | 32 | 79.640 | 78.095 | **−1.93%** | −2.04..−1.89% | 4/4 | −3.51% | −8.39% | 7.36 → 6.18 GB | **−1.18 GB** | 2,315 |
+| `c135` | I13 J4096 | 1200 | 2.105 | 2.085 | **−1.67%** | −5.43..+0.97% | 3/4 | −3.13% | −13.59% | 1.65 → 1.59 GB | −0.06 GB | 176,463 |
+| `c194` | I16 J32768 | 32 | 81.140 | 79.810 | **−1.64%** | −1.87..−1.38% | 4/4 | −2.93% | −7.81% | 6.90 → 5.95 GB | **−0.95 GB** | 3,573 |
+| `c183` | I15 J8192 | 128 | 13.545 | 13.340 | **−1.55%** | −1.55..−1.40% | 4/4 | −3.60% | −7.65% | 3.75 → 3.23 GB | **−0.52 GB** | 3,926 |
+| `c147` | I14 J8192 | 300 | 5.605 | 5.590 | **−0.36%** | −0.88..+0.18% | 3/4 | −3.64% | −10.43% | 2.33 → 2.19 GB | −0.14 GB | 35,615 |
+
+All 7 jobs improved (26/28 rounds won) with zero regressions. Alongside the −1.5% to −3.8% wall-time wins across both 1-slab and 4-slab jobs, dropping NFS@Home I16 steady-state VRAM from 7.36 GB to 6.18 GB (and `c194`/`snfs301` to 5.95–6.00 GB) gives 8 GB cards over 1 GB of extra headroom to keep `--slab-fill-ahead` and interleaved `U2` enabled.

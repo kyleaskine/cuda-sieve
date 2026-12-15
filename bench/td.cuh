@@ -792,38 +792,56 @@ __global__ void k_emit_ranked_sum(const uint32_t *__restrict bits,
  * set of (survivor, prime) pairs is unchanged: a coarse bit is clear only
  * when every summary bit under it is.
  */
-template <int UNROLL, bool SLABBED, bool COARSE>
+template <int UNROLL, bool SLABBED, bool COARSE, bool COMPACT = false>
 __device__ __forceinline__ unsigned long long
-rs_walk_one(uint32_t k, const plat_t *__restrict plat,
+rs_walk_one(uint32_t k, const typename pl_traits<COMPACT>::entry_t *__restrict plat,
             const uint32_t *__restrict primes, const uint8_t *__restrict ispow,
             uint32_t xmax, int logI, uint32_t Imask,
             const uint32_t *__restrict summary, const uint32_t *__restrict bits,
             const uint32_t *__restrict gbase, uint32_t *__restrict plist,
             uint32_t *__restrict pcnt, uint32_t K, int log_gran,
-            const uint64_t *__restrict walk_cur,
+            const typename pl_traits<COMPACT>::walk_t *__restrict walk_cur,
             const uint32_t *__restrict s_coarse, int cshift)
 {
+    typedef typename pl_traits<COMPACT>::walk_t walk_t;
     const uint32_t NONE = 0xFFFFFFFFu;      /* local x < 2^31, cannot collide */
-    plat_t P = plat[k];
-    if (P.inc_warp == PL_INVALID) return 0;
     if (ispow && ispow[k]) return 0;
 
     /* Resieve never carries walk state forward, so the only slab difference is
-     * WHERE the walk starts -- one loop serves both. The walk itself is 64-bit
-     * in both, for the reason measured in k_fill_atomic: pl_next's saturating
-     * add is a branch per increment and pl_next64's is not. The run-ahead
-     * buffer stays uint32 because every in-slab position is below 2^31. */
-    uint64_t x;
-    if constexpr (SLABBED) x = walk_cur[k];   /* may already be past xmax */
-    else                   x = pl_first64(&P, logI);
+     * WHERE the walk starts -- one loop serves both. Under SLABBED, check
+     * walk_cur[k] >= xmax before loading/unpacking plat[k] so primes with zero
+     * hits in this slab skip the walk-parameter load entirely (PL_INVALID
+     * entries hold walk_invalid >= xmax). The run-ahead buffer stays uint32
+     * because every in-slab position is below 2^31. */
+    walk_t x;
+    if constexpr (SLABBED) {
+        x = walk_cur[k];
+        if (x >= xmax) return 0;
+    }
+    typename pl_traits<COMPACT>::dec_t P;
+    if constexpr (COMPACT) {
+        const plat_c_t enc = plat[k];
+        if (!enc.w) return 0;
+        P = pl_unpack(enc, Imask);
+        if constexpr (!SLABBED) x = pl_first_c(P, logI);
+    } else {
+        P = plat[k];
+        if (P.inc_warp == PL_INVALID) return 0;
+        if constexpr (!SLABBED) x = pl_first64(&P, logI);
+    }
     unsigned long long ovf = 0;
     while (x < xmax) {
         uint32_t xs[UNROLL], hit[UNROLL];
 
         #pragma unroll
         for (int u = 0; u < UNROLL; u++) {
-            if (x < xmax) { xs[u] = (uint32_t)x; x = pl_next64(x, &P, Imask); }
-            else xs[u] = NONE;
+            if (x < xmax) {
+                xs[u] = (uint32_t)x;
+                if constexpr (COMPACT) x = pl_next_c(x, P, Imask);
+                else                   x = pl_next64(x, &P, Imask);
+            } else {
+                xs[u] = NONE;
+            }
         }
         if constexpr (COARSE) {
             /* shared memory first; only a step whose coarse bit is set loads
@@ -866,8 +884,8 @@ rs_walk_one(uint32_t k, const plat_t *__restrict plat,
     return ovf;
 }
 
-template <int UNROLL, bool SLABBED = false>
-__global__ void k_resieve_scatter(const plat_t *__restrict plat,
+template <int UNROLL, bool SLABBED = false, bool COMPACT = false>
+__global__ void k_resieve_scatter(const typename pl_traits<COMPACT>::entry_t *__restrict plat,
                                   const uint32_t *__restrict primes,
                                   const uint8_t *__restrict ispow,
                                   uint32_t n, uint32_t xmax, int logI,
@@ -879,14 +897,14 @@ __global__ void k_resieve_scatter(const plat_t *__restrict plat,
                                   uint32_t K,
                                   unsigned long long *__restrict noverflow,
                                   int log_gran,
-                                  const uint64_t *__restrict walk_cur)
+                                  const typename pl_traits<COMPACT>::walk_t *__restrict walk_cur)
 {
     const uint32_t Imask = (1u << logI) - 1;
     const uint64_t stride = bench_grid_stride_x();
     unsigned long long ovf = 0;
 
     for (uint64_t kk = bench_grid_thread_x(); kk < n; kk += stride) {
-        ovf += rs_walk_one<UNROLL, SLABBED, false>(
+        ovf += rs_walk_one<UNROLL, SLABBED, false, COMPACT>(
             (uint32_t)kk, plat, primes, ispow, xmax, logI, Imask,
             summary, bits, gbase, plist, pcnt, K, log_gran, walk_cur,
             nullptr, 0);
@@ -908,9 +926,9 @@ __global__ void k_resieve_scatter(const plat_t *__restrict plat,
  *
  * __launch_bounds__(512, 3) keeps 40 regs / 0 B stack (3 blocks/SM) on
  * sm_80..120; caller must launch with PIPE_RS_THREADS == 512 (whole warps). */
-template <int UNROLL, bool SLABBED>
+template <int UNROLL, bool SLABBED, bool COMPACT = false>
 __global__ __launch_bounds__(512, 3)
-void k_resieve_scatter_coarse(const plat_t *__restrict plat,
+void k_resieve_scatter_coarse(const typename pl_traits<COMPACT>::entry_t *__restrict plat,
                               const uint32_t *__restrict primes,
                               const uint8_t *__restrict ispow,
                               uint32_t n, uint32_t xmax, int logI,
@@ -922,7 +940,7 @@ void k_resieve_scatter_coarse(const plat_t *__restrict plat,
                               uint32_t K,
                               unsigned long long *__restrict noverflow,
                               int log_gran,
-                              const uint64_t *__restrict walk_cur,
+                              const typename pl_traits<COMPACT>::walk_t *__restrict walk_cur,
                               const uint32_t *__restrict coarse,
                               uint32_t ncoarse, int cshift,
                               uint32_t *__restrict d_next,
@@ -953,7 +971,7 @@ void k_resieve_scatter_coarse(const plat_t *__restrict plat,
         const uint32_t k = (w << 5) + lane;
         w++;
         if (k < n) {
-            ovf += rs_walk_one<UNROLL, SLABBED, true>(
+            ovf += rs_walk_one<UNROLL, SLABBED, true, COMPACT>(
                 k, plat, primes, ispow, xmax, logI, Imask,
                 summary, bits, gbase, plist, pcnt, K, log_gran, walk_cur,
                 s_coarse, cshift);

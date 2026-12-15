@@ -179,14 +179,17 @@ static void pipe_try_checkpoint(const poly_t *P, const bench_cfg_t *cfg,
                 cfg->relations);
 }
 
-typedef struct {
-    uint32_t *primes, *roots;
-    plat_t   *plat;
+template <bool COMPACT>
+struct pside_t {
+    typedef typename pl_traits<COMPACT>::entry_t plat_type;
+    typedef typename pl_traits<COMPACT>::walk_t  walk_type;
+    uint32_t  *primes, *roots;
+    plat_type *plat;
     /* Present only in the slabbed specialization. fill advances walk_cur into
      * walk_next; resieve replays walk_cur. Then, single-queued, the host swaps
      * the two pointers after the slab; under --q-pipeline the three buffers
      * (with walk_spare) turn at the issue point instead (pside_rotate_walk). */
-    uint64_t *walk_cur, *walk_next;
+    walk_type *walk_cur, *walk_next;
     /* --fill-rows: the first nrow bucketed entries (q < fill_rows * I) are
      * filled by k_fill_rows from their transformed roots, written here by
      * k_transform; k_fill_atomic walks the rest. nrow == 0 is the old fill.
@@ -204,16 +207,16 @@ typedef struct {
      * reads this slab's output (walk_next) and writes its own, so three are
      * live. pside_rotate_walk turns them at every issue point. NULL unless
      * the pipeline was granted on a slabbed plan. */
-    plat_t   *plat_alt;
-    uint32_t *rowrt_alt;
-    uint64_t *walk_spare;
+    plat_type *plat_alt;
+    uint32_t  *rowrt_alt;
+    walk_type *walk_spare;
     /* --slab-fill-ahead, side 1 only: the fourth walk-cursor buffer. The
      * next slab's fill runs ahead, beside this slab's apply, so four are
      * live: the previous slab's start (its TD), this slab's start (its TD,
      * next), this slab's output (the ahead fill's input) and the ahead
      * fill's output, which is walk_x. pside_rotate_walk turns four when it
      * is set. NULL otherwise. */
-    uint64_t *walk_x;
+    walk_type *walk_x;
     uint32_t *survbits;
     uint8_t  *logp;             /* each entry's log, which fill writes into its bucket records */
     uint32_t *sp, *srt, *sg;
@@ -272,12 +275,13 @@ typedef struct {
      * overwrite their transform timing. [0] and [1] are plat/plat_alt (and
      * rowrt/rowrt_alt, ev[0]/ev[4]) as allocated; pside_use_set points the
      * side at one. Empty unless granted; pside_release_sets undoes it. */
-    plat_t     *xplat[3];
+    plat_type  *xplat[3];
     uint32_t   *xrowrt[3];
     cudaEvent_t xev0[3], xev4[3];
-} pside_t;
+};
 
-static void pside_use_set(pside_t *S, int t)
+template <bool COMPACT>
+static void pside_use_set(pside_t<COMPACT> *S, int t)
 {
     S->plat = S->xplat[t];
     S->rowrt = S->xrowrt[t];
@@ -286,7 +290,8 @@ static void pside_use_set(pside_t *S, int t)
 }
 
 /* Back to the two-set layout pside_free expects, and the third set freed. */
-static void pside_release_sets(pside_t *S)
+template <bool COMPACT>
+static void pside_release_sets(pside_t<COMPACT> *S)
 {
     if (!S->xplat[0]) return;
     S->plat = S->xplat[0];   S->plat_alt = S->xplat[1];
@@ -303,7 +308,8 @@ static void pside_release_sets(pside_t *S)
     memset(S->xev4, 0, sizeof S->xev4);
 }
 
-static void pside_free(pside_t *S)
+template <bool COMPACT>
+static void pside_free(pside_t<COMPACT> *S)
 {
     cudaFree(S->primes); cudaFree(S->roots); cudaFree(S->plat);
     cudaFree(S->walk_cur); cudaFree(S->walk_next);
@@ -331,7 +337,8 @@ static void pside_free(pside_t *S)
 /* --q-pipeline: point the side at its other transform-output set. The caller
  * keeps a copy of the pside_t from before the swap for the trial division of
  * the q it has not finished; everything else in the struct is shared. */
-static void pside_swap_alt(pside_t *S)
+template <bool COMPACT>
+static void pside_swap_alt(pside_t<COMPACT> *S)
 {
     std::swap(S->plat, S->plat_alt);
     std::swap(S->rowrt, S->rowrt_alt);
@@ -355,9 +362,10 @@ static void pside_swap_alt(pside_t *S)
  * except side 1 when the next q's slab 0 was already transformed and filled
  * across the boundary (slab_fill_ahead_next_q, STATUS row 50): that q's
  * transform wrote walk_x, so pside_rotate_walk_sfa_q below turns them. */
-static void pside_rotate_walk(pside_t *S)
+template <bool COMPACT>
+static void pside_rotate_walk(pside_t<COMPACT> *S)
 {
-    uint64_t *const started = S->walk_cur;
+    typename pl_traits<COMPACT>::walk_t *const started = S->walk_cur;
     S->walk_cur = S->walk_next;
     if (S->walk_x) {
         S->walk_next = S->walk_x;
@@ -376,9 +384,10 @@ static void pside_rotate_walk(pside_t *S)
  * start, for its TD), keeps walk_next as next q slab 0's output, and
  * recycles the old walk_spare (previous slab's TD, ordered ahead of reuse by
  * st_sv's etd wait) into walk_x for next q slab 1's ahead fill. */
-static void pside_rotate_walk_sfa_q(pside_t *S)
+template <bool COMPACT>
+static void pside_rotate_walk_sfa_q(pside_t<COMPACT> *S)
 {
-    uint64_t *const started = S->walk_cur;
+    typename pl_traits<COMPACT>::walk_t *const started = S->walk_cur;
     S->walk_cur   = S->walk_x;
     S->walk_x     = S->walk_spare;
     S->walk_spare = started;
@@ -500,11 +509,11 @@ static inline int pipe_fill_skip57(const bench_cfg_t *cfg)
 /* Everything that does NOT depend on the special-q: the factor base upload
  * (primes, roots, each entry's log), and the pinned staging. Hoisted out of the per-q path so a
  * band of q measures sieving rather than allocation churn. */
-template <bool SLABBED>
+template <bool SLABBED, bool COMPACT>
 static int pipe_side_init(const fb_t *fb, const fb_t *fbs,
                           const bench_cfg_t *cfg, uint32_t bound,
                           uint32_t xmax_alloc, size_t optin_smem_limit,
-                          pside_t *S)
+                          pside_t<COMPACT> *S)
 {
     const uint32_t nbitword = xmax_alloc >> 5;
     int rc = -1;
@@ -527,10 +536,10 @@ static int pipe_side_init(const fb_t *fb, const fb_t *fbs,
     }
     SIDE_INIT_CK(cudaMalloc(&S->primes, (size_t)fb->n * 4));
     SIDE_INIT_CK(cudaMalloc(&S->roots,  (size_t)fb->n * 4));
-    SIDE_INIT_CK(cudaMalloc(&S->plat,   (size_t)fb->n * sizeof(plat_t)));
+    SIDE_INIT_CK(cudaMalloc(&S->plat,   (size_t)fb->n * sizeof(typename pl_traits<COMPACT>::entry_t)));
     if constexpr (SLABBED) {
-        SIDE_INIT_CK(cudaMalloc(&S->walk_cur,  (size_t)fb->n * sizeof(uint64_t)));
-        SIDE_INIT_CK(cudaMalloc(&S->walk_next, (size_t)fb->n * sizeof(uint64_t)));
+        SIDE_INIT_CK(cudaMalloc(&S->walk_cur,  (size_t)fb->n * sizeof(typename pl_traits<COMPACT>::walk_t)));
+        SIDE_INIT_CK(cudaMalloc(&S->walk_next, (size_t)fb->n * sizeof(typename pl_traits<COMPACT>::walk_t)));
     }
     SIDE_INIT_CK(cudaMalloc(&S->survbits, (size_t)nbitword * 4));
     if (cfg->fill_rows) {
@@ -741,17 +750,18 @@ static int g_warned_td_trunc   = 0;
  * (pipe_side_prepare_q), or plat_alt, rowrt_alt and walk_x when side 1's
  * next q runs ahead across the q boundary (slab_fill_ahead_next_q, STATUS
  * row 50). The one copy of the launch for both, so a change reaches both. */
-template <bool SLABBED>
-static int pipe_side_transform(pside_t *S, const fb_t *fb, const qlat_t *L,
+template <bool SLABBED, bool COMPACT>
+static int pipe_side_transform(pside_t<COMPACT> *S, const fb_t *fb, const qlat_t *L,
                                const bench_cfg_t *cfg, int blocks,
-                               plat_t *plat, uint32_t *rowrt, uint64_t *walk,
+                               typename pl_traits<COMPACT>::entry_t *plat, uint32_t *rowrt,
+                               typename pl_traits<COMPACT>::walk_t *walk,
                                cudaEvent_t e0, cudaEvent_t e1, cudaStream_t st)
 {
     if (CUDA_CHECKED(cudaMemsetAsync(S->d_nproj, 0, 4, st)) ||
         CUDA_CHECKED(cudaMemsetAsync(S->d_nlost, 0, 8, st)) ||
         CUDA_CHECKED(cudaEventRecord(e0, st)))
         return -1;
-    k_transform<SLABBED><<<blocks, cfg->threads, 0, st>>>(S->primes, S->roots, plat, fb->n,
+    k_transform<SLABBED, COMPACT><<<blocks, cfg->threads, 0, st>>>(S->primes, S->roots, plat, fb->n,
         cfg->logI, cfg->J, L->a0, L->a1, L->b0, L->b1,
         S->d_nproj, S->d_nlost, walk, rowrt, S->nrow_fill);
     if (CUDA_CHECKED(cudaEventRecord(e1, st)) ||
@@ -761,7 +771,8 @@ static int pipe_side_transform(pside_t *S, const fb_t *fb, const qlat_t *L,
 }
 
 /* Look up raw unsorted transforms cached by pipe_side_prepare_q for (q, rho). */
-static int pside_xf_find(const pside_t *S, const qlat_t *L,
+template <bool COMPACT>
+static int pside_xf_find(const pside_t<COMPACT> *S, const qlat_t *L,
                          const uint32_t **m_out, const uint32_t **rt_out,
                          const uint32_t **g_out)
 {
@@ -849,11 +860,11 @@ static void ss_stable_order(const uint32_t *m, uint32_t k, int fold, int tab,
  * line-sieve tables, set up the norm over the FULL J range, and transform the
  * bucketed factor base once.  In SLABBED mode k_transform also seeds the first
  * slab's continuation walk. */
-template <bool SLABBED>
+template <bool SLABBED, bool COMPACT>
 static int pipe_side_prepare_q(const fb_t *fb, const fb_t *fbs,
                                const qlat_t *L, const poly_t *POLY,
                                const bench_cfg_t *cfg, int side, double scale,
-                               int blocks, pside_t *S, double *t_host,
+                               int blocks, pside_t<COMPACT> *S, double *t_host,
                                cudaStream_t st = 0, int quiet_skip = 0,
                                cudaStream_t stx = 0, int skip_transform = 0)
 {
@@ -1239,11 +1250,11 @@ static auto pipe_apply_sparse_kern(int nrows, int tail)
                 : k_apply_sparse<1, 9728, SLABBED, false>);
 }
 
-template <bool SLABBED>
+template <bool SLABBED, bool COMPACT>
 static int pipe_side_sieve_issue(const fb_t *fb, const bench_cfg_t *cfg,
                                  int side, uint32_t xmax, uint32_t j_base,
                                  const pbkt_t *bk, int fblocks, int fthreads,
-                                 pside_t *S, const uint32_t *gate_bits = NULL,
+                                 pside_t<COMPACT> *S, const uint32_t *gate_bits = NULL,
                                  uint32_t *gate_fold = NULL,
                                  const pipe_part_t *part = NULL,
                                  double s1_mean_row = -1.0)
@@ -1324,7 +1335,7 @@ static int pipe_side_sieve_issue(const fb_t *fb, const bench_cfg_t *cfg,
         const uint32_t nband = pipe_row_bands(cfg, rows);
         if (pipe_fill_one_launch<SLABBED>(cfg, nrow, fb->n)) {
             const fill_merge_grid_t g = pipe_fill_merge_grid(cfg, nrow, nband, fblocks, fthreads);
-            auto *const merged = bk->index ? k_fill_merged<true> : k_fill_merged<false>;
+            auto *const merged = bk->index ? k_fill_merged<true, COMPACT> : k_fill_merged<false, COMPACT>;
             merged<<<g.rblocks + g.fwalk, g.bt, 0, st>>>(
                 S->primes, S->rowrt, S->logp, S->plat, nrow, fb->n - nrow, nband, rows,
                 xmax, cfg->logI, log_region, bk->cursor, bk->bucket, lay, bk->overflow,
@@ -1342,10 +1353,12 @@ static int pipe_side_sieve_issue(const fb_t *fb, const bench_cfg_t *cfg,
                     bk->index, bk->icap, bk->index_ovf, skip57);
                 /* Only k_resieve_scatter reads the row tier's walk state, and only
                  * when --resieve-rows is off; nothing else needs it. */
-                if (SLABBED && !cfg->resieve_rows)
-                    k_rows_walk_next<<<(nrow + 255) / 256, 256, 0, st>>>(
-                        S->primes, S->rowrt, nrow, j_base + rows, cfg->logI,
-                        S->walk_cur, S->walk_next);
+                if constexpr (SLABBED) {
+                    if (!cfg->resieve_rows)
+                        k_rows_walk_next<COMPACT><<<(nrow + 255) / 256, 256, 0, st>>>(
+                            S->primes, S->rowrt, nrow, j_base + rows, cfg->logI,
+                            S->walk_cur, S->walk_next);
+                }
             }
             /* The rest by pointer offset: k_fill_atomic indexes every per-entry
              * array by the same k. On slabbed gated side-0 fills with --fill-s0-dyn
@@ -1357,15 +1370,15 @@ static int pipe_side_sieve_issue(const fb_t *fb, const bench_cfg_t *cfg,
                     if (use_s0_dyn) {
                         SLAB_CK(cudaMemsetAsync(bk->s0_next, 0, 4, st));
                         if (use_u2) {
-                            k_fill_s0_dyn<true, true><<<bk->s0_grid, FILL_S0_THREADS, 0, st>>>(
+                            k_fill_s0_dyn<true, true, COMPACT><<<bk->s0_grid, FILL_S0_THREADS, 0, st>>>(
                                 S->plat + nrow, S->logp + nrow, fb->n - nrow, xmax, cfg->logI,
                                 log_region, bk->cursor, bk->bucket, (uint2 *)bk->index, lay,
                                 bk->overflow, S->walk_cur + nrow, S->walk_next + nrow,
                                 cfg->sieve_skip, j_base, gate, gshift, NULL, nrow,
                                 skip57, bk->s0_next);
                         } else {
-                            auto *const s0_kern = bk->index ? k_fill_s0_dyn<true, false>
-                                                            : k_fill_s0_dyn<false, false>;
+                            auto *const s0_kern = bk->index ? k_fill_s0_dyn<true, false, COMPACT>
+                                                            : k_fill_s0_dyn<false, false, COMPACT>;
                             s0_kern<<<bk->s0_grid, FILL_S0_THREADS, 0, st>>>(
                                 S->plat + nrow, S->logp + nrow, fb->n - nrow, xmax, cfg->logI,
                                 log_region, bk->cursor, bk->bucket, NULL, lay,
@@ -1376,7 +1389,7 @@ static int pipe_side_sieve_issue(const fb_t *fb, const bench_cfg_t *cfg,
                     } else if (use_u2) {
                         /* --no-fill-s0-dyn with --fill-u2: the card's grid
                          * and one 8-byte store per hit (finding 179 section 8) */
-                        k_fill_atomic<4, true, true, true><<<fblocks, fthreads, 0, st>>>(
+                        k_fill_atomic<4, true, true, true, COMPACT><<<fblocks, fthreads, 0, st>>>(
                             S->plat + nrow, S->logp + nrow, fb->n - nrow, xmax, cfg->logI,
                             log_region, bk->cursor, bk->bucket, lay, bk->overflow,
                             S->walk_cur + nrow, S->walk_next + nrow,
@@ -1384,8 +1397,8 @@ static int pipe_side_sieve_issue(const fb_t *fb, const bench_cfg_t *cfg,
                             NULL, bk->icap, nrow, bk->index_ovf, skip57,
                             (uint2 *)bk->index);
                     } else {
-                        auto *const fill_kern = bk->index ? k_fill_atomic<4, true, true>
-                                                          : k_fill_atomic<4, true, false>;
+                        auto *const fill_kern = bk->index ? k_fill_atomic<4, true, true, false, COMPACT>
+                                                          : k_fill_atomic<4, true, false, false, COMPACT>;
                         fill_kern<<<fblocks, fthreads, 0, st>>>(
                             S->plat + nrow, S->logp + nrow, fb->n - nrow, xmax, cfg->logI,
                             log_region, bk->cursor, bk->bucket, lay, bk->overflow,
@@ -1394,8 +1407,8 @@ static int pipe_side_sieve_issue(const fb_t *fb, const bench_cfg_t *cfg,
                             bk->index, bk->icap, nrow, bk->index_ovf, skip57, nullptr);
                     }
                 } else {
-                    auto *const fill_kern = bk->index ? k_fill_atomic<4, false, true>
-                                                      : k_fill_atomic<4, false, false>;
+                    auto *const fill_kern = bk->index ? k_fill_atomic<4, false, true, false, COMPACT>
+                                                      : k_fill_atomic<4, false, false, false, COMPACT>;
                     fill_kern<<<fblocks, fthreads, 0, st>>>(
                         S->plat + nrow, S->logp + nrow, fb->n - nrow, xmax, cfg->logI,
                         log_region, bk->cursor, bk->bucket, lay, bk->overflow,
@@ -1559,7 +1572,8 @@ done:
 static unsigned long long g_test_ovf_joins = 0;
 #endif
 
-static int pipe_side_sieve_join(int side, pside_t *S,
+template <bool COMPACT>
+static int pipe_side_sieve_join(int side, pside_t<COMPACT> *S,
                                 float *t_fill, float *t_apply,
                                 int concurrent_join)
 {
@@ -2065,8 +2079,9 @@ static int pipe_td_init(pipe_td_t *C, const fb_t *fbs1, const fb_t *fbs0,
 /* Per-q, per-side host work: fill the small-prime direct-test table into the
  * pinned buffer, reusing pipe_side_prepare_q's raw transforms when cached for
  * this (q, rho). Upload is performed once for both sides in pipe_td_prepare_q. */
+template <bool COMPACT = false>
 static int pipe_td_small(pipe_td_t *C, int side, const fb_t *fbs,
-                         const qlat_t *L, int logI, const pside_t *S = NULL)
+                         const qlat_t *L, int logI, const pside_t<COMPACT> *S = NULL)
 {
     if (!C->nsmcap[side]) { C->nsm[side] = 0; C->nfast[side] = 0; return 0; }
     const uint32_t *xm = NULL, *xrt = NULL, *xg = NULL;
@@ -2082,10 +2097,11 @@ static int pipe_td_small(pipe_td_t *C, int side, const fb_t *fbs,
  * contiguous async copy. In slabbed mode their congruence constants are then
  * translated between slabs by pipe_td_advance_small(), keeping the
  * billions-of-tests inner loop unchanged. */
+template <bool COMPACT = false>
 static int pipe_td_prepare_q(pipe_td_t *C, const fb_t *fbs1,
                              const fb_t *fbs0, const qlat_t *L,
                              const bench_cfg_t *cfg, pipe_tm_t *tm,
-                             const pside_t *S1 = NULL, const pside_t *S0 = NULL)
+                             const pside_t<COMPACT> *S1 = NULL, const pside_t<COMPACT> *S0 = NULL)
 {
     const double h0 = host_ms();
     if (pipe_td_small(C, 1, fbs1, L, cfg->logI, S1) ||
@@ -2105,14 +2121,15 @@ static int pipe_td_prepare_q(pipe_td_t *C, const fb_t *fbs1,
  * TD reads them; or, when --fill-ahead builds them a q later (next_tables),
  * the legacy stream, ahead of that q's TD kernels on it. The pinned staging
  * is rewritten only once the previous upload from it has run (ev_sm). */
+template <bool COMPACT = false>
 static int pipe_td_prepare_next(pipe_td_t *C, const fb_t *fbs1,
                                 const fb_t *fbs0, const qlat_t *L,
                                 const bench_cfg_t *cfg, pipe_tm_t *tm,
                                 cudaStream_t st,
-                                const pside_t *S1 = NULL, const pside_t *S0 = NULL)
+                                const pside_t<COMPACT> *S1 = NULL, const pside_t<COMPACT> *S0 = NULL)
 {
     const fb_t *fbs[2] = {fbs0, fbs1};
-    const pside_t *Ss[2] = {S0, S1};
+    const pside_t<COMPACT> *Ss[2] = {S0, S1};
     const double h0 = host_ms();
     C->sm_next_ok = 0;
     CK(cudaEventSynchronize(C->ev_sm));
@@ -2320,16 +2337,18 @@ out:
  * whether the pipeline must double that field too. primes and nfb are fixed
  * for the band; walk_cur, read only under slabbing, is the cursor this slab
  * started from, which pside_rotate_walk keeps out of the next slab's way. */
-typedef struct {
-    const plat_t   *plat;
-    const uint32_t *primes, *rowrt;
-    const uint64_t *walk_cur;
-    uint32_t        nfb, nrow;
-} ptd_side_t;
+template <bool COMPACT>
+struct ptd_side_t {
+    const typename pl_traits<COMPACT>::entry_t *plat;
+    const uint32_t                             *primes, *rowrt;
+    const typename pl_traits<COMPACT>::walk_t  *walk_cur;
+    uint32_t                                    nfb, nrow;
+};
 
-static inline ptd_side_t pipe_td_side(const pside_t *S)
+template <bool COMPACT>
+static inline ptd_side_t<COMPACT> pipe_td_side(const pside_t<COMPACT> *S)
 {
-    ptd_side_t v;
+    ptd_side_t<COMPACT> v;
     v.plat = S->plat; v.primes = S->primes; v.rowrt = S->rowrt;
     v.walk_cur = S->walk_cur; v.nfb = S->nfb; v.nrow = S->nrow;
     return v;
@@ -2546,9 +2565,9 @@ static int pipe_td_e14_join(pipe_td_t *C, const qlat_t *L,
  * after busy_wait without synchronising E[14] (leaving C->e14_pending = 1 for
  * pipe_td_e14_join). Keeps the host from stalling behind this slab's phase 2
  * when the next slab's sieve is ready to join and intersect on st_sv. */
-template <bool SLABBED, class Wait, class Spec>
+template <bool SLABBED, bool COMPACT, class Wait, class Spec>
 static int pipe_td_perq(pipe_td_t *C, const qlat_t *L, const bench_cfg_t *cfg,
-                        const ptd_side_t *S1, const ptd_side_t *S0,
+                        const ptd_side_t<COMPACT> *S1, const ptd_side_t<COMPACT> *S0,
                         const uint32_t *d_two, cudaEvent_t two_free, uint32_t xmax,
                         uint32_t j_base, int blocks, int threads, int verify,
                         uint32_t *n_out, uint32_t *nacc_out, pipe_tm_t *tm,
@@ -2557,7 +2576,7 @@ static int pipe_td_perq(pipe_td_t *C, const qlat_t *L, const bench_cfg_t *cfg,
                         Wait &&busy_wait, int spec, Spec &&spec_enqueue,
                         int *spec_out, int defer_e14 = 0, int prep_fused = 0)
 {
-    const ptd_side_t *S[2];
+    const ptd_side_t<COMPACT> *S[2];
     const uint32_t lpb[2] = {cfg->lpb0, cfg->lpb};
     const uint32_t mfb[2] = {cfg->mfb0, cfg->mfb};
     const uint32_t lim[2] = {cfg->lim0, cfg->lim};
@@ -2685,7 +2704,7 @@ static int pipe_td_perq(pipe_td_t *C, const qlat_t *L, const bench_cfg_t *cfg,
         }
         if (walk && S[side]->nfb > nr && coarse) {
             CK(cudaMemsetAsync(C->d_rs_next, 0, 4));
-            k_resieve_scatter_coarse<4, SLABBED><<<C->rs_blocks[SLABBED ? 1 : 0],
+            k_resieve_scatter_coarse<4, SLABBED, COMPACT><<<C->rs_blocks[SLABBED ? 1 : 0],
                                                    PIPE_RS_THREADS, (size_t)ncw * 4>>>(
                 S[side]->plat + nr, S[side]->primes + nr, NULL,
                 S[side]->nfb - nr, xmax, cfg->logI,
@@ -2694,7 +2713,7 @@ static int pipe_td_perq(pipe_td_t *C, const qlat_t *L, const bench_cfg_t *cfg,
                 SLABBED ? S[side]->walk_cur + nr : NULL,
                 C->d_coarse, ncw, C->rs_cshift, C->d_rs_next, PIPE_RS_CHUNK);
         } else if (walk && S[side]->nfb > nr)
-            k_resieve_scatter<4, SLABBED><<<blocks, threads>>>(
+            k_resieve_scatter<4, SLABBED, COMPACT><<<blocks, threads>>>(
                 S[side]->plat + nr, S[side]->primes + nr, NULL,
                 S[side]->nfb - nr, xmax, cfg->logI,
                 C->d_sum, d_two, C->d_gbase, C->d_plist[side], C->d_pcnt[side],
@@ -3077,7 +3096,8 @@ static inline double pipe_ovl_credit(double acc_ovl)
  * ev[4] synchronises are load-bearing (see the read after the slab loop):
  * time_kernel discards cudaEventElapsedTime's status, so a not-ready event
  * would read 0 ms and latch cudaErrorNotReady for the next unrelated check. */
-static int pipe_read_transform(const pside_t *S1, const pside_t *S0,
+template <bool COMPACT>
+static int pipe_read_transform(const pside_t<COMPACT> *S1, const pside_t<COMPACT> *S0,
                                float *t1, float *t0)
 {
     /* ev_up too: the caller is about to rewrite the pinned staging those
@@ -3110,13 +3130,17 @@ static int pipe_event_done(cudaEvent_t e)
     return r == cudaSuccess;
 }
 
-template <bool SLABBED>
+template <bool SLABBED, bool COMPACT>
 static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                              const fb_t *fb0, const fb_t *fbs0,
                              const qsel_t *qlist, uint32_t nq, sqgen_t *qgen,
                              const poly_t *POLY, const bench_cfg_t *cfg,
                              const slab_plan_t *slab_plan)
 {
+    typedef pside_t<COMPACT>                     side_t;
+    typedef ptd_side_t<COMPACT>                  td_side_t;
+    typedef typename pl_traits<COMPACT>::entry_t plat_entry_t;
+    typedef typename pl_traits<COMPACT>::walk_t  walk_cur_t;
     const uint32_t I = 1u << cfg->logI;
     const uint32_t xmax_alloc = I * slab_plan->jmax;
     const uint32_t nregion_alloc = xmax_alloc >> cfg->log_region;
@@ -3126,7 +3150,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
     const int fblocks = fill_blocks_auto(cfg);
     const int fthreads = cfg->fill_threads ? cfg->fill_threads : FILL_THREADS_DEFAULT;
 
-    pside_t S1, S0;
+    side_t S1, S0;
     pipe_td_t C;
     pipe_tm_t tm;
     cofq_t Q; cofq_out_t QO;
@@ -3622,7 +3646,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
      * and apply still pay their own first-launch cost inside q0. They are the
      * reps-stable stages and the cost is one-time either way, but a band short
      * enough to care should be treated as a warm-up run, not a measurement. */
-    k_transform<SLABBED><<<blocks, cfg->threads>>>(S1.primes, S1.roots, S1.plat, 0u,
+    k_transform<SLABBED, COMPACT><<<blocks, cfg->threads>>>(S1.primes, S1.roots, S1.plat, 0u,
         cfg->logI, cfg->J, 1, 0, 0, 1, S1.d_nproj, S1.d_nlost, S1.walk_cur);
     PIPE_CK(cudaDeviceSynchronize());
     PIPE_CK(cudaGetLastError());
@@ -3711,9 +3735,9 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         char why[160] = "";
         size_t extra = 0;
         for (int side = 0; side < 2; side++) {
-            const pside_t *S = side ? &S1 : &S0;
-            extra += (size_t)S->nfb * sizeof(plat_t) + (size_t)S->nrow_fill * 4;
-            if (SLABBED) extra += (size_t)S->nfb * sizeof(uint64_t);
+            const side_t *S = side ? &S1 : &S0;
+            extra += (size_t)S->nfb * sizeof(plat_entry_t) + (size_t)S->nrow_fill * 4;
+            if (SLABBED) extra += (size_t)S->nfb * sizeof(walk_cur_t);
         }
         /* bench_main refuses these combinations on the command line; a caller
          * reaching this public entry point another way gets the same answer
@@ -3736,20 +3760,20 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
              * out-of-memory status is not sticky) and fall back. */
             cudaError_t e = cudaSuccess;
             for (int side = 0; side < 2 && e == cudaSuccess; side++) {
-                pside_t *S = side ? &S1 : &S0;
-                e = cudaMalloc(&S->plat_alt, (size_t)S->nfb * sizeof(plat_t));
+                side_t *S = side ? &S1 : &S0;
+                e = cudaMalloc(&S->plat_alt, (size_t)S->nfb * sizeof(plat_entry_t));
                 if (e == cudaSuccess && S->nrow_fill)
                     e = cudaMalloc(&S->rowrt_alt, (size_t)S->nrow_fill * 4);
                 if (e == cudaSuccess && SLABBED)
                     e = cudaMalloc(&S->walk_spare,
-                                   (size_t)S->nfb * sizeof(uint64_t));
+                                   (size_t)S->nfb * sizeof(walk_cur_t));
             }
             if (e == cudaSuccess)
                 e = cudaStreamCreateWithFlags(&st_sv, cudaStreamNonBlocking);
             if (e != cudaSuccess) {
                 cudaGetLastError();
                 for (int side = 0; side < 2; side++) {
-                    pside_t *S = side ? &S1 : &S0;
+                    side_t *S = side ? &S1 : &S0;
                     cudaFree(S->plat_alt);   S->plat_alt = NULL;
                     cudaFree(S->rowrt_alt);  S->rowrt_alt = NULL;
                     cudaFree(S->walk_spare); S->walk_spare = NULL;
@@ -3805,8 +3829,8 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         /* the second bucket array, and a third transform set per side */
         size_t extra = need + (size_t)nregion_alloc * 4 + 4;
         for (int side = 0; side < 2; side++) {
-            const pside_t *S = side ? &S1 : &S0;
-            extra += (size_t)S->nfb * sizeof(plat_t) + (size_t)S->nrow_fill * 4;
+            const side_t *S = side ? &S1 : &S0;
+            extra += (size_t)S->nfb * sizeof(plat_entry_t) + (size_t)S->nrow_fill * 4;
         }
         if (!qpipe) {
             snprintf(why, sizeof why, "the pipeline is single-queued");
@@ -3838,11 +3862,11 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                     e = cudaEventCreateWithFlags(&ws_free[w], cudaEventDisableTiming);
             }
             for (int side = 0; side < 2 && e == cudaSuccess; side++) {
-                pside_t *S = side ? &S1 : &S0;
+                side_t *S = side ? &S1 : &S0;
                 S->xplat[0] = S->plat;   S->xplat[1] = S->plat_alt;
                 S->xrowrt[0] = S->rowrt; S->xrowrt[1] = S->rowrt_alt;
                 S->xev0[0] = S->ev[0];   S->xev4[0] = S->ev[4];
-                e = cudaMalloc(&S->xplat[2], (size_t)S->nfb * sizeof(plat_t));
+                e = cudaMalloc(&S->xplat[2], (size_t)S->nfb * sizeof(plat_entry_t));
                 if (e == cudaSuccess && S->nrow_fill)
                     e = cudaMalloc(&S->xrowrt[2], (size_t)S->nrow_fill * 4);
                 for (int t = 1; t < 3 && e == cudaSuccess; t++) {
@@ -3940,7 +3964,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                               S0.nrow_fill == 0;
         const size_t u2_slack = 16u * 1024u * 1024u;
         const size_t u2_reserve = (SLABBED && cfg->slab_fill_ahead > 0 && qpipe && !fa)
-            ? (need + (size_t)nregion_alloc * 4 + 4 + (size_t)S1.nfb * sizeof(uint64_t) +
+            ? (need + (size_t)nregion_alloc * 4 + 4 + (size_t)S1.nfb * sizeof(walk_cur_t) +
                u2_slack + 2 * (size_t)PIPE_VRAM_MARGIN)
             : (2 * (size_t)PIPE_VRAM_MARGIN);
         if (concurrent || !cfg->fill_gate) {
@@ -4022,7 +4046,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
     if (cfg->slab_fill_ahead > 0) {
         char why[160] = "";
         const size_t extra = need + (size_t)nregion_alloc * 4 + 4 +
-                             (size_t)S1.nfb * sizeof(uint64_t);
+                             (size_t)S1.nfb * sizeof(walk_cur_t);
         int sdev = 0, nsm = 0;
         if (!SLABBED) {
             snprintf(why, sizeof why, "this plan has one slab per q (that is"
@@ -4053,7 +4077,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
             if (e == cudaSuccess) e = cudaMalloc(&d_cursor_fa, (size_t)nregion_alloc * 4);
             if (e == cudaSuccess) e = cudaMalloc(&d_overflow_fa, 4);
             if (e == cudaSuccess)
-                e = cudaMalloc(&S1.walk_x, (size_t)S1.nfb * sizeof(uint64_t));
+                e = cudaMalloc(&S1.walk_x, (size_t)S1.nfb * sizeof(walk_cur_t));
             if (e == cudaSuccess) {
                 int pri_least = 0, pri_greatest = 0;
                 e = cudaDeviceGetStreamPriorityRange(&pri_least, &pri_greatest);
@@ -4147,7 +4171,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
     } else {
         char who[2][80];
         for (int side = 0; side < 2; side++) {
-            const pside_t *S = side ? &S1 : &S0;
+            const side_t *S = side ? &S1 : &S0;
             const fill_merge_grid_t g = pipe_fill_merge_grid(cfg, S->nrow_fill,
                     pipe_row_bands(cfg, slab_plan->jmax), fblocks, fthreads);
             if (pipe_fill_one_launch<SLABBED>(cfg, S->nrow_fill, S->nfb))
@@ -4560,7 +4584,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         const int w = sv_ws ^ 1;
         pbkt_t b = ws[w];
         b.stream = st_sfa;
-        pside_t Sx = S1;
+        side_t Sx = S1;
         Sx.walk_cur = S1.walk_next;
         Sx.walk_next = S1.walk_x;
         const pipe_part_t p = { PIPE_PART_FILL, S1.ev[2], fa_t0[w], fa_t1[w] };
@@ -4617,7 +4641,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         const int w = sv_ws ^ 1;
         pbkt_t b = ws[w];
         b.stream = st_sfa;
-        pside_t Sx = S1;
+        side_t Sx = S1;
         Sx.plat      = S1.plat_alt;
         Sx.rowrt     = S1.rowrt_alt;
         Sx.walk_cur  = S1.walk_x;
@@ -5255,7 +5279,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
              * q once -- the source is a generator -- and leaves spec_* for
              * the loop top. next_ready says it is prepared and may be issued.
              * Shared by both call sites so the two cannot drift. */
-            ptd_side_t tdS1 = {}, tdS0 = {};
+            td_side_t tdS1 = {}, tdS0 = {};
             auto prepare_next_q = [&](int defer_td_tables = 0) -> int {
                 if (pipe_read_transform(&S1, &S0, ts1_read ? NULL : &ts1[0], &ts0[0])) return -1;
                 ts_read = 1;
@@ -7545,9 +7569,15 @@ extern "C" int run_pipeline(const fb_t *fb1, const fb_t *fbs1,
         printf("  recording pass: SCALAR (one thread per candidate,"
                " --td-record-scalar) -- the pre-finding-77 path, for A/B only\n");
 
+    const uint64_t whole_area = ((uint64_t)1 << cfg->logI) * (uint64_t)cfg->J;
+    const int force_wide = (getenv("PIPE_TEST_WIDE_WALK") != NULL &&
+                            atoi(getenv("PIPE_TEST_WIDE_WALK")) != 0);
     if (plan.enabled) {
         const uint32_t perf_jmax = slab_perf_jmax(cfg->logI, cfg->log_region,
                                                   cfg->J);
+        const int compact_walk = (cfg->logI <= 30 &&
+                                  whole_area <= (uint64_t)PL_COMPACT_END &&
+                                  !force_wide);
         if (!cfg->slab_j && perf_jmax != 0xffffffffu)
             printf("  j-slabbing: %u slab%s, up to %u rows/slab"
                    " (auto target %u bucket regions at --region %d;"
@@ -7558,11 +7588,23 @@ extern "C" int run_pipeline(const fb_t *fb1, const fb_t *fbs1,
             printf("  j-slabbing: %u slab%s, up to %u rows/slab"
                    " (<=2^31 local-position safety bound)\n",
                    plan.nslab, plan.nslab == 1 ? "" : "s", plan.jmax);
-        return run_pipeline_impl<true>(fb1, fbs1, fb0, fbs0, qlist, nq, qgen,
-                                       POLY, cfg, &plan);
+        if (compact_walk) {
+            printf("  walk state: compact (8 B/ideal, 4 B cursor)\n");
+            runlog_note("walk-state", "compact (8 B/ideal, 4 B cursor)");
+            return run_pipeline_impl<true, true>(fb1, fbs1, fb0, fbs0, qlist, nq, qgen,
+                                                 POLY, cfg, &plan);
+        }
+        const char *why = force_wide ? "PIPE_TEST_WIDE_WALK" : "I*J > 2^31";
+        printf("  walk state: wide (24 B/ideal, 8 B cursor; %s)\n", why);
+        runlog_note("walk-state", "wide (24 B/ideal, 8 B cursor; %s)", why);
+        return run_pipeline_impl<true, false>(fb1, fbs1, fb0, fbs0, qlist, nq, qgen,
+                                              POLY, cfg, &plan);
     }
-    return run_pipeline_impl<false>(fb1, fbs1, fb0, fbs0, qlist, nq, qgen,
-                                    POLY, cfg, &plan);
+    /* One-slab plans always satisfy I * J <= 2^31 (slab_area_jmax). */
+    printf("  walk state: compact (8 B/ideal)\n");
+    runlog_note("walk-state", "compact (8 B/ideal)");
+    return run_pipeline_impl<false, true>(fb1, fbs1, fb0, fbs0, qlist, nq, qgen,
+                                          POLY, cfg, &plan);
 }
 
 #endif  /* CUDA_SIEVE_PIPELINE_CUH */

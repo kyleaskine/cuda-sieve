@@ -104,18 +104,19 @@ static int cuda_optin_smem_limit(size_t *out)
  * product of two of them as one large prime (finding 156: 3 relations in 38M
  * at c135, which CADO's dup2 aborts on). k_intersect_compact now drops row 0,
  * so nothing downstream sees a point whose trial division was incomplete. */
-template <bool SLABBED>
+template <bool SLABBED, bool COMPACT = false>
 __global__ void k_transform(const uint32_t *__restrict primes,
                             const uint32_t *__restrict roots,
-                            plat_t *__restrict out,
+                            typename pl_traits<COMPACT>::entry_t *__restrict out,
                             uint32_t n, int logI, uint32_t J,
                             int64_t a0, int64_t a1, int64_t b0, int64_t b1,
                             uint32_t *__restrict nproj,
                             unsigned long long *__restrict nlost,
-                            uint64_t *__restrict walk_cur,
+                            typename pl_traits<COMPACT>::walk_t *__restrict walk_cur,
                             uint32_t *__restrict rt_out = nullptr,
                             uint32_t n_rt = 0)
 {
+    const uint32_t Imask = (1u << logI) - 1u;
     const uint64_t stride = bench_grid_stride_x();
     for (uint64_t kk = bench_grid_thread_x(); kk < n; kk += stride) {
         const uint32_t k = (uint32_t)kk;
@@ -125,16 +126,25 @@ __global__ void k_transform(const uint32_t *__restrict primes,
          * is the same lattice pl_make reduces whenever g == 1 (then m == q). */
         if (k < n_rt) rt_out[k] = (g > 1) ? ROWRT_NONE : rt;
         if (g > 1) {                         /* rows only: emit an empty walk */
-            plat_t P; P.inc_warp = PL_INVALID; P.inc_step = PL_VERTICAL;
-            P.bound_warp = 0; P.bound_step = 0;
-            out[k] = P;
-            if constexpr (SLABBED) walk_cur[k] = UINT64_MAX;
+            if constexpr (COMPACT) {
+                plat_c_t C = {0u, UINT32_MAX};
+                out[k] = C;
+            } else {
+                plat_t P; P.inc_warp = PL_INVALID; P.inc_step = PL_VERTICAL;
+                P.bound_warp = 0; P.bound_step = 0;
+                out[k] = P;
+            }
+            if constexpr (SLABBED) walk_cur[k] = pl_traits<COMPACT>::walk_invalid;
             atomicAdd(nproj, 1u);
             atomicAdd(nlost, (unsigned long long)(J / g) * ((1u << logI) / m));
         } else {
             const plat_t P = pl_make(m, rt, logI);
-            out[k] = P;
-            if constexpr (SLABBED) walk_cur[k] = pl_first64(&P, logI);
+            if constexpr (COMPACT) out[k] = pl_pack(P, Imask);
+            else                   out[k] = P;
+            if constexpr (SLABBED) {
+                if constexpr (COMPACT) walk_cur[k] = pl_clip_walk32(pl_first64(&P, logI));
+                else                   walk_cur[k] = pl_first64(&P, logI);
+            }
         }
     }
 }
@@ -213,17 +223,17 @@ __device__ __forceinline__ void fill_store_index(uint32_t *__restrict index,
  * place of a 4-byte store to out and a 4-byte store to index. out and index
  * are then unused. Needs an unbounded index (no icap test), so the caller
  * grants it only with icap == UINT32_MAX. */
-template <int RECBYTES, bool SLABBED, bool INDEX, bool U2 = false>
+template <int RECBYTES, bool SLABBED, bool INDEX, bool U2 = false, bool COMPACT = false>
 __device__ __forceinline__ void fill_walk_thread(uint64_t kk0, uint64_t stride,
-                                                 const plat_t *__restrict plat,
+                                                 const typename pl_traits<COMPACT>::entry_t *__restrict plat,
                                                  const uint8_t *__restrict logp,
                                                  uint32_t n, uint32_t xmax, int logI,
                                                  int log_region,
                                                  uint32_t *__restrict cursor,
                                                  uint8_t *__restrict out, bklay_t lay,
                                                  uint32_t *__restrict overflow,
-                                                 const uint64_t *__restrict walk_cur,
-                                                 uint64_t *__restrict walk_next,
+                                                 const typename pl_traits<COMPACT>::walk_t *__restrict walk_cur,
+                                                 typename pl_traits<COMPACT>::walk_t *__restrict walk_next,
                                                  int sieve_skip, uint32_t j_base,
                                                  const uint32_t *__restrict gate,
                                                  int gate_shift,
@@ -235,6 +245,7 @@ __device__ __forceinline__ void fill_walk_thread(uint64_t kk0, uint64_t stride,
 {
     static_assert(!U2 || (INDEX && RECBYTES == 4),
                   "interleaved uint2 records need INDEX and 4-byte records");
+    typedef typename pl_traits<COMPACT>::walk_t walk_t;
     const uint32_t Imask = (1u << logI) - 1;
     const uint32_t offmask = (1u << log_region) - 1;
     /* --sieve-skip: 3 | i  <=>  (x & Imask) == I/2 (mod 3), since i = (x & Imask) - I/2. */
@@ -243,10 +254,20 @@ __device__ __forceinline__ void fill_walk_thread(uint64_t kk0, uint64_t stride,
 
     for (uint64_t kk = kk0; kk < n; kk += stride) {
         const uint32_t k = (uint32_t)kk;
-        plat_t P = plat[k];
-        if (P.inc_warp == PL_INVALID) {
-            if constexpr (SLABBED) walk_next[k] = walk_cur[k];
-            continue;
+        typename pl_traits<COMPACT>::dec_t P;
+        if constexpr (COMPACT) {
+            const plat_c_t enc = plat[k];
+            if (!enc.w) {
+                if constexpr (SLABBED) walk_next[k] = walk_cur[k];
+                continue;
+            }
+            P = pl_unpack(enc, Imask);
+        } else {
+            P = plat[k];
+            if (P.inc_warp == PL_INVALID) {
+                if constexpr (SLABBED) walk_next[k] = walk_cur[k];
+                continue;
+            }
         }
         /* one read per prime, not per record: the prime's log, which the
          * record carries in its high bits for k_apply to add as is (finding
@@ -284,11 +305,14 @@ __device__ __forceinline__ void fill_walk_thread(uint64_t kk0, uint64_t stride,
          * pure added divergence. (An exhausted walk holds UINT64_MAX and decays
          * by xmax per slab; pre-existing, and stays far above xmax for any
          * reachable slab count.) */
-        uint64_t x;
-        if constexpr (SLABBED) x = walk_cur[k];   /* may already be past xmax */
-        else                   x = pl_first64(&P, logI);
-        for (; x < xmax; x = pl_next64(x, &P, Imask)) {
+        walk_t x;
+        if constexpr (SLABBED)      x = walk_cur[k];   /* may already be past xmax */
+        else if constexpr (COMPACT) x = pl_first_c(P, logI);
+        else                        x = pl_first64(&P, logI);
+        for (; x < xmax; ) {
             const uint32_t xl = (uint32_t)x;
+            if constexpr (COMPACT) x = pl_next_c(x, P, Imask);
+            else                   x = pl_next64(x, &P, Imask);
             /* --sieve-skip: a position k_intersect_compact's gcd(i,j) test will
              * reject gets no record. Fill is L2-bound with the ALU nearly idle,
              * so the test is free and every skipped record is one write and one
@@ -326,16 +350,16 @@ __device__ __forceinline__ void fill_walk_thread(uint64_t kk0, uint64_t stride,
     }
 }
 
-template <int RECBYTES, bool SLABBED = false, bool INDEX = false, bool U2 = false>
-__global__ void k_fill_atomic(const plat_t *__restrict plat,
+template <int RECBYTES, bool SLABBED = false, bool INDEX = false, bool U2 = false, bool COMPACT = false>
+__global__ void k_fill_atomic(const typename pl_traits<COMPACT>::entry_t *__restrict plat,
                               const uint8_t *__restrict logp,
                               uint32_t n, uint32_t xmax, int logI,
                               int log_region,
                               uint32_t *__restrict cursor,
                               uint8_t *__restrict out, bklay_t lay,
                               uint32_t *__restrict overflow,
-                              const uint64_t *__restrict walk_cur,
-                              uint64_t *__restrict walk_next,
+                              const typename pl_traits<COMPACT>::walk_t *__restrict walk_cur,
+                              typename pl_traits<COMPACT>::walk_t *__restrict walk_next,
                               int sieve_skip, uint32_t j_base,
                               const uint32_t *__restrict gate = nullptr,
                               int gate_shift = 0,
@@ -345,7 +369,7 @@ __global__ void k_fill_atomic(const plat_t *__restrict plat,
                               int skip57 = 0,
                               uint2 *__restrict out_u2 = nullptr)
 {
-    fill_walk_thread<RECBYTES, SLABBED, INDEX, U2>(bench_grid_thread_x(), bench_grid_stride_x(),
+    fill_walk_thread<RECBYTES, SLABBED, INDEX, U2, COMPACT>(bench_grid_thread_x(), bench_grid_stride_x(),
                                                    plat, logp, n, xmax, logI, log_region,
                                                    cursor, out, lay, overflow, walk_cur, walk_next,
                                                    sieve_skip, j_base, gate, gate_shift,
@@ -427,13 +451,13 @@ __device__ __forceinline__ void fill_s0_emit(uint32_t xl, uint32_t k, uint32_t s
     }
 }
 
-template <bool INDEX, bool U2>
+template <bool INDEX, bool U2, bool COMPACT = false>
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
 __global__ __launch_bounds__(FILL_S0_THREADS, 8)
 #else
 __global__ __launch_bounds__(FILL_S0_THREADS, 12)
 #endif
-void k_fill_s0_dyn(const plat_t *__restrict plat,
+void k_fill_s0_dyn(const typename pl_traits<COMPACT>::entry_t *__restrict plat,
                    const uint8_t *__restrict logp,
                    uint32_t n, uint32_t xmax, int logI,
                    int log_region,
@@ -442,8 +466,8 @@ void k_fill_s0_dyn(const plat_t *__restrict plat,
                    uint2 *__restrict out_u2,
                    bklay_t lay,
                    uint32_t *__restrict overflow,
-                   const uint64_t *__restrict walk_cur,
-                   uint64_t *__restrict walk_next,
+                   const typename pl_traits<COMPACT>::walk_t *__restrict walk_cur,
+                   typename pl_traits<COMPACT>::walk_t *__restrict walk_next,
                    int sieve_skip, uint32_t j_base,
                    const uint32_t *__restrict gate,
                    int gate_shift,
@@ -453,6 +477,7 @@ void k_fill_s0_dyn(const plat_t *__restrict plat,
                    uint32_t *__restrict d_next)
 {
     static_assert(!U2 || INDEX, "interleaved uint2 requires INDEX");
+    typedef typename pl_traits<COMPACT>::walk_t walk_t;
     const uint32_t Imask = (1u << logI) - 1u;
     const uint32_t offmask = (1u << log_region) - 1u;
     const uint32_t half = 1u << (logI - 1);
@@ -476,15 +501,27 @@ void k_fill_s0_dyn(const plat_t *__restrict plat,
         for (uint32_t w = w_cur; w < w_end; w++) {
             const uint32_t k = (w << 5) + lane;
             if (k >= n) continue;
-            uint64_t x = walk_cur[k];
+            walk_t x = walk_cur[k];
             if (x >= xmax) {
-                walk_next[k] = (x == UINT64_MAX) ? UINT64_MAX : (x - xmax);
+                walk_next[k] = (x == pl_traits<COMPACT>::walk_invalid)
+                                   ? pl_traits<COMPACT>::walk_invalid
+                                   : (x - xmax);
                 continue;
             }
-            const plat_t P = plat[k];
-            if (P.inc_warp == PL_INVALID) {
-                walk_next[k] = x;
-                continue;
+            typename pl_traits<COMPACT>::dec_t P;
+            if constexpr (COMPACT) {
+                const plat_c_t enc = plat[k];
+                if (!enc.w) {
+                    walk_next[k] = x;
+                    continue;
+                }
+                P = pl_unpack(enc, Imask);
+            } else {
+                P = plat[k];
+                if (P.inc_warp == PL_INVALID) {
+                    walk_next[k] = x;
+                    continue;
+                }
             }
             const uint32_t sl = logp[k];
             const uint32_t NONE = 0xFFFFFFFFu;
@@ -495,7 +532,8 @@ void k_fill_s0_dyn(const plat_t *__restrict plat,
                     uint32_t v = NONE;
                     if (x < xmax) {
                         const uint32_t xl = (uint32_t)x;
-                        x = pl_next64(x, &P, Imask);
+                        if constexpr (COMPACT) x = pl_next_c(x, P, Imask);
+                        else                   x = pl_next64(x, &P, Imask);
                         if (!fill_s0_skip_gm(xl, Imask, logI, j_base, sieve_skip, skip57,
                                              c3, c5, c7))
                             v = xl;
@@ -672,11 +710,11 @@ __global__ void k_fill_rows(const uint32_t *__restrict primes,
  * the last row block never ran (finding 148). Blocks hold whole warps, so a
  * row warp's ballot stays legal. nrow entries go to the row tier and nwalk to the
  * walk. */
-template <bool INDEX>
+template <bool INDEX, bool COMPACT = false>
 __global__ void k_fill_merged(const uint32_t *__restrict primes,
                               const uint32_t *__restrict rts,
                               const uint8_t *__restrict logp,
-                              const plat_t *__restrict plat,
+                              const typename pl_traits<COMPACT>::entry_t *__restrict plat,
                               uint32_t nrow, uint32_t nwalk, uint32_t nbands, uint32_t rows,
                               uint32_t xmax, int logI, int log_region,
                               uint32_t *__restrict cursor,
@@ -696,7 +734,7 @@ __global__ void k_fill_merged(const uint32_t *__restrict primes,
                                      cursor, out, lay, overflow, sieve_skip, 0u,
                                      gate, gate_shift, index, icap, index_ovf, skip57);
     } else {
-        fill_walk_thread<4, false, INDEX>((i - rb) * blockDim.x + threadIdx.x,
+        fill_walk_thread<4, false, INDEX, false, COMPACT>((i - rb) * blockDim.x + threadIdx.x,
                                           bench_grid_product_u64(nwalkblk, blockDim.x),
                                           plat + nrow, logp + nrow, nwalk, xmax, logI, log_region,
                                           cursor, out, lay, overflow, nullptr, nullptr,
@@ -711,11 +749,12 @@ __global__ void k_fill_merged(const uint32_t *__restrict primes,
  * rest. Stepping row by row to it can take ~q - I rows (rt == 1), which is the
  * single-thread tail the tier exists to remove, so pl_rows_to_hit jumps there
  * in O(log q). row_end is the GLOBAL row after this slab. */
+template <bool COMPACT = false>
 __global__ void k_rows_walk_next(const uint32_t *__restrict primes,
                                  const uint32_t *__restrict rts, uint32_t n,
                                  uint32_t row_end, int logI,
-                                 const uint64_t *__restrict walk_cur,
-                                 uint64_t *__restrict walk_next)
+                                 const typename pl_traits<COMPACT>::walk_t *__restrict walk_cur,
+                                 typename pl_traits<COMPACT>::walk_t *__restrict walk_next)
 {
     const uint32_t I = 1u << logI;
     const uint64_t stride = bench_grid_stride_x();
@@ -726,9 +765,15 @@ __global__ void k_rows_walk_next(const uint32_t *__restrict primes,
         const uint32_t q = primes[k];
         const uint32_t off = (uint32_t)(((uint64_t)rt * row_end + (I >> 1)) % q);
         const uint64_t t = pl_rows_to_hit(off, rt, q, I);
-        if (t == UINT64_MAX) { walk_next[k] = UINT64_MAX; continue; }
+        if (t == UINT64_MAX) { walk_next[k] = pl_traits<COMPACT>::walk_invalid; continue; }
         const uint32_t o = (uint32_t)((off + (uint64_t)rt * (t % q)) % q);
-        walk_next[k] = (t << logI) + o;   /* x - xmax, as k_fill_atomic */
+        if constexpr (COMPACT) {
+            walk_next[k] = (t >= ((uint64_t)PL_COMPACT_END >> logI))
+                               ? PL_COMPACT_END
+                               : (uint32_t)((t << logI) + o);
+        } else {
+            walk_next[k] = (t << logI) + o;   /* x - xmax, as k_fill_atomic */
+        }
     }
 }
 

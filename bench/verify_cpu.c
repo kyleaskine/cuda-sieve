@@ -748,11 +748,21 @@ int verify_walk_slabs(int logI, uint32_t J, uint32_t slab_J, int nprimes)
             }
 
             /* Where the whole rectangle fits the legacy local coordinate,
-             * also prove the bounded uint32 walk has exactly the same in-range
-             * hits and merely saturates when the true next hit is wider. */
+             * also prove the bounded uint32 walk and compact 8-byte walk
+             * (row 73, both monolithic and slab-continued with 4-byte cursors)
+             * have exactly the same in-range hits and terminate cleanly. */
             if (xmax <= 0x80000000ull) {
                 uint32_t x32 = pl_first(&P, logI);
                 uint64_t x64 = pl_first64(&P, logI);
+                const plat_c_t pc = pl_pack(P, Imask);
+                const plat_c_dec_t pd = pl_unpack(pc, Imask);
+                uint32_t xc = pl_first_c(pd, logI);
+                if (!pc.w) {
+                    fprintf(stderr,
+                            "verify_walk_slabs COMPACT sentinel collision"
+                            " p=%u r=%u logI=%d\n", p, r, logI);
+                    return -1;
+                }
                 while (x64 < xmax) {
                     if ((uint64_t)x32 != x64) {
                         fprintf(stderr,
@@ -761,7 +771,15 @@ int verify_walk_slabs(int logI, uint32_t J, uint32_t slab_J, int nprimes)
                                 (unsigned long long)x64);
                         return -1;
                     }
+                    if ((uint64_t)xc != x64) {
+                        fprintf(stderr,
+                                "verify_walk_slabs COMPACT MONO p=%u r=%u"
+                                " logI=%d: xc=%u x64=%llu\n", p, r, logI, xc,
+                                (unsigned long long)x64);
+                        return -1;
+                    }
                     x32 = pl_next(x32, &P, Imask);
+                    xc  = pl_next_c(xc, pd, Imask);
                     x64 = pl_next64(x64, &P, Imask);
                 }
                 if ((uint64_t)x32 < xmax) {
@@ -769,6 +787,44 @@ int verify_walk_slabs(int logI, uint32_t J, uint32_t slab_J, int nprimes)
                             "verify_walk_slabs U32 did not terminate p=%u r=%u"
                             " logI=%d x32=%u xmax=%llu\n", p, r, logI, x32,
                             (unsigned long long)xmax);
+                    return -1;
+                }
+                if ((uint64_t)xc < xmax) {
+                    fprintf(stderr,
+                            "verify_walk_slabs COMPACT MONO did not terminate"
+                            " p=%u r=%u logI=%d xc=%u xmax=%llu\n",
+                            p, r, logI, xc, (unsigned long long)xmax);
+                    return -1;
+                }
+                /* Multi-slab compact continuation with uint32_t cursor */
+                uint32_t cur_c = pl_clip_walk32(pl_first64(&P, logI));
+                uint64_t mono_c = pl_first64(&P, logI);
+                uint64_t base_c = 0;
+                for (uint32_t j0 = 0; j0 < J; j0 += slab_J) {
+                    const uint32_t rows = (J - j0 < slab_J) ? (J - j0) : slab_J;
+                    const uint32_t sx = (uint32_t)((uint64_t)I * rows);
+                    uint32_t x = cur_c;
+                    while (x < sx) {
+                        const uint64_t gx = base_c + x;
+                        if (mono_c >= xmax || gx != mono_c) {
+                            fprintf(stderr,
+                                    "verify_walk_slabs COMPACT SLAB p=%u r=%u"
+                                    " logI=%d J=%u slabJ=%u: slab=%llu"
+                                    " mono=%llu\n", p, r, logI, J, slab_J,
+                                    (unsigned long long)gx,
+                                    (unsigned long long)mono_c);
+                            return -1;
+                        }
+                        x = pl_next_c(x, pd, Imask);
+                        mono_c = pl_next64(mono_c, &P, Imask);
+                    }
+                    cur_c = x - sx;
+                    base_c += sx;
+                }
+                if (mono_c < xmax || base_c != xmax) {
+                    fprintf(stderr,
+                            "verify_walk_slabs COMPACT SLAB SHORT p=%u r=%u"
+                            " logI=%d J=%u slabJ=%u\n", p, r, logI, J, slab_J);
                     return -1;
                 }
             }
@@ -803,7 +859,8 @@ int verify_walk_slab_cases(void)
 {
     /* Exact reproducer from the slab review: the old uint32 plat_t stored
      * inc_warp=111280357 instead of 4406247653 and enumerated 2431 hits where
-     * the defining congruence has 235. Keep it as a named regression. */
+     * the defining congruence has 235. Keep it as a named regression, and also
+     * verify compact-walk sentinels and >2^32 increments at I*J == 2^31. */
     {
         const plat_t P = pl_make(10000019u, 6000067u, 17);
         if (P.inc_warp != 4406247653ull ||
@@ -812,6 +869,39 @@ int verify_walk_slab_cases(void)
                     "verify_walk_slab_cases FAILED 32-bit-overflow reproducer:"
                     " inc_warp=%llu\n",
                     (unsigned long long)P.inc_warp);
+            return -1;
+        }
+        /* Compact sentinel checks: PL_INVALID -> w == 0; PL_VERTICAL -> s == UINT32_MAX */
+        plat_t inv;
+        inv.inc_warp = PL_INVALID; inv.inc_step = PL_VERTICAL;
+        inv.bound_warp = 0; inv.bound_step = 0;
+        const plat_c_t ci = pl_pack(inv, 0xFFFFu);
+        if (ci.w != 0u || ci.s != UINT32_MAX) {
+            fprintf(stderr, "verify_walk_slab_cases FAILED compact PL_INVALID\n");
+            return -1;
+        }
+        const plat_t Pv = pl_make(10000019u, 0u, 16);
+        const plat_c_t cv = pl_pack(Pv, 0xFFFFu);
+        if (Pv.inc_step != PL_VERTICAL || cv.w == 0u || cv.s != UINT32_MAX) {
+            fprintf(stderr, "verify_walk_slab_cases FAILED compact PL_VERTICAL\n");
+            return -1;
+        }
+        /* Wide-increment entry at exact I*J == 2^31 (I16, J=32768) */
+        const plat_t P16 = pl_make(250000013u, 123456789u, 16);
+        const plat_c_t c16 = pl_pack(P16, 0xFFFFu);
+        const plat_c_dec_t d16 = pl_unpack(c16, 0xFFFFu);
+        uint32_t xc = pl_first_c(d16, 16);
+        uint64_t x64 = pl_first64(&P16, 16);
+        while (x64 < 0x80000000ull) {
+            if ((uint64_t)xc != x64) {
+                fprintf(stderr, "verify_walk_slab_cases FAILED compact I16 wide\n");
+                return -1;
+            }
+            xc = pl_next_c(xc, d16, 0xFFFFu);
+            x64 = pl_next64(x64, &P16, 0xFFFFu);
+        }
+        if ((uint64_t)xc < 0x80000000ull) {
+            fprintf(stderr, "verify_walk_slab_cases FAILED compact I16 end\n");
             return -1;
         }
     }
