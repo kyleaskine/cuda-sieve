@@ -825,6 +825,28 @@ if [ -s $TMP/ov0.cand ] && [ -s $TMP/ov0.txt ] &&
 else
     printf 'FAIL   %-34s ovf blocks 1-row=%s 2-row=%s\n' "sparse-apply overflow fallback" "${ov1:-none}" "${ov2:-none}"; fail=1
 fi
+# Row 75: adaptive per-slab overflow selector in auto mode. At allowance 145
+# (~60% 1-row overflow <= 99%) auto stays in 1-row for all 3 q; at allowance
+# 160 (100% overflow > 99% on q=0) auto switches to dense on q=1..2, both
+# byte-identical to --no-sparse-apply.
+./bench --pipeline --cadofb $FB --poly $POLY --qrange 120000053: --nq 3 --J 512 --allowance 145 --allowance0 68.1 \
+    --no-sparse-apply --relations $TMP/ad0_lo.txt > $TMP/ad0_lo.out 2>&1 || true
+./bench --pipeline --cadofb $FB --poly $POLY --qrange 120000053: --nq 3 --J 512 --allowance 145 --allowance0 68.1 \
+    --sparse-apply    --relations $TMP/ada_lo.txt > $TMP/ada_lo.out 2>&1 || true
+./bench --pipeline --cadofb $FB --poly $POLY --qrange 120000053: --nq 3 --J 512 --allowance 160 --allowance0 68.1 \
+    --no-sparse-apply --relations $TMP/ad0_hi.txt > $TMP/ad0_hi.out 2>&1 || true
+./bench --pipeline --cadofb $FB --poly $POLY --qrange 120000053: --nq 3 --J 512 --allowance 160 --allowance0 68.1 \
+    --sparse-apply    --relations $TMP/ada_hi.txt > $TMP/ada_hi.out 2>&1 || true
+if [ -s $TMP/ad0_lo.txt ] && [ -s $TMP/ad0_hi.txt ] &&
+   cmp -s $TMP/ad0_lo.txt $TMP/ada_lo.txt && cmp -s $TMP/ad0_hi.txt $TMP/ada_hi.txt &&
+   grep -q -- '--sparse-apply used.*2-row 0, 1-row 3, dense 0' $TMP/ada_lo.out &&
+   grep -q -- '--sparse-apply used.*2-row 0, 1-row 1, dense 2' $TMP/ada_hi.out; then
+    printf 'PASS   %-34s mid-ovf->1-row (3/0), hi-ovf->dense (1/2), identical\n' "sparse-apply adaptive overflow"
+else
+    printf 'FAIL   %-34s lo=%s hi=%s\n' "sparse-apply adaptive overflow" \
+           "$(grep -- '--sparse-apply used' $TMP/ada_lo.out || true)" \
+           "$(grep -- '--sparse-apply used' $TMP/ada_hi.out || true)"; fail=1
+fi
 for off in --no-norm-gate --no-fill-gate --fill-concurrent; do
     if ./bench --pipeline --cadofb $FB --poly $POLY $Q --cofactor --sparse-apply $off \
                --relations $TMP/r.txt >$TMP/o 2>&1; then

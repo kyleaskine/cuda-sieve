@@ -606,12 +606,124 @@ static int check_ss_phase(void)
     return 0;
 }
 
+static int check_sparse_auto_hist(void)
+{
+    sp_auto_hist_t h;
+    sp_auto_hist_init(&h);
+
+    /* 1. Cold start: 1-row everywhere. */
+    if (sp_auto_hist_choose(&h, 0u, 8192u) != 1 ||
+        sp_auto_hist_choose(&h, 1u, 8192u) != 1) {
+        fprintf(stderr, "slabtest: sparse auto cold start != 1\n");
+        return -1;
+    }
+
+    /* 2. Low density (<= 750): even rows -> 2-row, odd rows -> 1-row;
+     * slab 1 inherits slab 0 conservatively on q=0. */
+    sp_auto_hist_record_s1(&h, 0u, 320u * 8192u, 8192u);
+    if (sp_auto_hist_choose(&h, 0u, 8192u) != 2 ||
+        sp_auto_hist_choose(&h, 0u, 8191u) != 1 ||
+        sp_auto_hist_choose(&h, 1u, 8192u) != 2) {
+        fprintf(stderr, "slabtest: sparse auto low-density 2-row failed\n");
+        return -1;
+    }
+
+    /* 3. SNFS301-like per-slab split: saturated slab 0 (> 99% overflow) -> dense,
+     * slabs 1..3 stay 1-row (even at s1_mean > 4200, up to 99% overflow). */
+    sp_auto_hist_init(&h);
+    sp_auto_hist_record_s1(&h, 0u, 22000u * 8192u, 8192u);
+    sp_auto_hist_record_s0(&h, 0u, 1, 8160u, 8192u); /* 99.6% > 99% */
+    if (sp_auto_hist_choose(&h, 0u, 8192u) != 0) {
+        fprintf(stderr, "slabtest: sparse auto slab 0 did not switch to dense\n");
+        return -1;
+    }
+    /* Slab 1 must NOT inherit slab 0's prefer_dense on q=0. */
+    if (sp_auto_hist_choose(&h, 1u, 8192u) != 1) {
+        fprintf(stderr, "slabtest: sparse auto slab 1 falsely inherited dense\n");
+        return -1;
+    }
+    /* Slab 1 at 95% overflow stays 1-row. */
+    sp_auto_hist_record_s1(&h, 1u, 17800u * 8192u, 8192u);
+    sp_auto_hist_record_s0(&h, 1u, 1, 7782u, 8192u); /* 95.0% <= 99% */
+    if (sp_auto_hist_choose(&h, 1u, 8192u) != 1) {
+        fprintf(stderr, "slabtest: sparse auto slab 1 at 95%% ovf left 1-row\n");
+        return -1;
+    }
+
+    /* 4. Periodic re-probe on dense slab after SPARSE_APPLY_AUTO_REPROBE runs. */
+    for (uint32_t k = 0; k < SPARSE_APPLY_AUTO_REPROBE; k++) {
+        if (sp_auto_hist_choose(&h, 0u, 8192u) != 0) {
+            fprintf(stderr, "slabtest: sparse auto re-probed too early at k=%u\n", k);
+            return -1;
+        }
+        sp_auto_hist_record_s0(&h, 0u, 0, 0u, 8192u);
+    }
+    if (sp_auto_hist_choose(&h, 0u, 8192u) != 1) {
+        fprintf(stderr, "slabtest: sparse auto did not re-probe at age=%u\n",
+                SPARSE_APPLY_AUTO_REPROBE);
+        return -1;
+    }
+    /* Still overflowing (> 99%) -> resets age and returns to dense. */
+    sp_auto_hist_record_s0(&h, 0u, 1, 8192u, 8192u);
+    if (sp_auto_hist_choose(&h, 0u, 8192u) != 0 || h.dense_age[0] != 0u) {
+        fprintf(stderr, "slabtest: sparse auto failed to stay dense after failed re-probe\n");
+        return -1;
+    }
+
+    /* 5. Density-drop re-probe (>= 20% drop in s1_mean triggers immediate 1-row;
+     * a 12% q-to-q dip stays dense without thrashing). */
+    sp_auto_hist_record_s1(&h, 0u, 19300u * 8192u, 8192u); /* 19300 > 0.80*22000 */
+    if (sp_auto_hist_choose(&h, 0u, 8192u) != 0) {
+        fprintf(stderr, "slabtest: sparse auto thrashed on 12%% q-to-q dip\n");
+        return -1;
+    }
+    sp_auto_hist_record_s1(&h, 0u, 17500u * 8192u, 8192u); /* 17500 <= 0.80*22000 */
+    if (sp_auto_hist_choose(&h, 0u, 8192u) != 1) {
+        fprintf(stderr, "slabtest: sparse auto missed density-drop re-probe\n");
+        return -1;
+    }
+    /* Re-probe passes (90% <= 99%) -> clears prefer_dense. */
+    sp_auto_hist_record_s0(&h, 0u, 1, 7372u, 8192u);
+    if (sp_auto_hist_choose(&h, 0u, 8192u) != 1 || h.prefer_dense[0] != 0u) {
+        fprintf(stderr, "slabtest: sparse auto did not clear prefer_dense\n");
+        return -1;
+    }
+
+    /* 6. Dense slab dropping straight to <= 750 picks 2-row and clears dense. */
+    sp_auto_hist_record_s1(&h, 2u, 22000u * 8192u, 8192u);
+    sp_auto_hist_record_s0(&h, 2u, 1, 8192u, 8192u);
+    if (sp_auto_hist_choose(&h, 2u, 8192u) != 0) return -1;
+    sp_auto_hist_record_s1(&h, 2u, 500u * 8192u, 8192u);
+    if (sp_auto_hist_choose(&h, 2u, 8192u) != 2) {
+        fprintf(stderr, "slabtest: sparse auto dense->2-row transition failed\n");
+        return -1;
+    }
+    sp_auto_hist_record_s0(&h, 2u, 2, 0u, 8192u);
+    if (h.prefer_dense[2] != 0u) {
+        fprintf(stderr, "slabtest: sparse auto 2-row did not clear prefer_dense\n");
+        return -1;
+    }
+
+    /* 7. Slab index >= 64 clamps safely; rows == 0 is a no-op. */
+    sp_auto_hist_record_s1(&h, 99u, 100u, 0u);
+    sp_auto_hist_record_s0(&h, 99u, 1, 100u, 0u);
+    sp_auto_hist_record_s1(&h, 99u, 22000u * 100u, 100u);
+    sp_auto_hist_record_s0(&h, 99u, 1, 100u, 100u); /* 100% > 99% */
+    if (sp_auto_hist_choose(&h, 99u, 100u) != 0) {
+        fprintf(stderr, "slabtest: sparse auto clamped slab failed\n");
+        return -1;
+    }
+    return 0;
+}
+
 int main(void)
 {
     if (check_plan() || check_bkthresh_integration() || check_phase() ||
         check_magic() || check_ss_tail() || check_ss_phase() ||
+        check_sparse_auto_hist() ||
         check_walk_continuation() || check_bklay() || check_cofbits_sat()) return 1;
     printf("slabtest: plan, bkthresh wiring, phase, reciprocal, small-sieve tail,"
-           " Q32 phase, continued-walk, row-class bucket layout and cofbits saturation gates OK\n");
+           " Q32 phase, sparse-auto, continued-walk, row-class bucket layout and"
+           " cofbits saturation gates OK\n");
     return 0;
 }

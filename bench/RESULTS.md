@@ -22242,3 +22242,55 @@ Alternating `AB/BA/AB/BA` rounds on an idle RTX 5070 (`sm_120`), inline `--cofac
 | `c135` | I13 J4096 | 1200 | 2.035 | 2.020 | **−0.49%** | −1.46..+0.50% | 2/4 | −1.10% | 0.82 → 0.81 | 0.102 → 0.100 | 176,463 |
 
 All 9 configurations improved (33/36 rounds won, 28/28 on every I15/I16 job) with neutral host preparation and zero regressions. Combined with Row 73 (`bf35c54` → `678af502`), steady-state wall time is down ~**5.0%** on `nfs` and `c194` (with 0.95–1.18 GB VRAM saved), ~**3.7%** on `snfs301` (−1.07 GB), ~**4.3%** on `AS1560-2050` (−1.22 GB), and ~**2.3%** on `c183` (−0.52 GB).
+
+---
+
+## Finding 190: Per-slab adaptive overflow selector for `--sparse-apply` auto mode (Row 75, 2026-12-15)
+
+Fresh post-Row-74 `nsys` traces (`work/profile-20261215/`) and GPT's follow-up (`work/post74-review/`) showed that `snfs301` fell back to dense side-0 `k_apply` on all 40/40 slabs (`24.7 ms/q` solo, 22.1% of wall) because `SPARSE_APPLY_AUTO_1ROW = 4200` assumed 1-row sparse (`MAX_NS = 9728`) overflows above `s1_mean > 4200`. Under `not_both_even`, even `j` rows have half the positions of odd `j` rows, so even rows remain below `MAX_NS = 9728` all the way past `s1_mean ≈ 15,000`.
+
+### 1. Per-slab breakeven measurement (`work/row75-sparse/probe_slabs.txt`)
+
+Measuring per-slab `s1_mean`, 1-row overflow fraction (`sp_ovf / rows`), and side-0 apply duration across 12 workloads (`snfs301` at `q=4M/10M/20M/60M`, `lambda1 3.2/3.8`, plus `de222`, `AS276`, `c194`, `nfs`, `AS1560`, `c183`) showed a clean monotonic transition:
+
+- `ovf1 <= 80.8%` (`s1_mean <= 15,455`): 1-row sparse + `k_apply_ovf_dense` beat dense on every slab (`−0.13` to `−4.32 ms/slab`).
+- `ovf1 = 84.7–98.7%` (`s1_mean ≈ 16,300..19,700`, `snfs301` slab 0 at `4M/10M/20M`): isolated `sa0` crossed over around `85%`, but full-pipeline COMPLETE wall still favored 1-row by `0.2–0.4%` (`v2` at `OVF=0.90` sent `4M/10M/20M` slab 0 to dense and lost `+0.17%..+0.37%` to forced 1-row, flagged in `/code-review xhigh`).
+- `ovf1 == 100.0%` (`8192/8192` blocks on every slab of `snfs301 --lambda1 3.8`, `s1_mean = 28,000..47,400`): dense won both `sa0` (`+0.14` to `+1.04 ms/slab`) and full-pipeline COMPLETE wall (`−0.89%` to `−2.95%`, 4/4 vs forced 1-row).
+- 2-row vs 1-row: `SPARSE_APPLY_AUTO_2ROW = 750` remained exact (all `s1_mean <= 750` had `0.0%` 2-row overflow; `de222` at `1601..2421` had `38–96%` 2-row overflow and lost `+1.7..+3.6 ms/slab`).
+
+### 2. Adaptive selector implementation (`bench/bench.h`, `bench/pipeline.cuh`)
+
+- Added `sp_auto_hist_t` (`SPARSE_APPLY_HIST_SLABS = 64`) with `sp_auto_hist_{init,record_s1,record_s0,choose}` in `bench/bench.h` (reusing the existing async `S0.h_rb->sp_ovf` readback — zero extra VRAM, zero extra syncs, zero device-kernel changes).
+- Policy per slab index `sl`:
+  - Cold start: 1-row (`1`).
+  - `s1_mean <= SPARSE_APPLY_AUTO_2ROW` (`750.0`, inheriting `sl - 1` conservatively on q=0) and even `rows`: 2-row (`2`).
+  - Otherwise: 1-row (`1`), switching slab `sl` independently to dense (`0`) only when observed `sp_ovf / rows > SPARSE_APPLY_AUTO_OVF` (`0.99`, raised from `0.90` after CR showed `90–98%` slabs still favor 1-row in full-pipeline wall). Dense slabs never poison later slabs on q=0 and re-probe 1-row every `SPARSE_APPLY_AUTO_REPROBE` (`32`) dense runs or when `s1_mean <= 0.80 * dense_s1_mean` (`SPARSE_APPLY_AUTO_DROP = 0.80`, wide enough to avoid q-to-q lattice variance thrashing).
+- Explicit `--sparse-apply-rows 1|2` and `--no-sparse-apply` remain unchanged.
+
+### 3. Gates and 4-round fat A/B (`work/port-r75/`)
+
+- **Binary & SASS:** Fat 6-arch binary archived at `work/port-r75/bench.r75_v3.fat` (`571cdf17`, 0 warnings; `CF_LMAX=3` `sm_80` 0 warnings). `cuobjdump --dump-sass -arch=sm_120` is **100% byte-identical** to Row 74 (`678af502`).
+- **Gates (all PASS):** `make check` (`slabtest` incl. `check_sparse_auto_hist()`, `tunedtest` 108/108, `tunecheck`, `fbtest`, `ckpttest`, `stoptest`), `cofcheck.sh` (incl. new `sparse-apply adaptive overflow` test, re-verified on `571cdf17`), `abcheck.sh` vs `678af502` **36/36 identical**, `fillcheck.sh` all identical, `tunedgate.sh` **48/48**, `qhcheck.sh` **16/16**, and `compute-sanitizer --tool memcheck` **0 errors** (`snfs301` adaptive + `c183` hi-ovf).
+- **Quiet 4-round fat A/B on idle RTX 5070 (`678af502` → `571cdf17`, `--no-tuned`, 100% `[IDENT]`, `work/port-r75/ab_r75_v3.txt`):**
+
+| Job | nq | OLD ms/q | NEW ms/q | Med Δ vs OLD | Wins | Apply Δ | vs Forced `ROW1` (wins) | NEW `--sparse-apply used` |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `snfs301` `q=60M` | 24 | 108.135 | 100.815 | **−6.77%** | 4/4 | −10.98% | −0.27% (3/4, same slabs) | `2-row 0, 1-row 96, dense 0` |
+| `snfs301` `q=20M` | 24 | 111.515 | 105.240 | **−5.62%** | 4/4 | −9.10% | −0.44% (4/4, same slabs) | `2-row 0, 1-row 96, dense 0` |
+| `snfs301` `q=10M` | 32 | 115.290 | 112.260 | **−2.89%** | 4/4 | −5.32% | −0.35% (3/4, same slabs) | `2-row 0, 1-row 128, dense 0` |
+| `snfs301` `q=4M` | 20 | 122.830 | 119.860 | **−1.52%** | 4/4 | −4.58% | +0.52% (1/4 vs 118.420) | `2-row 0, 1-row 61, dense 19` |
+| `snfs301` `--lambda1 3.8` (100% ovf) | 12 | 141.580 | 141.595 | −0.44% | 3/4 | +0.06% | **−2.95%** (4/4 vs 144.775) | `2-row 0, 1-row 6, dense 42` |
+| `de222b73` (control, v1 A/B) | 24 | 45.510 | 45.455 | −0.22% | 3/4 | +0.66% | — | `2-row 1, 1-row 47, dense 0` |
+| `nfs` (control, v1 A/B) | 24 | 76.320 | 76.295 | −0.05% | 2/4 | −0.07% | — | `2-row 96, 1-row 0, dense 0` |
+| `c194` (control, v1 A/B) | 24 | 77.055 | 77.100 | +0.05% | 2/4 | +0.15% | — | `2-row 96, 1-row 0, dense 0` |
+| `AS1560` (control, v1 A/B) | 280 | 9.425 | 9.450 | +0.32% | 1/4 | −2.03% | — | `2-row 280, 1-row 0, dense 0` |
+
+Extended high-`q` `snfs301` sweep (`work/port-r75/probe_hiq.txt`, `nq=16`, 2 paired rounds each, 100% `[IDENT]`) shows the gain widening to **−7.0% to −9.4%** across `q = 120M..600M`, where `OLD`'s `4200` cutoff still forced 80–95% of slabs into dense `k_apply` while Row 75 ran 64/64 slabs in 1-row sparse at 15–30% row overflow:
+
+| `snfs301` `q` | OLD ms/q | NEW ms/q | COMPLETE Δ | Apply Δ | OLD dense slabs | NEW 1-row ovf |
+|---:|---:|---:|---:|---:|---:|---:|
+| `120M` | 108.415 | 100.870 | **−6.96%** | −10.87% | 57 / 64 (89%) | 30.0% (64/64 1-row) |
+| `200M` | 108.565 | 98.470 | **−9.30%** | −15.00% | 61 / 64 (95%) | 27.3% (64/64 1-row) |
+| `300M` | 104.795 | 95.710 | **−8.67%** | −14.54% | 59 / 64 (92%) | 20.7% (64/64 1-row) |
+| `400M` | 102.760 | 94.775 | **−7.77%** | −13.12% | 51 / 64 (80%) | 17.6% (64/64 1-row) |
+| `600M` | 104.405 | 94.615 | **−9.38%** | −16.87% | 55 / 64 (86%) | 15.2% (64/64 1-row) |

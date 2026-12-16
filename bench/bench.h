@@ -710,14 +710,19 @@ typedef struct {
      * unsupported shape. Output-identical by
      * construction. sparse_apply_default says the value came from the card
      * default, not a flag. sparse_apply_rows: 0 = auto per slab from side 1's
-     * per-row survivor mean (<= SPARSE_APPLY_AUTO_2ROW -> 2-row,
-     * <= SPARSE_APPLY_AUTO_1ROW -> 1-row, else dense), 1 = force 1-row,
-     * 2 = force 2-row (1-row on odd-row slabs). */
+     * per-row survivor mean (<= SPARSE_APPLY_AUTO_2ROW -> 2-row) and side 0's
+     * observed 1-row overflow fraction (> SPARSE_APPLY_AUTO_OVF -> dense,
+     * re-probing every SPARSE_APPLY_AUTO_REPROBE dense runs or on a
+     * >= 20% side-1 density drop), 1 = force 1-row, 2 = force 2-row (1-row on
+     * odd-row slabs). */
 #define SPARSE_APPLY_LOGI_MIN       12
 #define SPARSE_APPLY_LOGI_MAX       16
 #define SPARSE_APPLY_REGION_MIN      6   /* matches apply_scan_stores<16> */
-#define SPARSE_APPLY_AUTO_2ROW   750.0
-#define SPARSE_APPLY_AUTO_1ROW  4200.0
+#define SPARSE_APPLY_AUTO_2ROW    750.0
+#define SPARSE_APPLY_AUTO_OVF      0.99
+#define SPARSE_APPLY_AUTO_REPROBE   32u
+#define SPARSE_APPLY_AUTO_DROP     0.80
+#define SPARSE_APPLY_HIST_SLABS     64u
     int      sparse_apply;
     int      sparse_apply_default;
     int      sparse_apply_rows;
@@ -1382,6 +1387,88 @@ int verify_transform_fast(const fb_t *fb, const qlat_t *L, uint64_t *nfast);
  * `fbtest --trace`. */
 int hits_def_pub(uint32_t q, uint32_t r_enc, const qlat_t *L,
                  int32_t i, int32_t j);
+
+/* Row 75: per-slab-index auto selector for --sparse-apply (auto mode).
+ * Tracks side 1's per-row survivor mean (for the 2-row check and density-drop
+ * re-probe) and side 0's observed 1-row overflow fraction (for the 1-row vs
+ * dense decision). Independent per slab so an overflowing early slab (small j)
+ * switches to dense without forcing later slabs off 1-row sparse. */
+typedef struct {
+    double   s1_mean[SPARSE_APPLY_HIST_SLABS];
+    double   dense_s1_mean[SPARSE_APPLY_HIST_SLABS];
+    uint32_t dense_age[SPARSE_APPLY_HIST_SLABS];
+    uint8_t  prefer_dense[SPARSE_APPLY_HIST_SLABS];
+} sp_auto_hist_t;
+
+static inline void sp_auto_hist_init(sp_auto_hist_t *h)
+{
+    uint32_t i;
+    for (i = 0; i < SPARSE_APPLY_HIST_SLABS; i++) {
+        h->s1_mean[i] = -1.0;
+        h->dense_s1_mean[i] = 0.0;
+        h->dense_age[i] = 0u;
+        h->prefer_dense[i] = 0u;
+    }
+}
+
+static inline void sp_auto_hist_record_s1(sp_auto_hist_t *h, uint32_t sl,
+                                          uint32_t nsurv, uint32_t rows)
+{
+    uint32_t idx;
+    if (!rows) return;
+    idx = sl < SPARSE_APPLY_HIST_SLABS ? sl : SPARSE_APPLY_HIST_SLABS - 1u;
+    h->s1_mean[idx] = (double)nsurv / (double)rows;
+}
+
+static inline void sp_auto_hist_record_s0(sp_auto_hist_t *h, uint32_t sl,
+                                          int mode, uint32_t ovf_blocks,
+                                          uint32_t rows)
+{
+    uint32_t idx;
+    if (!rows || mode < 0) return;
+    idx = sl < SPARSE_APPLY_HIST_SLABS ? sl : SPARSE_APPLY_HIST_SLABS - 1u;
+    if (mode == 1) {
+        const double ovf_frac = (double)ovf_blocks / (double)rows;
+        if (ovf_frac > SPARSE_APPLY_AUTO_OVF) {
+            h->prefer_dense[idx] = 1u;
+            h->dense_s1_mean[idx] = h->s1_mean[idx] > 0.0 ? h->s1_mean[idx] : 0.0;
+            h->dense_age[idx] = 0u;
+        } else {
+            h->prefer_dense[idx] = 0u;
+            h->dense_s1_mean[idx] = 0.0;
+            h->dense_age[idx] = 0u;
+        }
+    } else if (mode == 0) {
+        if (h->prefer_dense[idx]) h->dense_age[idx]++;
+    } else if (mode == 2) {
+        h->prefer_dense[idx] = 0u;
+        h->dense_s1_mean[idx] = 0.0;
+        h->dense_age[idx] = 0u;
+    }
+}
+
+static inline int sp_auto_hist_choose(const sp_auto_hist_t *h, uint32_t sl,
+                                      uint32_t rows)
+{
+    const uint32_t idx = sl < SPARSE_APPLY_HIST_SLABS
+        ? sl : SPARSE_APPLY_HIST_SLABS - 1u;
+    /* First pass over slab sl > 0 under --q-pipeline: inherit slab sl - 1
+     * (smaller j, >= density) conservatively for the 2-row check only. Do not
+     * inherit prefer_dense so each slab probes 1-row on its own overflow. */
+    double s1m = h->s1_mean[idx];
+    if (s1m < 0.0 && idx > 0u) s1m = h->s1_mean[idx - 1u];
+    if (s1m < 0.0) return 1; /* cold start: 1-row, safe everywhere */
+    if (s1m <= SPARSE_APPLY_AUTO_2ROW && (rows & 1u) == 0u) return 2;
+    if (h->prefer_dense[idx]) {
+        if (h->dense_age[idx] >= SPARSE_APPLY_AUTO_REPROBE)
+            return 1; /* periodic re-probe */
+        if (h->s1_mean[idx] >= 0.0 && h->dense_s1_mean[idx] > 0.0 &&
+            h->s1_mean[idx] <= h->dense_s1_mean[idx] * SPARSE_APPLY_AUTO_DROP)
+            return 1; /* density dropped >= 20% since switching to dense */
+        return 0;
+    }
+    return 1;
+}
 
 #ifdef __cplusplus
 }

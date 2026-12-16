@@ -229,6 +229,8 @@ struct pside_t {
     unsigned long long sp_slabs[3];     /* --sparse-apply: joined slabs [0]=dense, [1]=1-row, [2]=2-row */
     unsigned long long sp_ovf_blocks;   /* --sparse-apply: joined blocks that overflowed to dense */
     int       last_sp_mode;             /* --sparse-apply: mode of in-flight side-0 slab, or -1 */
+    int       joined_sp_mode;           /* --sparse-apply: mode of most recently joined side-0 slab, or -1 */
+    uint32_t  joined_sp_ovf;            /* --sparse-apply: overflow blocks of that joined slab */
     size_t    apply_smem;
     norm_t    N;
     uint32_t  CINIT, BOUND, tconst, nsurv;
@@ -656,6 +658,8 @@ static int pipe_side_init(const fb_t *fb, const fb_t *fbs,
     SIDE_INIT_CK(cudaMalloc(&S->d_nproj, 4));
     SIDE_INIT_CK(cudaMalloc(&S->d_nlost, 8));
     S->last_sp_mode = -1;
+    S->joined_sp_mode = -1;
+    S->joined_sp_ovf = 0u;
     if (cfg->sparse_apply) {
         const uint32_t max_rows = (xmax_alloc >> cfg->logI) ? (xmax_alloc >> cfg->logI) : 1u;
         SIDE_INIT_CK(cudaMalloc(&S->d_novf, 4));
@@ -1307,7 +1311,7 @@ static int pipe_side_sieve_issue(const fb_t *fb, const bench_cfg_t *cfg,
                                  pside_t<COMPACT> *S, const uint32_t *gate_bits = NULL,
                                  uint32_t *gate_fold = NULL,
                                  const pipe_part_t *part = NULL,
-                                 double s1_mean_row = -1.0)
+                                 int sp_auto_mode = 1)
 {
     const int log_region = cfg->log_region;
     const uint32_t nregion = xmax >> log_region;
@@ -1519,19 +1523,12 @@ apply:
             } else if (cfg->sparse_apply_rows == 2) {
                 sp_mode = ((rows & 1u) == 0u) ? 2 : 1;
             } else {
-                /* Auto per-slab selection from side 1's per-row survivor mean:
-                 *   <= SPARSE_APPLY_AUTO_2ROW (750)  -> 2-row (MAX_NS=3328)
-                 *   <= SPARSE_APPLY_AUTO_1ROW (4200) -> 1-row (MAX_NS=9728)
-                 *   >  SPARSE_APPLY_AUTO_1ROW (4200) -> dense k_apply
-                 * Cold start (s1_mean_row < 0) uses 1-row, safe everywhere. */
-                if (s1_mean_row < 0.0)
-                    sp_mode = 1;
-                else if (s1_mean_row <= SPARSE_APPLY_AUTO_2ROW && (rows & 1u) == 0u)
-                    sp_mode = 2;
-                else if (s1_mean_row <= SPARSE_APPLY_AUTO_1ROW)
-                    sp_mode = 1;
-                else
-                    sp_mode = 0;
+                /* Auto per-slab selection from sp_auto_hist_choose (row 75):
+                 * 2-row when s1_mean <= 750 and rows is even; otherwise 1-row
+                 * unless this slab's 1-row overflow fraction exceeded
+                 * SPARSE_APPLY_AUTO_OVF (dense, with periodic / density-drop
+                 * re-probing). Guard odd rows defensively for 2-row. */
+                sp_mode = (sp_auto_mode == 2 && (rows & 1u) != 0u) ? 1 : sp_auto_mode;
             }
         }
         S->last_sp_mode = (side == 0 && cfg->sparse_apply) ? sp_mode : -1;
@@ -1685,10 +1682,14 @@ static int pipe_side_sieve_join(int side, pside_t<COMPACT> *S,
             else
                 g_warned_bucket_ovf++;
             S->last_sp_mode = -1;
+            S->joined_sp_mode = -1;
+            S->joined_sp_ovf = 0u;
             rc = 1;
             goto done;
         }
     }
+    S->joined_sp_mode = (side == 0) ? S->last_sp_mode : -1;
+    S->joined_sp_ovf  = (side == 0 && S->last_sp_mode > 0) ? S->h_rb->sp_ovf : 0u;
     if (side == 0 && S->last_sp_mode >= 0) {
         S->sp_slabs[S->last_sp_mode]++;
         if (S->last_sp_mode > 0) S->sp_ovf_blocks += S->h_rb->sp_ovf;
@@ -4570,24 +4571,10 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
     int spec_sfa_tr = 0;   /* spec q's side-1 transform was timed on sfa_tr0..sfa_tr1 */
     qsel_t spec_raw = {};
     double spec_th1 = 0, spec_th0 = 0;
-    /* Row 53: per-slab-index side-1 survivor density (survivors/row) for
-     * --sparse-apply's auto mode selector. Indexed by slab because early
-     * slabs (small j) have higher survivor density than later slabs. */
-    double s1_mean_slab[64];
-    for (int i = 0; i < 64; i++) s1_mean_slab[i] = -1.0;
-    auto s1_mean_for_slab = [&](uint32_t sl) -> double {
-        const uint32_t idx = sl < 64u ? sl : 63u;
-        if (s1_mean_slab[idx] >= 0.0) return s1_mean_slab[idx];
-        /* First pass over slab sl > 0 under --q-pipeline: inherit slab sl - 1,
-         * which has smaller j and therefore equal or higher density (safe). */
-        if (idx > 0u && s1_mean_slab[idx - 1u] >= 0.0) return s1_mean_slab[idx - 1u];
-        return -1.0;
-    };
-    auto s1_mean_record = [&](uint32_t sl, uint32_t nsurv, uint32_t rows_here) {
-        if (!rows_here) return;
-        const uint32_t idx = sl < 64u ? sl : 63u;
-        s1_mean_slab[idx] = (double)nsurv / (double)rows_here;
-    };
+    /* Row 53 / Row 75: per-slab-index auto selector history for --sparse-apply
+     * (side-1 survivor density + side-0 1-row overflow feedback). */
+    sp_auto_hist_t sp_hist;
+    sp_auto_hist_init(&sp_hist);
     /* One step of the special-q source: 1 = a q, 0 = none left, -1 = failure.
      * qlist first, then the streaming generator. The loop top and the
      * --q-pipeline issue point both pull through this, and both ask
@@ -4647,7 +4634,8 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                                              fblocks, fthreads, &S0,
                                              cfg->fill_gate ? S1.survbits : NULL,
                                              d_gate, NULL,
-                                             s1_mean_for_slab(slab_idx));
+                                             sp_auto_hist_choose(&sp_hist, slab_idx,
+                                                                 xmax >> cfg->logI));
     };
     /* --slab-fill-ahead: slab sl's side-1 fill, on st_sfa into the workspace
      * the slab just issued on st_sv is not using, released by S1.ev[2]. The
@@ -5642,7 +5630,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                  * On a soft skip this behaves like the concurrent arm: side 0
                  * ran anyway, and the q is abandoned below either way. */
                 sv1 = pipe_side_sieve_join(1, &S1, &sf1, &sa1, 1);
-                if (!sv1) s1_mean_record(slab, S1.nsurv, J_here);
+                if (!sv1) sp_auto_hist_record_s1(&sp_hist, slab, S1.nsurv, J_here);
                 /* --fill-ahead: side 1's fill ran on st_fa, timed there; the
                  * apply waited on its end, so both events are complete */
                 if (sv1 >= 0 && q_fa >= 0)
@@ -5692,7 +5680,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                 /* qpipe is never granted with --fill-concurrent: views only. */
                 if (views_and_prep()) { rc = -1; break; }
                 sv1 = pipe_side_sieve_join(1, &S1, &sf1, &sa1, concurrent);
-                if (!sv1) s1_mean_record(slab, S1.nsurv, J_here);
+                if (!sv1) sp_auto_hist_record_s1(&sp_hist, slab, S1.nsurv, J_here);
                 sv0 = pipe_side_sieve_join(0, &S0, &sf0, &sa0, concurrent);
                 /* NOTHING collapses sv0 into sv1 here, and an earlier
                  * `if (sv1 > 0 && sv0 > 0) sv0 = 0;` was dead code: below,
@@ -5715,7 +5703,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                 sv1 = issue_side1(slab, xmax, j_base, NULL);
                 if (!sv1) {
                     sv1 = pipe_side_sieve_join(1, &S1, &sf1, &sa1, concurrent);
-                    if (!sv1) s1_mean_record(slab, S1.nsurv, J_here);
+                    if (!sv1) sp_auto_hist_record_s1(&sp_hist, slab, S1.nsurv, J_here);
                 }
                 if (sv1 >= 0 && sv_sfa >= 0) {
                     sfa1 = (float)time_kernel(fa_t0[sv_sfa], fa_t1[sv_sfa]);
@@ -5786,6 +5774,9 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                 nslab_skipped_q += slab_plan->nslab - slab;
                 break;
             }
+            if (cfg->sparse_apply && cfg->sparse_apply_rows == 0)
+                sp_auto_hist_record_s0(&sp_hist, slab, S0.joined_sp_mode,
+                                       S0.joined_sp_ovf, J_here);
             ts1[1] += sf1; ts1[2] += sa1;
             ts0[1] += sf0; ts0[2] += sa0;
             /* --slab-fill-ahead: a skipped slab's, like its fill and apply,
