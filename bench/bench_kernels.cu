@@ -1340,7 +1340,6 @@ __device__ void sieve_small(uint32_t *S, uint32_t region, int logI, int log_regi
         /* Q32 fixed-point thread tier (row 74): sp[e] packs (m-1) | ((g-1)<<16) |
          * (lp<<24), srt[e] = round(2^32 * rt / m), smag[e] = round(2^32 / m).
          * One loop, 3 coalesced loads instead of 5, no two-step tail. */
-        const uint32_t nilo = 0u - (uint32_t)ilo;
         for (uint32_t e = nwrp + tid; e < nsmall; e += nth) {
             const uint32_t meta = sp[e];
             const uint32_t root = srt[e];
@@ -1353,8 +1352,7 @@ __device__ void sieve_small(uint32_t *S, uint32_t region, int logI, int log_regi
                 if (j % g) continue;
                 jj = j / g;
             }
-            const uint32_t u = root * jj + unit * nilo + 32768u;
-            uint32_t c0 = __umulhi(u, m);
+            uint32_t c0 = ss_phase_first(root, unit, m, jj, ilo);
             uint32_t mm = m;
             if (evenrow) {
                 if (m & 1u) { if (!(c0 & 1u)) c0 += m; mm = 2u * m; }

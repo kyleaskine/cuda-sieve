@@ -22294,3 +22294,35 @@ Extended high-`q` `snfs301` sweep (`work/port-r75/probe_hiq.txt`, `nq=16`, 2 pai
 | `300M` | 104.795 | 95.710 | **−8.67%** | −14.54% | 59 / 64 (92%) | 20.7% (64/64 1-row) |
 | `400M` | 102.760 | 94.775 | **−7.77%** | −13.12% | 51 / 64 (80%) | 17.6% (64/64 1-row) |
 | `600M` | 104.405 | 94.615 | **−9.38%** | −16.87% | 55 / 64 (86%) | 15.2% (64/64 1-row) |
+
+---
+
+## Finding 191: 1-slab `--fill-ahead` early rank scan on `st_rs` + Q32 helper cleanup (Row 76, 2026-12-16)
+
+Post-Row-74 `nsys` traces (`work/profile-20261215/`, `work/post74-review/`) showed that on 1-slab `--fill-ahead` jobs (`c135`, `AS1560-2050`, `c183`), TD's 10–15 µs rank scan (`k_scan_pass1_v4`, `k_scan_pass2`, `k_scan_pass3_v4`) on the legacy default stream waited `0.4–4.5 ms` behind `st_sv`'s full-grid `early1` side-1 `k_apply`. Because `st_rs` is already created at maximum stream priority and waits on `eb` (the end of `k_intersect_bitmap`, which already wrote `C.d_cnt` under `fuse_prep`), launching the rank scan on `st_rs` right behind `eb` breaks the latency stall with zero extra VRAM and zero bandwidth contention.
+
+### 1. Implementation & synchronization audit (`bench/pipeline.cuh`, `bench/bench_kernels.cu`)
+
+- **Early rank (`pipeline.cuh`):** Guarded by `early1 && fuse_prep && !SLABBED && !C.e14_pending && C.d_gbase && C.d_bsum && rk_ng > 0u && (nbitword % TD_GROUP_W) == 0u && rk_nb <= 1024u`. Runs `C.ev[0]`, `k_scan_pass1_v4`, `k_scan_pass2`, `k_scan_pass3_v4`, `C.ev[1]`, and the two 4-byte `base`/`cnt` async copies on `st_rs` right after `cudaStreamWaitEvent(st_rs, eb, 0)` (ahead of `k_record_scan` and `eisect`).
+- **Safety invariants:**
+  - `eb` follows `etd` (recorded behind both resieves, the last readers of `C.d_gbase`/`C.d_cnt`; phase 2's compaction scan uses separate `C.d_aflag`/`C.d_aoff`/`C.d_absum`).
+  - `!C.e14_pending` guarantees prior q already read `C.ev[0..1]` and `C.h_rb->{base,cnt}`.
+  - `pipe_td_perq(..., preranked=1)` skips phase 1's kernel launches and copies while preserving `two_free` and `cudaStreamSynchronize(0)` (so any prior q's `k_cof_enqueue` still drains before `pipe_td_grow` / phase 2), and `if (n != hn_s)` cross-checks `base + cnt` against `k_intersect_bitmap`'s count on every q.
+  - All error-unwind paths (`issue_behind_isect` and `done:`) already drain `st_rs` before `pipe_td_free`.
+- **Q32 cleanup (`bench_kernels.cu`, `pipeline.cuh`):** Replaces the duplicated Q32 formula in `sieve_small<..., PHASE=true>` with `ss_phase_first(root, unit, m, jj, ilo)` from `td.cuh` (shared with `xftest.cu`), and reports `rank scan ahead (--fill-ahead)` and `Q32 thread tier used` in the band summary.
+
+### 2. Multi-arch SASS, gates, and fat A/B (`work/port-r76/`)
+
+- **Binary & SASS:** Fat 6-arch binary archived at `work/port-r76/bench.r76.fat` (`32e380c7`, 0 warnings; `CF_LMAX=3` `sm_80` 0 warnings). `cuobjdump --dump-sass` is **100% byte-identical across all 6 architectures** (`sm_75`, `sm_80`, `sm_86`, `sm_89`, `sm_90`, `sm_120`) to Row 75 (`571cdf17`).
+- **Gates (all PASS):** `slabtest`, `tunedtest` (108/108), `ckpttest`, `stoptest`, `cofcheck.sh` (incl. new `fill-ahead early rank` test verifying `2/3 q` on `st_rs`, `Q32` report, and byte-identical relations vs `--no-fill-ahead`), `abcheck.sh` vs `571cdf17` **36/36 identical**, `fillcheck.sh` all identical, `tunedgate.sh` **48/48**, `qhcheck.sh` **16/16**, and `compute-sanitizer --tool memcheck` **0 errors** (`c135` 8 q, `c183` 4 q).
+- **Quiet 4-round fat A/B (`571cdf17` → `32e380c7`, `--no-tuned`, 100% `[IDENT]`, RTX 5070 idle GPU, load ~3–4, `work/port-r76/ab_r76_quiet.txt`):**
+
+| Job | nq | Rounds | OLD ms/q | NEW ms/q | Med Δ (paired) | Range | Wins | TD Wall Δ | Rank Scan Δ | Prerank |
+|---|---:|---:|---:|---:|---:|---|---:|---:|---:|---|
+| `c135` | 1200 | 4 | 2.050 | 1.970 | **−2.97%** | −5.29..−1.44% | 4/4 | −8.06% | −87.9% (`0.278→0.034 ms`) | `1199/1200` |
+| `AS1560-2050` | 510 | 4 | 9.495 | 9.375 | **−1.37%** | −2.00..−0.84% | 4/4 | −1.95% | −96.2% (`0.912→0.035 ms`) | `509/510` |
+| `c147` | 800 | 4 | 3.230 | 3.190 | **−1.24%** | −3.38..+1.57% | 3/4 | −3.44% | −91.6% (`0.458→0.038 ms`) | `799/800` |
+| `c183` | 200 | 4 | 13.605 | 13.410 | **−0.66%** | −3.37..+1.76% | 2/4 | −3.45% | −96.5% (`1.809→0.064 ms`) | `199/200` |
+| `nfs` (I16 ctrl) | 24 | 4 | 76.470 | 78.540 | +0.99% | −1.51..+3.59% | 1/4 | +1.82% | +0.1% (`11.054→11.063 ms`) | `0/24` |
+
+All four 1-slab jobs improved (**13/16 rounds won**, `c135` breaking under `2.00 ms/q` and rank scan dropping 88–97%), closely matching GPT's quiet-host prototype (`c135 −1.90%` 3/4, `AS1560 −1.35%` 4/4, `c183 −0.63%` 2/2). Earlier higher-load runs (host CPU load ~16, archived in `work/port-r76/ab_r76_fat.txt` and `work/port-r76/ab_r76_confirm.txt`) showed the same direction (`c135 −2.33%` 3/4, `AS1560 −1.56%` 4/4, `c183` `+1.39%` 4r / `−0.73%` 6r, `c147` `+3.59%` 400q / `−0.67%` 800q, `nfs −0.93%` 2/4, `de222 +0.27%` 2/4); all relations across every run are 100% byte-identical.

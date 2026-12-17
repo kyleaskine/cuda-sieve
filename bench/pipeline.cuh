@@ -2606,10 +2606,12 @@ static int pipe_td_e14_join(pipe_td_t *C, const qlat_t *L,
 
 /* rp: side 0's pairs from k_record_scan, or NULL to walk side 0's factor base
  * as side 1's always is. two_free, if not NULL, is recorded on the legacy
- * stream behind every reader of d_two, C->d_cnt, C->d_sum and rp (after both
- * resieves, and after phase 1's d_cnt readback on empty slabs), because under
- * fuse_prep the next slab's k_intersect_bitmap overwrites d_two, C->d_cnt and
- * C->d_sum and the next record scan overwrites rp (--q-pipeline). busy_wait:
+ * stream behind every reader of d_two, C->d_cnt, C->d_sum, C->d_gbase and rp
+ * (after both resieves, and after phase 1's d_cnt readback on empty slabs),
+ * because under fuse_prep the next slab's k_intersect_bitmap overwrites d_two,
+ * C->d_cnt and C->d_sum, under preranked (row 76) st_rs also overwrites
+ * C->d_gbase and C->d_bsum behind eb, and the next record scan overwrites rp
+ * (--q-pipeline). busy_wait:
  * host work for the caller, run once phase 2 is queued and before waiting for
  * it, the longest stretch of TD the card has to itself; nonzero fails the slab.
  *
@@ -2633,7 +2635,8 @@ static int pipe_td_perq(pipe_td_t *C, const qlat_t *L, const bench_cfg_t *cfg,
                         double *t_verify, int want_host, int accumulate_stats,
                         uint32_t gate_found[2], const pipe_rpairs_t *rp,
                         Wait &&busy_wait, int spec, Spec &&spec_enqueue,
-                        int *spec_out, int defer_e14 = 0, int prep_fused = 0)
+                        int *spec_out, int defer_e14 = 0, int prep_fused = 0,
+                        int preranked = 0)
 {
     const ptd_side_t<COMPACT> *S[2];
     const uint32_t lpb[2] = {cfg->lpb0, cfg->lpb};
@@ -2667,22 +2670,28 @@ static int pipe_td_perq(pipe_td_t *C, const qlat_t *L, const bench_cfg_t *cfg,
         return -1;
     }
 
-    /* ---- phase 1: rank over the two-sided bitmap (shared) ---- */
-    CK(cudaEventRecord(E[0]));
-    if (!prep_fused)
-        k_group_counts<<<blocks, threads>>>(d_two, ngroup, C->d_cnt);
-    k_scan_pass1_v4<<<nb4, TD_SCAN_BLK>>>(C->d_cnt, ngroup, C->d_gbase, C->d_bsum);
-    k_scan_pass2<<<1, 1024>>>(C->d_bsum, nb4);
-    k_scan_pass3_v4<<<nb4, TD_SCAN_BLK>>>(C->d_gbase, ngroup, C->d_bsum);
-    CK(cudaEventRecord(E[1]));
-    /* The survivor total, base + count of the last group (two arrays, so two
-     * copies), queued after E[1] so the rank-scan timing excludes them, and
-     * one wait on the legacy stream, which is where they and every TD
-     * kernel run -- not two synchronous round trips. */
-    CK(cudaMemcpyAsync(&C->h_rb->base, C->d_gbase + ngroup - 1, 4,
-                       cudaMemcpyDeviceToHost, 0));
-    CK(cudaMemcpyAsync(&C->h_rb->cnt, C->d_cnt + ngroup - 1, 4,
-                       cudaMemcpyDeviceToHost, 0));
+    /* ---- phase 1: rank over the two-sided bitmap (shared) ----
+     * Under preranked (row 76, 1-slab --fill-ahead), k_scan_pass1..3_v4,
+     * E[0..1] and the base/cnt copies already ran on st_rs behind eb and were
+     * joined at eisect. Keep the legacy-stream sync below to drain any prior
+     * q's k_cof_enqueue before pipe_td_grow / phase 2. */
+    if (!preranked) {
+        CK(cudaEventRecord(E[0]));
+        if (!prep_fused)
+            k_group_counts<<<blocks, threads>>>(d_two, ngroup, C->d_cnt);
+        k_scan_pass1_v4<<<nb4, TD_SCAN_BLK>>>(C->d_cnt, ngroup, C->d_gbase, C->d_bsum);
+        k_scan_pass2<<<1, 1024>>>(C->d_bsum, nb4);
+        k_scan_pass3_v4<<<nb4, TD_SCAN_BLK>>>(C->d_gbase, ngroup, C->d_bsum);
+        CK(cudaEventRecord(E[1]));
+        /* The survivor total, base + count of the last group (two arrays, so two
+         * copies), queued after E[1] so the rank-scan timing excludes them, and
+         * one wait on the legacy stream, which is where they and every TD
+         * kernel run -- not two synchronous round trips. */
+        CK(cudaMemcpyAsync(&C->h_rb->base, C->d_gbase + ngroup - 1, 4,
+                           cudaMemcpyDeviceToHost, 0));
+        CK(cudaMemcpyAsync(&C->h_rb->cnt, C->d_cnt + ngroup - 1, 4,
+                           cudaMemcpyDeviceToHost, 0));
+    }
     /* behind phase 1's last reader of d_two/d_cnt (including the cnt readback
      * above); recorded again behind phase 2's resieves if there are survivors */
     if (two_free) CK(cudaEventRecord(two_free));
@@ -3318,7 +3327,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
     } spec2;
     memset(&spec_L, 0, sizeof spec_L);
     memset(&spec2, 0, sizeof spec2);
-    unsigned long long n_fill_ahead = 0, n_two_ahead = 0;
+    unsigned long long n_fill_ahead = 0, n_two_ahead = 0, n_preranked = 0;
     uint32_t *d_n = NULL;
     unsigned long long *d_pre = NULL;
     uint64_t est1, est0, est;
@@ -3398,10 +3407,11 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
     /* --q-pipeline: the host's wait on this slab's intersection, record scan
      * and their copies, recorded on st_sv after them and before the next
      * sieve (the issue point); and etd, behind every reader of d_two, C.d_cnt,
-     * C.d_sum and the pair list (rp) on the legacy stream -- recorded after
-     * both resieves, and after phase 1's d_cnt readback on empty slabs --
-     * which the next k_intersect_bitmap / record scan waits on before
-     * overwriting them (pipe_td_perq records it) */
+     * C.d_sum, C.d_gbase and the pair list (rp) on the legacy stream --
+     * recorded after both resieves, and after phase 1's d_cnt readback on
+     * empty slabs -- which the next k_intersect_bitmap / st_rs early rank
+     * (row 76) / record scan waits on before overwriting them (pipe_td_perq
+     * records it) */
     cudaEvent_t eisect = NULL, etd = NULL;
     /* Resume state. base_rel/base_nq are what earlier sessions already put on
      * disk: they are added to the goal tests and the progress line, and kept
@@ -5828,11 +5838,13 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
              * another stream's event starts ~51 us after it, against ~3.5 us
              * in stream order (finding 133). (Behind the early side-1 apply,
              * the scan moves to st_rs, below.) They overwrite d_two, C.d_cnt,
-             * C.d_sum (under fuse_prep) and the pair list (rp), which the
-             * previous slab's TD reads on the legacy stream: st_sv waits for
-             * etd, recorded inside pipe_td_perq behind every reader of d_two,
-             * C.d_cnt, C.d_sum and rp (after both resieves, and after phase
-             * 1's d_cnt readback on empty slabs). That wait is load-bearing
+             * C.d_sum (under fuse_prep), C.d_gbase/C.d_bsum (under row 76
+             * preranked on st_rs) and the pair list (rp), which the previous
+             * slab's TD reads on the legacy stream: st_sv waits for etd,
+             * recorded inside pipe_td_perq behind every reader of d_two,
+             * C.d_cnt, C.d_sum, C.d_gbase and rp (after both resieves, and
+             * after phase 1's d_cnt readback on empty slabs). That wait is
+             * load-bearing
              * under intra-q deferred E[14], where the previous slab's TD may
              * still be running on the legacy stream -- and once etd completes,
              * the intersection and next sieve run beside that TD's remaining
@@ -5911,6 +5923,31 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
              * so TD is queued behind the apply instead of after it. */
             const cudaStream_t srs = early1 ? st_rs : sis;
             if (early1) PIPE_CK(cudaStreamWaitEvent(st_rs, eb, 0));
+            /* Row 76: on 1-slab --fill-ahead (early1), run TD's 10-15 us rank
+             * scan and base/cnt copies on high-priority st_rs right behind eb
+             * (ahead of k_record_scan), so the scan is not starved behind
+             * st_sv's side-1 apply for 1-4.5 ms. Safe because eb follows etd
+             * (last reader of d_gbase/d_cnt) and !C.e14_pending ensures prior
+             * q already read C.ev[0..1]. */
+            const uint32_t rk_ng = nbitword / TD_GROUP_W;
+            const uint32_t rk_nb = (rk_ng + 1023u) >> 10;
+            const int preranked = early1 && fuse_prep && !SLABBED && !C.e14_pending &&
+                                  C.d_gbase && C.d_bsum && rk_ng > 0u &&
+                                  (nbitword % TD_GROUP_W) == 0u && rk_nb <= 1024u;
+            if (preranked) {
+                PIPE_CK(cudaEventRecord(C.ev[0], srs));
+                k_scan_pass1_v4<<<rk_nb, TD_SCAN_BLK, 0, srs>>>(
+                    C.d_cnt, rk_ng, C.d_gbase, C.d_bsum);
+                k_scan_pass2<<<1, 1024, 0, srs>>>(C.d_bsum, rk_nb);
+                k_scan_pass3_v4<<<rk_nb, TD_SCAN_BLK, 0, srs>>>(
+                    C.d_gbase, rk_ng, C.d_bsum);
+                PIPE_CK(cudaEventRecord(C.ev[1], srs));
+                PIPE_CK(cudaMemcpyAsync(&C.h_rb->base, C.d_gbase + rk_ng - 1u, 4,
+                                        cudaMemcpyDeviceToHost, srs));
+                PIPE_CK(cudaMemcpyAsync(&C.h_rb->cnt, C.d_cnt + rk_ng - 1u, 4,
+                                        cudaMemcpyDeviceToHost, srs));
+                n_preranked++;
+            }
             if (rs_on) {
                 PIPE_CK(cudaMemsetAsync(d_rsc, 0, 4, srs));
                 PIPE_CK(cudaEventRecord(escan0, srs));
@@ -6187,7 +6224,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                                           !want_host, cofgate_found, rpp,
                                           td_busy_wait, qpipe && cfg->td_ahead,
                                           spec_enqueue, &spec_enq, do_defer_e14,
-                                          fuse_prep);
+                                          fuse_prep, preranked);
                 if (tdrc < 0) { rc = -1; break; }
                 /* A slab with no survivors returns before phase 2, so a
                  * deferred preparation (or --fill-ahead's) is still owed:
@@ -7274,6 +7311,9 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                        n_fill_ahead);
                 printf("  %-34s %llu q\n", "prepared two ahead (--fill-ahead)",
                        n_two_ahead);
+                if (n_preranked)
+                    printf("  %-34s %llu q\n", "rank scan ahead (--fill-ahead)",
+                           n_preranked);
             }
             if (sfa)
                 printf("  %-34s %llu slab(s)\n", "side-1 fill ahead (--slab-fill-ahead)",
@@ -7290,6 +7330,9 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         if (cfg->small_sieve && cfg->tiny_table)
             printf("  %-34s side 1 in %llu of %llu q, side 0 in %llu of %llu q\n",
                    "--tiny-table used", S1.tab_q, S1.prep_q, S0.tab_q, S0.prep_q);
+        if (cfg->small_sieve && S1.prep_q)
+            printf("  %-34s %llu of %llu prepared q on side 1\n",
+                   "Q32 thread tier used", S1.phase_q, S1.prep_q);
         if (cfg->sparse_apply)
             printf("  %-34s 2-row %llu, 1-row %llu, dense %llu slab(s)"
                    " (dense fallback: %llu block(s))\n",

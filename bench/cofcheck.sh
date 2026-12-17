@@ -847,6 +847,23 @@ else
            "$(grep -- '--sparse-apply used' $TMP/ada_lo.out || true)" \
            "$(grep -- '--sparse-apply used' $TMP/ada_hi.out || true)"; fail=1
 fi
+# Row 76: 1-slab --fill-ahead early rank on st_rs + Q32 reporting. On 3 q,
+# --fill-ahead must run early rank on q=0..1 (2 q) and match --no-fill-ahead
+# byte-for-byte.
+./bench --pipeline --cadofb $FB --poly $POLY --qrange 120000053: --nq 3 --J 512 $PIN --cofactor \
+    --fill-ahead    --relations $TMP/rk_on.txt  > $TMP/rk_on.out  2>&1 || true
+./bench --pipeline --cadofb $FB --poly $POLY --qrange 120000053: --nq 3 --J 512 $PIN --cofactor \
+    --no-fill-ahead --relations $TMP/rk_off.txt > $TMP/rk_off.out 2>&1 || true
+if [ -s $TMP/rk_on.txt ] && cmp -s $TMP/rk_on.txt $TMP/rk_off.txt &&
+   grep -q 'rank scan ahead (--fill-ahead).*2 q' $TMP/rk_on.out &&
+   ! grep -q 'rank scan ahead (--fill-ahead)' $TMP/rk_off.out &&
+   grep -q 'Q32 thread tier used.*of .* prepared q on side 1' $TMP/rk_on.out; then
+    printf 'PASS   %-34s 2/3 q on st_rs, Q32 reported, identical\n' "fill-ahead early rank"
+else
+    printf 'FAIL   %-34s on=%s off=%s\n' "fill-ahead early rank" \
+           "$(grep -E 'rank scan ahead|Q32 thread tier' $TMP/rk_on.out | tr '\n' ';' || true)" \
+           "$(grep -E 'rank scan ahead|Q32 thread tier' $TMP/rk_off.out | tr '\n' ';' || true)"; fail=1
+fi
 for off in --no-norm-gate --no-fill-gate --fill-concurrent; do
     if ./bench --pipeline --cadofb $FB --poly $POLY $Q --cofactor --sparse-apply $off \
                --relations $TMP/r.txt >$TMP/o 2>&1; then
