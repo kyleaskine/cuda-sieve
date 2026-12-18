@@ -3926,8 +3926,7 @@ resume_artifacts_ready:
          * bases are settled, so every field below is the value the run will
          * actually use rather than the value it was asked for. */
         if (cfg.logpath) {
-            char job[2048], cmd[4096];
-            size_t k = 0;
+            char job[2048];
             int drv = 0, rt = 0;
             const int drv_ok = cudaDriverGetVersion(&drv) == cudaSuccess;
             const int rt_ok = cudaRuntimeGetVersion(&rt) == cudaSuccess;
@@ -3947,15 +3946,9 @@ resume_artifacts_ready:
             if (*runlog_build_defs())
                 runlog_note("BUILD-DEFS", "%s  <- pricing build, NOT production"
                             " output", runlog_build_defs());
-            /* The full command line. Reconstructing it from the printed
-             * parameters is what findings 43-44 needed and did not have; see
-             * finding 55. ckpt_fp_cat is the tested bounded append -- it
-             * clamps k to the buffer size on overflow and never advances past
-             * it -- and it is already in this translation unit. */
-            cmd[0] = 0;
-            for (int i = 0; i < argc; i++)
-                ckpt_fp_cat(cmd, sizeof cmd, &k, "%s%s", i ? " " : "", argv[i]);
-            runlog_note("argv", "%s", cmd);
+            /* The full command line, shell-quoted for spaces/special characters
+             * and dynamically sized so long paths are never silently clipped. */
+            runlog_note_argv("argv", argc, argv);
             runlog_note("job", "%s", job);
             {
                 char fp[17];
@@ -4044,21 +4037,27 @@ resume_artifacts_ready:
                  * would tell a reader nothing about which special-q the run
                  * covered. On a resume cfg.qmin is already the checkpoint's q,
                  * which is the number that matters -- the argv note carries
-                 * what was typed. */
-                char band[128];
+                 * what was typed. Pass cfg.qlist directly through runlog_note
+                 * so long BOINC-resolved paths are never truncated by a fixed
+                 * stack buffer. */
                 if (cfg.qlist)
-                    snprintf(band, sizeof band, "qlist %s", cfg.qlist);
+                    runlog_note("band", "qlist %s  target-rels %llu  nq %u  relations %s",
+                                cfg.qlist, (unsigned long long)cfg.target_rels,
+                                cfg.nq_max,
+                                cfg.relations ? cfg.relations : "(none)");
                 else if (cfg.qmax)
-                    snprintf(band, sizeof band, "qrange %llu:%llu",
-                             (unsigned long long)cfg.qmin,
-                             (unsigned long long)cfg.qmax);
+                    runlog_note("band", "qrange %llu:%llu  target-rels %llu  nq %u  relations %s",
+                                (unsigned long long)cfg.qmin,
+                                (unsigned long long)cfg.qmax,
+                                (unsigned long long)cfg.target_rels,
+                                cfg.nq_max,
+                                cfg.relations ? cfg.relations : "(none)");
                 else
-                    snprintf(band, sizeof band, "qrange %llu: (open)",
-                             (unsigned long long)cfg.qmin);
-                runlog_note("band", "%s  target-rels %llu  nq %u  relations %s",
-                            band, (unsigned long long)cfg.target_rels,
-                            cfg.nq_max,
-                            cfg.relations ? cfg.relations : "(none)");
+                    runlog_note("band", "qrange %llu: (open)  target-rels %llu  nq %u  relations %s",
+                                (unsigned long long)cfg.qmin,
+                                (unsigned long long)cfg.target_rels,
+                                cfg.nq_max,
+                                cfg.relations ? cfg.relations : "(none)");
             }
             /* Timestamped, unlike the notes above: it is the record every
              * later one is an elapsed time from, and it is what distinguishes

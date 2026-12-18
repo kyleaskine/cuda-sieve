@@ -37,6 +37,7 @@ bench/dumpcmp
 bench/mkcofbatch
 bench/ckpttest
 bench/stoptest
+bench/runlogtest
 bench/slabtest
 bench/tunedtest
 bench/multest

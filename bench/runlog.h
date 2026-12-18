@@ -61,8 +61,23 @@ int  runlog_active(void);
  * from the same loop. */
 int  runlog_due(void);
 
-/* Header line, commented so `grep -v '^#'` leaves the records alone. */
+/* Header line, commented so `grep -v '^#'` leaves the records alone.
+ * Grows past its stack fast-path buffer dynamically so long notes are not
+ * silently truncated; if allocation fails, warns to stderr and appends a
+ * truncation tag. */
 void runlog_note(const char *key, const char *fmt, ...);
+
+/* Format argv into dst[0..cap-1] (always NUL-terminated when cap > 0) and
+ * return the full length needed, like snprintf. Plain tokens stay unquoted;
+ * empty tokens or tokens with spaces/quotes/metacharacters use POSIX '...'
+ * quoting; tokens containing control characters (< 0x20 or 0x7f) use ANSI-C
+ * $'...' escaping (\n, \r, \t, \\, \', \xNN) so control bytes are preserved
+ * losslessly on a single line. */
+size_t runlog_format_argv(char *dst, size_t cap, int argc, char *const *argv);
+
+/* Record a command line as a `# <key> ...` header note via runlog_format_argv,
+ * with no fixed length cap. */
+void runlog_note_argv(const char *key, int argc, char *const *argv);
 
 /* One timestamped record: local time with the UTC offset, then the caller's
  * text. */

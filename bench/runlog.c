@@ -177,26 +177,211 @@ static void runlog_vwrite(const char *prefix, const char *fmt, va_list ap)
     if (fflush(L.f)) runlog_fail("flush");
 }
 
+/* Shared note writer: flattens control characters in both key and value so a
+ * multi-line string can never break the `#`-comment invariant (`grep -v '^#'`
+ * leaves records alone), with no fixed key-length cap. If `truncated` is set
+ * (only possible on heap OOM for >4.6 KB notes), warns to stderr and appends
+ * an explicit tag instead of dropping bytes silently. */
+static void runlog_write_note_flat(const char *key, char *buf,
+                                   int truncated, size_t full_len)
+{
+    const char *k = key ? key : "";
+    size_t klen = strlen(k), i;
+    int err = 0;
+    if (!L.f) return;
+    if (fputs("# ", L.f) == EOF) err = 1;
+    for (i = 0; !err && i < klen; i++) {
+        unsigned char c = (unsigned char)k[i];
+        if (fputc((c < 0x20 || c == 0x7f) ? ' ' : (int)c, L.f) == EOF)
+            err = 1;
+    }
+    for (i = klen; !err && i < 11; i++)
+        if (fputc(' ', L.f) == EOF) err = 1;
+    if (!err && fputc(' ', L.f) == EOF) err = 1;
+
+    for (i = 0; buf[i]; i++)
+        if ((unsigned char)buf[i] < 0x20 || buf[i] == 0x7f) buf[i] = ' ';
+    if (truncated) {
+        fprintf(stderr, "  warning: run log note '%s' truncated (%zu bytes)\n",
+                k, full_len);
+        if (!err && fprintf(L.f, "%s [truncated:%zu]\n", buf, full_len) < 0)
+            err = 1;
+    } else {
+        if (!err && fprintf(L.f, "%s\n", buf) < 0)
+            err = 1;
+    }
+    if (err || fflush(L.f))
+        runlog_fail("write");
+}
+
 void runlog_note(const char *key, const char *fmt, ...)
 {
-    va_list ap;
-    char pre[40], val[4600];
-    size_t i;
+    va_list ap, ap2;
+    char stack_val[4600];
+    char *buf = stack_val;
+    char *heap_val = NULL;
+    int need, truncated = 0;
     if (!L.f) return;
-    snprintf(pre, sizeof pre, "# %-11s ", key);
-    /* Formatted first, then flattened. A note's value is caller data -- argv
-     * and file paths, which may legally contain a newline -- and only the
-     * FIRST physical line of a multi-line write would carry the '#'. The rest
-     * would be indistinguishable from records, breaking the one convention
-     * runlog.h states about this file (`grep -v '^#'` leaves the records
-     * alone). Control characters become spaces; nothing is dropped. */
+    /* Formatted first, then flattened. Stack buffer handles normal notes with
+     * zero allocations; longer notes allocate exact space rather than silently
+     * truncating. A formatting error skips only this note rather than closing
+     * the log for the rest of the band. */
     va_start(ap, fmt);
-    vsnprintf(val, sizeof val, fmt, ap);
+    va_copy(ap2, ap);
+    need = vsnprintf(stack_val, sizeof stack_val, fmt, ap);
     va_end(ap);
-    for (i = 0; val[i]; i++)
-        if ((unsigned char)val[i] < 0x20 || val[i] == 0x7f) val[i] = ' ';
-    if (fprintf(L.f, "%s%s\n", pre, val) < 0 || fflush(L.f))
-        runlog_fail("write");
+    if (need < 0) {
+        va_end(ap2);
+        fprintf(stderr, "  warning: run log note '%s' format failed; skipping"
+                " note\n", key ? key : "");
+        return;
+    }
+    if ((size_t)need >= sizeof stack_val) {
+        heap_val = (char *)malloc((size_t)need + 1);
+        if (heap_val) {
+            int n2 = vsnprintf(heap_val, (size_t)need + 1, fmt, ap2);
+            if (n2 < 0) {
+                va_end(ap2);
+                free(heap_val);
+                fprintf(stderr, "  warning: run log note '%s' format failed;"
+                        " skipping note\n", key ? key : "");
+                return;
+            }
+            buf = heap_val;
+        } else {
+            truncated = 1;
+        }
+    }
+    va_end(ap2);
+    runlog_write_note_flat(key, buf, truncated, (size_t)need);
+    free(heap_val);
+}
+
+static int argv_safe_char(unsigned char c)
+{
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+        (c >= '0' && c <= '9'))
+        return 1;
+    return strchr("_@%+=:,./-", (int)c) != NULL;
+}
+
+static void argv_classify(const char *s, int *needs_quote, int *has_ctrl)
+{
+    const unsigned char *p;
+    *needs_quote = 0;
+    *has_ctrl = 0;
+    if (!s || !*s) {
+        *needs_quote = 1;
+        return;
+    }
+    for (p = (const unsigned char *)s; *p; p++) {
+        if (*p < 0x20 || *p == 0x7f) {
+            *has_ctrl = 1;
+            *needs_quote = 1;
+        } else if (!argv_safe_char(*p)) {
+            *needs_quote = 1;
+        }
+    }
+}
+
+static size_t argv_put_char(char *dst, size_t cap, size_t pos, char ch)
+{
+    if (dst && cap > 0 && pos + 1 < cap) dst[pos] = ch;
+    return pos + 1;
+}
+
+static size_t argv_emit_arg(char *dst, size_t cap, size_t pos, const char *s)
+{
+    static const char hex[] = "0123456789abcdef";
+    int needs_quote = 0, has_ctrl = 0;
+    const unsigned char *p;
+    if (!s) s = "";
+    argv_classify(s, &needs_quote, &has_ctrl);
+    if (!needs_quote) {
+        for (p = (const unsigned char *)s; *p; p++)
+            pos = argv_put_char(dst, cap, pos, (char)*p);
+        return pos;
+    }
+    if (has_ctrl) {
+        /* ANSI-C $'...' quoting preserves control characters losslessly as
+         * printable ASCII so nothing < 0x20 or 0x7f reaches the flattener. */
+        pos = argv_put_char(dst, cap, pos, '$');
+        pos = argv_put_char(dst, cap, pos, '\'');
+        for (p = (const unsigned char *)s; *p; p++) {
+            unsigned char c = *p;
+            if (c == '\\' || c == '\'') {
+                pos = argv_put_char(dst, cap, pos, '\\');
+                pos = argv_put_char(dst, cap, pos, (char)c);
+            } else if (c == '\n') {
+                pos = argv_put_char(dst, cap, pos, '\\');
+                pos = argv_put_char(dst, cap, pos, 'n');
+            } else if (c == '\r') {
+                pos = argv_put_char(dst, cap, pos, '\\');
+                pos = argv_put_char(dst, cap, pos, 'r');
+            } else if (c == '\t') {
+                pos = argv_put_char(dst, cap, pos, '\\');
+                pos = argv_put_char(dst, cap, pos, 't');
+            } else if (c < 0x20 || c == 0x7f) {
+                pos = argv_put_char(dst, cap, pos, '\\');
+                pos = argv_put_char(dst, cap, pos, 'x');
+                pos = argv_put_char(dst, cap, pos, hex[c >> 4]);
+                pos = argv_put_char(dst, cap, pos, hex[c & 0x0f]);
+            } else {
+                pos = argv_put_char(dst, cap, pos, (char)c);
+            }
+        }
+        pos = argv_put_char(dst, cap, pos, '\'');
+        return pos;
+    }
+    pos = argv_put_char(dst, cap, pos, '\'');
+    for (p = (const unsigned char *)s; *p; p++) {
+        if (*p == '\'') {
+            pos = argv_put_char(dst, cap, pos, '\'');
+            pos = argv_put_char(dst, cap, pos, '\\');
+            pos = argv_put_char(dst, cap, pos, '\'');
+            pos = argv_put_char(dst, cap, pos, '\'');
+        } else {
+            pos = argv_put_char(dst, cap, pos, (char)*p);
+        }
+    }
+    pos = argv_put_char(dst, cap, pos, '\'');
+    return pos;
+}
+
+size_t runlog_format_argv(char *dst, size_t cap, int argc, char *const *argv)
+{
+    size_t pos = 0;
+    int i;
+    if (argc < 0) argc = 0;
+    for (i = 0; i < argc; i++) {
+        if (i > 0) pos = argv_put_char(dst, cap, pos, ' ');
+        pos = argv_emit_arg(dst, cap, pos, argv ? argv[i] : "");
+    }
+    if (dst && cap > 0)
+        dst[pos < cap ? pos : cap - 1] = '\0';
+    return pos;
+}
+
+void runlog_note_argv(const char *key, int argc, char *const *argv)
+{
+    char stack_val[4600];
+    char *buf = stack_val;
+    char *heap_val = NULL;
+    size_t total;
+    int truncated = 0;
+    if (!L.f) return;
+    total = runlog_format_argv(stack_val, sizeof stack_val, argc, argv);
+    if (total >= sizeof stack_val) {
+        heap_val = (char *)malloc(total + 1);
+        if (heap_val) {
+            runlog_format_argv(heap_val, total + 1, argc, argv);
+            buf = heap_val;
+        } else {
+            truncated = 1;
+        }
+    }
+    runlog_write_note_flat(key, buf, truncated, total);
+    free(heap_val);
 }
 
 /* Timestamp, then seconds since this log was opened -- from the MONOTONIC
