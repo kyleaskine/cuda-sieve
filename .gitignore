@@ -40,6 +40,7 @@ bench/stoptest
 bench/runlogtest
 bench/slabtest
 bench/tunedtest
+bench/autoparamtest
 bench/multest
 bench/xftest
 # wintest.bat outputs (cross-platform byte-comparison harness)

@@ -212,6 +212,58 @@ int bench_stdout_is_tty(void)
 #endif
 }
 
+/* Temporarily redirect stdout to the null device for quiet in-process GPU
+ * calibration probes. Returns a saved descriptor to pass back to
+ * bench_stdout_restore(), or -1 if redirection failed. */
+int bench_stdout_silence(void)
+{
+    fflush(stdout);
+#ifdef _WIN32
+    {
+        int saved = _dup(_fileno(stdout));
+        int nul;
+        if (saved < 0) return -1;
+        nul = _open("NUL", _O_WRONLY);
+        if (nul < 0) { _close(saved); return -1; }
+        if (_dup2(nul, _fileno(stdout)) < 0) {
+            _close(nul);
+            _close(saved);
+            return -1;
+        }
+        _close(nul);
+        return saved;
+    }
+#else
+    {
+        int saved = dup(STDOUT_FILENO);
+        int nul;
+        if (saved < 0) return -1;
+        nul = open("/dev/null", O_WRONLY);
+        if (nul < 0) { close(saved); return -1; }
+        if (dup2(nul, STDOUT_FILENO) < 0) {
+            close(nul);
+            close(saved);
+            return -1;
+        }
+        close(nul);
+        return saved;
+    }
+#endif
+}
+
+void bench_stdout_restore(int saved_fd)
+{
+    if (saved_fd < 0) return;
+    fflush(stdout);
+#ifdef _WIN32
+    (void)_dup2(saved_fd, _fileno(stdout));
+    _close(saved_fd);
+#else
+    (void)dup2(saved_fd, STDOUT_FILENO);
+    close(saved_fd);
+#endif
+}
+
 int bench_path_exists(const char *path)
 {
 #ifdef _WIN32

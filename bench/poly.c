@@ -345,15 +345,43 @@ static int parse_exact_integer(const char *value, char *exact, size_t exact_cap,
     return 0;
 }
 
+static int parse_unsigned_decimal(const char *value, char *exact,
+                                  size_t exact_cap)
+{
+    const char *s;
+    size_t n, i;
+
+    if (token_span(value, &s, &n) || !n || n >= exact_cap) return -1;
+    for (i = 0; i < n; i++)
+        if (s[i] < '0' || s[i] > '9') return -1;
+    memcpy(exact, s, n);
+    exact[n] = '\0';
+    return exact_decimal_is_zero(exact) ? -1 : 0;
+}
+
+static int token_eq_ci(const char *s, size_t n, const char *lit)
+{
+    size_t i;
+    for (i = 0; i < n && lit[i]; i++) {
+        unsigned char a = (unsigned char)s[i];
+        unsigned char b = (unsigned char)lit[i];
+        if (a >= 'A' && a <= 'Z') a = (unsigned char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = (unsigned char)(b - 'A' + 'a');
+        if (a != b) return 0;
+    }
+    return i == n && lit[i] == '\0';
+}
+
 int poly_load(const char *path, poly_t *P)
 {
     FILE *f = NULL;
     char line[4096];
     unsigned long linenr = 0;
     unsigned seen_c = 0;
-    unsigned seen_skew = 0, seen_y0 = 0, seen_y1 = 0;
+    unsigned seen_n = 0, seen_skew = 0, seen_y0 = 0, seen_y1 = 0;
     unsigned seen_rlim = 0, seen_alim = 0, seen_lpbr = 0, seen_lpba = 0;
     unsigned seen_mfbr = 0, seen_mfba = 0, seen_rlambda = 0, seen_alambda = 0;
+    unsigned seen_lss = 0, seen_type = 0;
     int rc = -1;
 
     if (!P || !path) {
@@ -463,10 +491,30 @@ int poly_load(const char *path, poly_t *P)
                 VALUE_FAIL("c%u must be a decimal integer of at most %zu characters",
                            k, sizeof(P->cs[k]) - 1u);
             seen_c |= 1u << k;
+        } else if (KEY_IS("n")) {
+            /* Metadata field captured for msieve.fb / --auto display. Kept
+             * non-fatal on malformed values so legacy poly files that loaded
+             * before n: was captured continue to load cleanly. */
+            if (seen_n) {
+                poly_diag(path, linenr, "warning: duplicate n field (ignoring)");
+            } else {
+                seen_n = 1;
+                if (parse_unsigned_decimal(value, P->ns, sizeof(P->ns))) {
+                    poly_diag(path, linenr,
+                              "warning: ignoring malformed n field (msieve.fb output will be skipped)");
+                    P->ns[0] = '\0';
+                }
+            }
         } else if (KEY_IS("skew")) {
+            const char *ts;
+            size_t tn;
             DUP_GUARD(seen_skew, "skew");
             if (parse_finite_value(value, &P->skew) || P->skew <= 0.0)
                 VALUE_FAIL("skew must be finite and positive");
+            if (!token_span(value, &ts, &tn) && tn < sizeof(P->skews)) {
+                memcpy(P->skews, ts, tn);
+                P->skews[tn] = '\0';
+            }
         } else if (KEY_IS("Y0")) {
             DUP_GUARD(seen_y0, "Y0");
             if (parse_exact_integer(value, P->y0s, sizeof(P->y0s), &P->y0))
@@ -503,10 +551,53 @@ int poly_load(const char *path, poly_t *P)
             DUP_GUARD(seen_alambda, "alambda");
             if (parse_finite_value(value, &P->alambda) || P->alambda < 0.0)
                 VALUE_FAIL("alambda must be finite and nonnegative");
+        } else if (KEY_IS("lss")) {
+            /* Newly-captured metadata: warn and ignore on malformed/duplicate
+             * values (matching n: above) so legacy job files that loaded before
+             * lss: was read continue to load cleanly. */
+            if (seen_lss) {
+                poly_diag(path, linenr, "warning: duplicate lss field (ignoring)");
+            } else {
+                uint32_t lv = 0;
+                seen_lss = 1;
+                if (parse_u32_value(value, &lv) || lv > 1u) {
+                    poly_diag(path, linenr,
+                              "warning: ignoring malformed lss field (expected 0 or 1)");
+                    P->has_lss = 0;
+                    P->lss = 0;
+                } else {
+                    P->has_lss = 1;
+                    P->lss = (int)lv;
+                }
+            }
+        } else if (KEY_IS("type")) {
+            /* Newly-captured metadata: warn and leave type_hint=0 on
+             * unrecognized or duplicate values so legacy job files keep loading
+             * while typos still surface a diagnostic on stderr. */
+            if (seen_type) {
+                poly_diag(path, linenr, "warning: duplicate type field (ignoring)");
+            } else {
+                const char *ts;
+                size_t tn;
+                seen_type = 1;
+                if (token_span(value, &ts, &tn)) {
+                    poly_diag(path, linenr,
+                              "warning: ignoring malformed type field (expected snfs or gnfs)");
+                    P->type_hint = 0;
+                } else if (token_eq_ci(ts, tn, "snfs")) {
+                    P->type_hint = 1;
+                } else if (token_eq_ci(ts, tn, "gnfs")) {
+                    P->type_hint = -1;
+                } else {
+                    poly_diag(path, linenr,
+                              "warning: ignoring unrecognized type field (expected snfs or gnfs)");
+                    P->type_hint = 0;
+                }
+            }
         } else {
-            /* CADO/GGNFS files carry metadata such as n:. Unknown fields are
-             * deliberately ignored, but every recognized field above is
-             * parsed strictly and cannot fall through after a partial match. */
+            /* CADO/GGNFS files carry other metadata such as cost: or qintsize:.
+             * Unknown fields are deliberately ignored, while recognized fields
+             * above are parsed strictly. */
         }
         continue;
 

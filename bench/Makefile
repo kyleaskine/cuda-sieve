@@ -402,7 +402,7 @@ CPP_OBJS = $(CPP_SRCS:.cpp=.o)
 # CPU-only gate that must keep building on a machine with no driver library.
 # watchdog.o is out for the same reason once removed -- it is the only object
 # that needs a thread, and the CPU-only gates must not grow a pthread link.
-OBJS     = $(CU_OBJS) $(C_OBJS) $(CPP_OBJS) runlog.o watchdog.o fbgen_lib.o fbgen_gpu_lib.o
+OBJS     = $(CU_OBJS) $(C_OBJS) $(CPP_OBJS) runlog.o watchdog.o autoparam.o fbgen_lib.o fbgen_gpu_lib.o
 TEST_OBJS = slabtest.o
 
 # Switching HAVE_BOINC on an existing tree must rebuild boinc_support.o; make
@@ -562,6 +562,12 @@ runlogtest: runlogtest.c runlog.h runlog.o platform.o $(DEFS_STAMP) $(CF_LMAX_ST
 tunedtest: tunedtest.c tuned.h tuned.o
 	$(CC) $(CFLAGS) -o $@ tunedtest.c tuned.o
 
+# Automatic parameter selection (autoparam.c): Dickman rho, exact alpha and
+# Murphy-E, SNFS/GNFS detection, window integration, normscan, and sidecar/job
+# writers. CPU-only, no card.
+autoparamtest: autoparamtest.c autoparam.h autoparam.o fbgen_lib.o poly.o primes.o platform.o $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE_K_STAMP)
+	$(CC) $(CFLAGS) -Wl,--gc-sections -o $@ autoparamtest.c autoparam.o fbgen_lib.o poly.o primes.o platform.o -ldl -lm
+
 # joins the two per-side --emit-cof files into cofactorisation batch input
 mkcofbatch: mkcofbatch.c $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE_K_STAMP)
 	$(CC) $(CFLAGS) -o $@ $< -lm
@@ -578,14 +584,14 @@ mkcofbatch: mkcofbatch.c $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE
 -include $(OBJS:.o=.d) $(TEST_OBJS:.o=.d) fbgen_gpu.d
 
 clean:
-	rm -f bench fbtest fbgen fbgen_gpu sqgentest normscan dumpcmp mkcofbatch ckpttest stoptest runlogtest tunedtest slabtest multest xftest *.o *.d $(ARCH_STAMP) $(BOINC_STAMP) $(LINK_STAMP) $(GIT_STAMP) $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE_K_STAMP)
+	rm -f bench fbtest fbgen fbgen_gpu sqgentest normscan dumpcmp mkcofbatch ckpttest stoptest runlogtest tunedtest autoparamtest slabtest multest xftest *.o *.d $(ARCH_STAMP) $(BOINC_STAMP) $(LINK_STAMP) $(GIT_STAMP) $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE_K_STAMP)
 
-.PHONY: all clean check ckptcheck stopcheck runlogcheck tunedcheck tunecheck mulcheck xfcheck cofcheck chunkcheck chunksimcheck fbgencheck fbgpucheck sqgencheck walkcheck slabcheck skipcheck degradecheck
+.PHONY: all clean check ckptcheck stopcheck runlogcheck tunedcheck tunecheck autoparamcheck mulcheck xfcheck cofcheck chunkcheck chunksimcheck fbgencheck fbgpucheck sqgencheck walkcheck slabcheck skipcheck degradecheck
 
 # `check` depended on fbtest alone, so the whole CUDA path -- kernels, the
 # cofactoriser, the pipeline -- could fail to compile while the gates reported
 # "all gates passed". Depend on `all`.
-check: all ckptcheck stopcheck runlogcheck tunedcheck tunecheck mulcheck xfcheck cofcheck chunksimcheck fbgencheck sqgencheck walkcheck slabcheck
+check: all ckptcheck stopcheck runlogcheck tunedcheck tunecheck autoparamcheck mulcheck xfcheck cofcheck chunksimcheck fbgencheck sqgencheck walkcheck slabcheck
 	./fbtest --fb1 ../oracle/c183.fb1
 
 # The cofactor products' gate (finding 153): cofac_arith.cuh's PTX mz_mul<3>
@@ -626,6 +632,10 @@ runlogcheck: runlogtest
 # Saved tuning (tuned.h). A CPU gate: no card.
 tunedcheck: tunedtest
 	./tunedtest
+
+# Automatic parameter selection (autoparam.h). CPU-only gate: no card.
+autoparamcheck: autoparamtest
+	./autoparamtest
 
 # tune.sh's saving rules against a fake bench (tunecheck.sh). No card.
 tunecheck:

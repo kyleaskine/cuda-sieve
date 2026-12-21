@@ -3394,6 +3394,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
     double acc_prep = 0, acc_tdprep = 0, acc_slab = 0, acc_tail = 0;
     cudaEvent_t qspan0 = NULL, qspan1 = NULL;
     double acc_td = 0, t_verify = 0, cofac_tail = 0;
+    uint32_t cofac_tail_n = 0;
     unsigned long long acc_surv = 0, acc_cand = 0, acc_rel = 0;
     FILE *fr = NULL, *fc = NULL;
     char rtmp[CKPT_PATH_MAX] = "", ctmp[CKPT_PATH_MAX] = "";
@@ -3465,7 +3466,17 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
     memset(&S1, 0, sizeof S1); memset(&S0, 0, sizeof S0);
     memset(&C, 0, sizeof C); memset(&tm, 0, sizeof tm);
     memset(&Q, 0, sizeof Q); memset(&QO, 0, sizeof QO);
-#define PIPE_CK(x) do { if (CUDA_CHECKED(x)) { rc = -1; goto done; } } while (0)
+    g_last_cuda_err = cudaSuccess;
+    if (cfg->probe_stats) memset(cfg->probe_stats, 0, sizeof(*cfg->probe_stats));
+#define PIPE_CK(x) do {                                                        \
+        cudaError_t pipe_err_ = (x);                                           \
+        if (pipe_err_ != cudaSuccess) {                                        \
+            if (cfg->probe_stats && pipe_err_ == cudaErrorMemoryAllocation)    \
+                cfg->probe_stats->oom = 1;                                     \
+            (void)cuda_check_impl(pipe_err_, #x, __FILE__, __LINE__);          \
+            rc = -1; goto done;                                                \
+        }                                                                      \
+    } while (0)
 /* Headroom left for the per-q buffers that grow on demand after all
  * one-time setup -- measured at 0.12 GB at 15e (finding 94), plus ~6-18 MB
  * for Row 60's d_smhit/d_smcnt hit buffer (49 B/slot at n + n/8 + 1024).
@@ -3550,6 +3561,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                     capdesc, need / 1073741824.0);
         if (need + PIPE_VRAM_MARGIN > freeB) {
             fprintf(stderr, "  pipeline: bucket array does not fit\n");
+            if (cfg->probe_stats) cfg->probe_stats->oom = 1;
             rc = -1;
             goto done;
         }
@@ -3808,6 +3820,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                     " setup.\n"
                     "  Drop the flag, or lower the area (J, then logI).\n",
                     need2 / 1073741824.0, f2 / 1073741824.0);
+            if (cfg->probe_stats) cfg->probe_stats->oom = 1;
             rc = -1;
             goto done;
         }
@@ -6633,10 +6646,13 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         nqdone++;
         norm_verbose = 0;      /* the first q's setup is printed; the rest are not */
 #ifdef HAVE_BOINC
-        {
+        if (!cfg->probe_stats) {
             /* base_rel, exactly as the --target-rels stop test does it a
              * few lines below: without it a resumed run reports progress
-             * towards the target as though it had produced nothing. */
+             * towards the target as though it had produced nothing.
+             * Skipped on --auto calibration probes (cfg->probe_stats != NULL)
+             * so short probe bands never push the BOINC progress bar to 99%
+             * before the workunit's real band starts. */
             const unsigned long long progress_rels = base_rel + (cfg->cofactor
                 ? Q.nrel : (unsigned long long)acc_rel);
             const double now = host_ms();
@@ -6898,7 +6914,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
     }
 
 #ifdef HAVE_BOINC
-    if (!rc && nqdone) {
+    if (!cfg->probe_stats && !rc && nqdone) {
         const unsigned long long rels = base_rel + (cfg->cofactor
             ? Q.nrel : (unsigned long long)acc_rel);
         double fraction = pipe_progress_fraction(
@@ -6952,6 +6968,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
      * rather than folded into the per-q average. */
     if (rc == 0 && cfg->cofactor && Q.n) {
         const double cf0 = host_ms();
+        cofac_tail_n = Q.n;
         wd_phase("band.final_cofq_flush");
         if (cofq_flush(&Q, &QO, cfg->lim0, cfg->lpb0, cfg->lim, cfg->lpb,
                        cfg->cof_rounds, cfg->cof_budget, cfg->cof_chunk, blocks, cfg->threads, fr))
@@ -7019,8 +7036,9 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
      * then the restarted session reports 3% and the progress bar and the
      * remaining-time estimate both jump backwards. The 0.99 means "the band is
      * finished and only the flush, rename and cleanup remain"; a stop has the
-     * whole band left. */
-    if (rc == 0 && !stopped) bench_boinc_fraction_done(0.99);
+     * whole band left. Gated on !cfg->probe_stats so calibration probes never
+     * move the workunit's BOINC progress bar. */
+    if (!cfg->probe_stats && rc == 0 && !stopped) bench_boinc_fraction_done(0.99);
 #endif
     if (rc == 0) {
         /* Query only after the scientific output is committed. Per-q buffers
@@ -7032,6 +7050,11 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                    " (%.2f GB free)\n",
                    (tb_ - fb_) / 1073741824.0, tb_ / 1073741824.0,
                    fb_ / 1073741824.0);
+            if (cfg->probe_stats) {
+                cfg->probe_stats->vram_used_gb  = (tb_ - fb_) / 1073741824.0;
+                cfg->probe_stats->vram_total_gb = tb_ / 1073741824.0;
+                cfg->probe_stats->vram_free_gb  = fb_ / 1073741824.0;
+            }
         }
     }
     if (rc) {
@@ -7510,11 +7533,38 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                    (acc_wall + cofac_tail) / N);
         }
     }
+    if (cfg->probe_stats) {
+        cfg->probe_stats->nq_done          = (uint64_t)nqdone;
+        cfg->probe_stats->nrel             = cfg->cofactor ? (uint64_t)Q.nrel
+                                                           : (uint64_t)acc_rel;
+        cfg->probe_stats->nslab_skipped    = (uint64_t)nslab_skipped;
+        cfg->probe_stats->nq_lost          = (uint64_t)nq_lost;
+        cfg->probe_stats->complete_wall_ms = acc_wall + (cfg->cofactor ? cofac_tail : 0.0);
+        cfg->probe_stats->acc_wall_ms      = acc_wall;
+        cfg->probe_stats->cofac_inloop_ms  = cfg->cofactor ? tm.cofac : 0.0;
+        cfg->probe_stats->cofac_tail_ms    = cfg->cofactor ? cofac_tail : 0.0;
+        cfg->probe_stats->cofac_dev_ms     = cfg->cofactor
+                                             ? (Q.ms_rat + Q.ms_alg + Q.ms_host) : 0.0;
+        cfg->probe_stats->cofac_nseen      = cfg->cofactor ? (uint64_t)Q.nseen : 0ULL;
+        cfg->probe_stats->cofac_tail_n     = cfg->cofactor ? cofac_tail_n : 0u;
+        cfg->probe_stats->stopped          = stopped;
+        cfg->probe_stats->degraded         = degraded;
+        cfg->probe_stats->capped           = capped;
+    }
 
 #undef PIPE_CK
 #undef PIPE_VRAM_MARGIN
 #undef PIPE_Q_ROLLBACK
 done:
+    if (cfg->probe_stats) {
+        if (rc != 0 && g_last_cuda_err == cudaErrorMemoryAllocation)
+            cfg->probe_stats->oom = 1;
+        cfg->probe_stats->nslab_skipped = (uint64_t)nslab_skipped;
+        cfg->probe_stats->nq_lost       = (uint64_t)nq_lost;
+        cfg->probe_stats->stopped       = stopped;
+        cfg->probe_stats->degraded      = degraded;
+        cfg->probe_stats->capped        = capped;
+    }
     /* BELOW `done:`, not above it, so "always reported" is literally true.
      * Every PIPE_CK failure is `rc = -1; goto done`, so sited above this label
      * the whole summary was skipped by exactly the runs that most need it: a
@@ -7665,6 +7715,9 @@ extern "C" int run_pipeline(const fb_t *fb1, const fb_t *fbs1,
     uint32_t pmax1 = fb_max_td_prime(fbs1);
     uint32_t pmax0 = fb_max_td_prime(fbs0);
     uint32_t pmax = pmax1 > pmax0 ? pmax1 : pmax0;
+
+    if (cfg->probe_stats)
+        memset(cfg->probe_stats, 0, sizeof(*cfg->probe_stats));
 
     if (slab_make_plan(cfg->logI, cfg->log_region, cfg->J, pmax,
                        cfg->slab_j, &plan)) {

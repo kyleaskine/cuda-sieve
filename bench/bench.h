@@ -255,6 +255,8 @@ typedef struct {
                               /* the exact integer F(a,b), not its log. c0 is */
                               /* 147 bits on this job, so the double is only  */
                               /* good to 53 of them. See bigint.cuh.          */
+    char   ns[1024];          /* optional exact decimal N (empty if omitted)  */
+    char   skews[64];         /* verbatim skew token for emitting .job/.fb    */
 
     /* Sieve parameters carried by a GGNFS .job file. Zero means ABSENT, which
      * is the normal case for a CADO .poly -- the caller then falls back to a
@@ -271,6 +273,9 @@ typedef struct {
     uint32_t lpbr, lpba;        /* large-prime bounds,  bits                  */
     uint32_t mfbr, mfba;        /* max cofactor bits                          */
     double   rlambda, alambda;  /* GGNFS units: multiples of log2(lim)        */
+    int      has_lss;           /* 1 if lss: appeared in the job file         */
+    int      lss;               /* GGNFS convention: 0=algebraic, 1=rational  */
+    int      type_hint;         /* 0=absent/other, 1=snfs, -1=gnfs            */
 } poly_t;
 
 /* Exact per-prime entries from the native fbgen p-adic/Hensel implementation.
@@ -584,6 +589,29 @@ static inline uint32_t cof_auto_b1(int three_lp, unsigned lpb)
 }
 
 /* ---- GPU entry points ------------------------------------------------- */
+
+/* Optional telemetry returned by run_pipeline() for in-process calibration
+ * probes (--auto). NULL during normal runs, so non-auto behaviour is untouched. */
+typedef struct {
+    uint64_t nq_done;
+    uint64_t nrel;
+    uint64_t nslab_skipped;
+    uint64_t nq_lost;
+    double   complete_wall_ms;  /* acc_wall + cofac_tail (excludes startup) */
+    double   acc_wall_ms;       /* wall inside q loop (incl. in-loop flushes) */
+    double   cofac_inloop_ms;   /* wall spent in full in-loop cofactor flushes */
+    double   cofac_tail_ms;     /* wall spent in final partial flush        */
+    double   cofac_dev_ms;      /* device ms (rat + alg + readback)         */
+    uint64_t cofac_nseen;       /* total records enqueued across band       */
+    uint32_t cofac_tail_n;      /* records drained in the final partial flush */
+    double   vram_used_gb;      /* steady-state device memory in use        */
+    double   vram_total_gb;
+    double   vram_free_gb;
+    int      oom;               /* 1 if aborted due to VRAM admission/alloc */
+    int      stopped;
+    int      degraded;
+    int      capped;
+} pipe_stats_t;
 
 typedef struct {
     int      logI;          /* 15 for I15e */
@@ -929,6 +957,8 @@ typedef struct {
      * position in it, and nothing else did. 0 = this band never resumed, so
      * cfg.qmin is already the original. */
     uint64_t resume_qmin;
+    /* Optional output telemetry for in-process calibration probes (--auto). */
+    pipe_stats_t *probe_stats;
 } bench_cfg_t;
 
 /* The small sieve's tier cuts on the modulus m (bench_kernels.cu, "Three

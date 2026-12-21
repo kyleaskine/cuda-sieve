@@ -141,6 +141,53 @@ you either state them or let them derive.
   on any real target.
 - Side 1 is the algebraic side and carries the special-q. Side 0 is rational.
 
+### Automatic parameter selection (`--auto`)
+
+To start a job with minimal flags — from either a GGNFS `.job` or a bare CADO
+`.poly` — pass `--auto`:
+
+```sh
+./bench/bench --auto JOB.job
+```
+
+`--auto` enables `--pipeline --cofactor` and fills in any missing parameters:
+
+1. **Polynomial analysis.** Computes exact Kleinjung/Murphy $\alpha(f)$,
+   fixed-box Murphy-E, GNFS vs SNFS classification, and effective per-side
+   norms to pick `--sq-side`, `rlim`/`alim`, `lpbr`/`lpba`, `mfbr`/`mfba`
+   (preferring 3-limb `mfb <= 96` when the q-window fits), `logI`/`J`/`region`,
+   starting `qmin`, and `--target-rels`, followed by a fast CPU exact-norm
+   width check against the binary's `BN_LIMBS * 32` bit limit.
+2. **Precedence (`CLI > job file > auto-derived`).** Fields already in a `.job`
+   file (`rlim`, `alim`, `lpbr`, `lpba`, `mfbr`, `mfba`, `lss`) are respected
+   by default; pass **`--reselect`** to ignore `.job` bounds and derive fresh
+   `cuda-sieve` bounds from the polynomial. Explicit CLI flags always win over
+   both the `.job` file and `--reselect`.
+3. **Live GPU calibration.** Unless **`--no-probe`** (`--no-calibrate`) is
+   passed, `--auto` spends up to **`--probe-seconds S`** (default `25` s)
+   probing the analytical candidate (and, time permitting, its nearest 1-bit
+   wide-rectangle area neighbor — e.g. `I15/J14` vs `I16/J14` — or uncapped
+   4-limb `mfb`) on the assigned GPU with full production defaults, measuring
+   real yield, wall time, and steady VRAM, backing off on OOM, and fitting the
+   cheapest duplicate-balanced `qmin..qmax` window (`<= 5.8x` span for GNFS,
+   `<= 7.0x` for SNFS, keeping `qmin >= 0.25 * skew` on high-skew polynomials).
+4. **Dry-run planning.** **`--plan-only`** (`--dry-run`) prints the analysis,
+   each parameter with its source (`[cli]`/`[job]`/`[auto]`/`[calibrated]`),
+   the projected wall time and VRAM, and an equivalent explicit `bench` command
+   for the resolved plan, then exits without sieving. Combine
+   with `--no-probe` to plan on a CPU-only machine, and optionally
+   **`--write-job PATH`** to emit the resolved `.job` file.
+5. **Default outputs, msieve handoff, and safe resume.** When `--relations` or
+   `--log` is omitted, `--auto` writes `<stem>.dat` and `<stem>.runlog` next to
+   the input polynomial (refusing to overwrite a completed `.dat` unless
+   `--restart` or another `--relations` path is given). It also writes
+   `<stem>.auto.job` (compatible with `./job_to_msieve.sh` when `n:` is
+   present) and, when `n:` is present, `<stem>.msieve.fb`. Active runs save their resolved plan in
+   `<relations>.part.auto`: rerunning the same `--auto` command skips GPU
+   calibration and resumes deterministically from `<relations>.part.ckpt`,
+   refusing if the polynomial or CLI overrides changed, and cleaning up
+   `.part.auto` on completion.
+
 ### Current hard size limits and j-slabbing
 
 The production binary keeps **each local sieve slab at or below `2^31`

@@ -57,6 +57,8 @@ int bench_file_id_equal(const bench_file_id_t *a, const bench_file_id_t *b);
 int bench_stat_path(const char *path, bench_stat_t *st);
 int bench_is_regular_mode(unsigned short mode);
 int bench_stdout_is_tty(void);
+int bench_stdout_silence(void);
+void bench_stdout_restore(int saved_fd);
 int bench_path_exists(const char *path);
 int bench_atomic_replace(const char *src, const char *dst);
 int bench_sync_parent(const char *path);

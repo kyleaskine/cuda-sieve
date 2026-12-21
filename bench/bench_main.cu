@@ -5,6 +5,9 @@
 #include "runlog.h"
 #include "watchdog.h"
 #include "tuned.h"
+#include "autoparam.h"
+/* for BN_LIMBS: single canonical definition shared with kernels & normscan */
+#include "bigint.cuh"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,6 +16,12 @@
 #include <errno.h>
 #include <limits.h>
 #include <ctype.h>
+#include <fcntl.h>
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 static int parse_u64_arg(const char *flag, const char *arg, uint64_t *out)
 {
@@ -108,7 +117,26 @@ static void usage(void)
 "usage: bench [options]\n"
 "\n"
 "RUNNING A JOB\n"
-"  A typical run supplies the job, sieve geometry/band, and output. Everything\n"
+"  Fire-and-forget automatic mode derives any missing bounds, special-q side,\n"
+"  geometry, starting q, target relation count, and default output paths from\n"
+"  a .job or .poly file, calibrates briefly on the GPU, and sieves to target:\n"
+"\n"
+"    bench --auto JOB.job\n"
+"\n"
+"  --auto [PATH]    automatic parameter selection + --pipeline --cofactor.\n"
+"                   Respects explicit CLI flags and job-file fields by default\n"
+"                   (CLI > job file > auto-derived); saves a resume sidecar\n"
+"                   and emits a resolved .auto.job + .msieve.fb for handoff\n"
+"  --plan-only      (--dry-run) print selected parameters, projections, and\n"
+"                   reproducible command, then exit without sieving\n"
+"  --no-probe       (--no-calibrate) skip live GPU calibration; use pure\n"
+"                   analytical selection (lets --plan-only run without a GPU)\n"
+"  --reselect       ignore rlim/alim/lpb/mfb/lss in the .job file and pick\n"
+"                   fresh cuda-sieve bounds from the polynomial\n"
+"  --write-job PATH write the resolved .job file to PATH (works with --plan-only)\n"
+"  --probe-seconds S  time budget for live GPU calibration in seconds [25]\n"
+"\n"
+"  A manual run supplies the job, sieve geometry/band, and output. Everything\n"
 "  else has a right answer derived from the polynomial or .job file and is printed:\n"
 "\n"
 "    bench --pipeline --cofactor --poly JOB.job \\\n"
@@ -1262,6 +1290,1230 @@ static void tuned_step(bench_cfg_t *cfg, const cudaDeviceProp *prop,
     }
 }
 
+/* Select and initialise the CUDA device (honouring BOINC assignment over
+ * --device). Factored out so --auto calibration and normal startup share one
+ * exact path without double-initialising the CUDA context. */
+static int select_and_init_cuda_device(int *cuda_device_io, int blocking_sync,
+                                       int *ndev_out)
+{
+    int cuda_device = *cuda_device_io;
+    int ndev = 0;
+    {
+        const int boinc_device = bench_boinc_gpu_device();
+        if (boinc_device >= 0) {
+            if (cuda_device >= 0 && cuda_device != boinc_device)
+                fprintf(stderr,
+                        "BOINC: ignoring --device %d; the client assigned this"
+                        " task CUDA device %d\n", cuda_device, boinc_device);
+            cuda_device = boinc_device;
+            fprintf(stderr, "BOINC: client assigned CUDA device %d\n",
+                    cuda_device);
+        }
+#ifdef HAVE_BOINC
+        else if (cuda_device < 0) {
+            fprintf(stderr,
+                    "BOINC: no usable GPU assignment in init_data.xml; using"
+                    " CUDA's default device\n");
+        }
+#endif
+    }
+    *cuda_device_io = cuda_device;
+    {
+        const int selected_device = cuda_device >= 0 ? cuda_device : 0;
+        cudaError_t err;
+
+        err = cudaGetDeviceCount(&ndev);
+        if (err != cudaSuccess) {
+            fprintf(stderr, "bench: cannot enumerate CUDA devices: %s\n",
+                    cudaGetErrorString(err));
+            return 1;
+        }
+        if (ndev < 1) {
+            fprintf(stderr, "bench: this process sees no CUDA device\n");
+            return 1;
+        }
+        if (selected_device >= ndev) {
+            fprintf(stderr,
+                    "bench: CUDA device %d requested, but this process sees"
+                    " only %d device%s (valid ordinals 0..%d).%s\n",
+                    selected_device, ndev, ndev == 1 ? "" : "s", ndev - 1,
+                    getenv("CUDA_VISIBLE_DEVICES")
+                        ? " CUDA_VISIBLE_DEVICES is set, which renumbers"
+                          " devices from 0."
+                        : "");
+            return 1;
+        }
+
+        if (blocking_sync) {
+#if CUDART_VERSION >= 12000
+            err = cudaInitDevice(selected_device,
+                                 cudaDeviceScheduleBlockingSync,
+                                 cudaInitDeviceFlagsAreValid);
+            if (err != cudaSuccess) {
+                fprintf(stderr,
+                        "bench: cannot initialise CUDA device %d with blocking"
+                        " synchronization: %s\n",
+                        selected_device, cudaGetErrorString(err));
+                return 1;
+            }
+#else
+            if (selected_device == 0) {
+                err = cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync);
+                if (err != cudaSuccess) {
+                    fprintf(stderr,
+                            "bench: cannot configure CUDA device 0 for blocking"
+                            " synchronization: %s\n",
+                            cudaGetErrorString(err));
+                    return 1;
+                }
+            }
+#endif
+        }
+
+        if (cuda_device >= 0 || blocking_sync) {
+            err = cudaSetDevice(selected_device);
+            if (err != cudaSuccess) {
+                fprintf(stderr, "bench: cannot select CUDA device %d: %s\n",
+                        selected_device, cudaGetErrorString(err));
+                return 1;
+            }
+        }
+
+#if CUDART_VERSION < 12000
+        if (blocking_sync && selected_device != 0) {
+            err = cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync);
+            if (err != cudaSuccess) {
+                fprintf(stderr,
+                        "bench: cannot configure CUDA device %d for blocking"
+                        " synchronization: %s\n",
+                        selected_device, cudaGetErrorString(err));
+                return 1;
+            }
+        }
+#endif
+        if (blocking_sync) {
+            unsigned int flags = 0;
+            err = cudaGetDeviceFlags(&flags);
+            if (err != cudaSuccess) {
+                fprintf(stderr,
+                        "bench: cannot verify CUDA scheduling flags for device"
+                        " %d: %s\n",
+                        selected_device, cudaGetErrorString(err));
+                return 1;
+            }
+            if ((flags & cudaDeviceScheduleMask) !=
+                cudaDeviceScheduleBlockingSync) {
+                fprintf(stderr,
+                        "bench: CUDA device %d did not retain blocking"
+                        " synchronization flags (effective flags 0x%x)\n",
+                        selected_device, flags);
+                return 1;
+            }
+        }
+    }
+    *ndev_out = ndev;
+    return 0;
+}
+
+static int auto_silence_stderr(void)
+{
+    fflush(stderr);
+#ifdef _WIN32
+    int saved = _dup(_fileno(stderr));
+    int nul;
+    if (saved < 0) return -1;
+    nul = _open("NUL", _O_WRONLY);
+    if (nul < 0) { _close(saved); return -1; }
+    if (_dup2(nul, _fileno(stderr)) < 0) { _close(nul); _close(saved); return -1; }
+    _close(nul);
+    return saved;
+#else
+    int saved = dup(STDERR_FILENO);
+    int nul;
+    if (saved < 0) return -1;
+    nul = open("/dev/null", O_WRONLY);
+    if (nul < 0) { close(saved); return -1; }
+    if (dup2(nul, STDERR_FILENO) < 0) { close(nul); close(saved); return -1; }
+    close(nul);
+    return saved;
+#endif
+}
+
+static void auto_restore_stderr(int saved)
+{
+    if (saved < 0) return;
+    fflush(stderr);
+#ifdef _WIN32
+    (void)_dup2(saved, _fileno(stderr));
+    _close(saved);
+#else
+    (void)dup2(saved, STDERR_FILENO);
+    close(saved);
+#endif
+}
+
+/* Options that belong to the single-side/benchmark harness only, never to
+ * --pipeline or --auto. Shared so both modes reject the exact same set up front
+ * (and --auto rejects them BEFORE spending GPU calibration time). */
+static int reject_harness_only_flags(int argc, char **argv,
+                                     const bench_cfg_t *cfg,
+                                     const char *mode_name)
+{
+    static const char *const harness_only[] = {
+        "--fill-streams",
+        "--record-bytes", "--mode", "--cells", "--apply-mode",
+        "--stage", "--reps", "--verify", "--verify-only", "--side", "--dump", "--probe",
+        "--survbits", "--other-bits", "--emit", "--emit-cof", "--td",
+        "--ab-resieve", "--resieve-sweep", NULL
+    };
+    int nbad = 0;
+    for (int i = 1; i < argc; i++)
+        for (int k = 0; harness_only[k]; k++)
+            if (!strcmp(argv[i], harness_only[k])) {
+                fprintf(stderr, "bench %s: %s applies to the"
+                        " benchmark harness, not the pipeline\n",
+                        mode_name, argv[i]);
+                nbad++;
+            }
+    if (nbad) {
+        fprintf(stderr, "  drop %s to use them, or drop them.\n", mode_name);
+        return 2;
+    }
+    if (cfg->norm_mode == NORM_CONST) {
+        fprintf(stderr, "bench %s: --norm const applies to the"
+                " benchmark harness, not the pipeline (use horner or interp)\n",
+                mode_name);
+        return 2;
+    }
+    return 0;
+}
+
+/* Estimate steady-state band wall time for short calibration probes.
+ * Production drains the cofactor queue in full 131,072-record flushes; a 10-80 q
+ * probe often finishes below one flush so an underfilled final flush's launch
+ * latency and host sync overhead would otherwise inflate ms/q. */
+static double probe_steady_wall_ms(const pipe_stats_t *st)
+{
+    const double flush_n = 131072.0;
+    const double gpu_sat_n = 32768.0;
+    if (!st) return 0.0;
+    if (st->acc_wall_ms > 0.0) {
+        double tail_est;
+        if (st->cofac_tail_n == 0u || st->cofac_tail_ms <= 0.0) {
+            tail_est = 0.0;
+        } else if (st->cofac_inloop_ms > 0.0 && st->cofac_nseen > st->cofac_tail_n) {
+            /* Observed >= 1 full steady-state in-loop flush: price the partial
+             * tail at that exact measured ms/record. */
+            const double rate = st->cofac_inloop_ms /
+                                (double)(st->cofac_nseen - st->cofac_tail_n);
+            tail_est = rate * (double)st->cofac_tail_n;
+        } else {
+            /* Sub-flush probe (<1 full flush): amortize GPU underfill below
+             * saturation and host sync/writer overhead against a full flush. */
+            const double frac_flush = fmin(1.0, (double)st->cofac_tail_n / flush_n);
+            const double frac_gpu   = fmin(1.0, (double)st->cofac_tail_n / gpu_sat_n);
+            const double dev_ms     = fmin(st->cofac_dev_ms, st->cofac_tail_ms);
+            const double host_ovh   = st->cofac_tail_ms - dev_ms;
+            tail_est = dev_ms * frac_gpu + host_ovh * frac_flush;
+        }
+        return st->acc_wall_ms + tail_est;
+    }
+    return st->complete_wall_ms;
+}
+
+/* Validate a resolved --auto plan's geometry against all hard pipeline
+ * invariants (logI/J alignment, bkthresh floor/ceiling, region <= min(16, logI),
+ * and explicit --slab-j shape). Called both before and after calibration. */
+static int validate_auto_plan_geometry(const auto_plan_t *plan,
+                                       int bkthresh_set, uint32_t bkthresh,
+                                       uint32_t slab_j)
+{
+    if (plan->logI < 2 || plan->logI > 20) {
+        fprintf(stderr, "bench --auto: logI=%d out of range [2, 20]\n", plan->logI);
+        return 1;
+    }
+    if (!plan->J || !slab_rows_shape_ok(plan->logI, plan->J)) {
+        fprintf(stderr,
+                "bench --auto: geometry logI=%d J=%u is not aligned to the"
+                " %u-position TD rank group\n",
+                plan->logI, plan->J, (unsigned)SLAB_TD_GROUP_POS);
+        return 1;
+    }
+    if (bkthresh_set) {
+        if (bkthresh < (1u << plan->logI)) {
+            fprintf(stderr, "--bkthresh %u is below I = 2^%d: the lattice walk"
+                            " needs p >= I and would miss hits\n",
+                    bkthresh, plan->logI);
+            return 1;
+        }
+        if (plan->J > bkthresh) {
+            fprintf(stderr, "--J %u is above --bkthresh %u\n", plan->J, bkthresh);
+            return 1;
+        }
+    }
+    if (!slab_region_ok(plan->log_region) || plan->log_region > 16 ||
+        plan->log_region > plan->logI) {
+        fprintf(stderr, "bench --auto: --region %d is invalid for logI=%d"
+                        " (must be in [1, min(16, logI)])\n",
+                plan->log_region, plan->logI);
+        return 1;
+    }
+    if ((((uint64_t)1 << plan->logI) * (uint64_t)plan->J) %
+        ((uint64_t)1 << plan->log_region) != 0) {
+        fprintf(stderr, "bench --auto: I*J must divide evenly into 2^%d regions\n",
+                plan->log_region);
+        return 1;
+    }
+    if (slab_j) {
+        const uint32_t eff_sj = slab_j < plan->J ? slab_j : plan->J;
+        const uint32_t ajmax = slab_area_jmax(plan->logI);
+        if (!eff_sj || eff_sj > ajmax || !slab_rows_shape_ok(plan->logI, eff_sj)) {
+            fprintf(stderr,
+                    "--slab-j %u is not a valid local slab shape for logI=%d\n",
+                    slab_j, plan->logI);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Reusable factor-base cache across calibration probes whose FB parameters
+ * (genlim, rlim, maxbits, bkthresh, p_fbbound, scales) are identical. */
+typedef struct {
+    int      valid;
+    uint32_t genlim, rlim, bkthresh, p_fbbound;
+    int      maxbits;
+    double   scale, scale0;
+    fb_t     fb1, fbs1, fb0, fbs0;
+} auto_fb_cache_t;
+
+static void auto_fb_cache_free(auto_fb_cache_t *c)
+{
+    if (!c) return;
+    fb_free(&c->fb1); fb_free(&c->fbs1);
+    fb_free(&c->fb0); fb_free(&c->fbs0);
+    memset(c, 0, sizeof(*c));
+}
+
+/* Measure real GPU yield (rel/pair), steady-state wall time (ms/pair), and
+ * steady-state VRAM for one candidate plan across up to 3 q points. Uses the
+ * exact production defaults (fill, apply, cofactor, card tuning, maxbits,
+ * bkthresh, fbbound, --fb1) so measured timings and VRAM match the run. */
+static int auto_probe_candidate(const poly_t *POLY, const cudaDeviceProp *prop,
+                                int argc, char **argv,
+                                const char *tuned_path_arg, int no_tuned,
+                                const bench_cfg_t *base_cfg,
+                                int maxbits_set, int maxbits_arg,
+                                int bkthresh_set, uint32_t bkthresh_arg,
+                                int fbbound_set, uint32_t fbbound_arg,
+                                int cof_rounds, uint32_t cof_budget,
+                                int fill_gate_shift_set,
+                                int sparse_apply_rows_set,
+                                int scale_set, int scale0_set,
+                                int allowance_set, int allowance0_set,
+                                int lambda0_set, double lambda0,
+                                int lambda1_set, double lambda1,
+                                auto_fb_cache_t *fb_cache,
+                                const auto_plan_t *cand,
+                                const uint64_t *q_pts, int npts,
+                                double deadline_ms,
+                                auto_probe_point_t *pts_out, int *npts_out,
+                                double *vram_used_out, double *fb_ms_out,
+                                int *oom_out, int *degraded_out,
+                                int *fb_fail_out, int *stopped_out)
+{
+    bench_cfg_t pcfg = *base_cfg;
+    const uint32_t bkthresh = bkthresh_set ? bkthresh_arg : (1u << cand->logI);
+    const int maxbits = maxbits_set ? maxbits_arg : cand->logI;
+    const uint32_t p_fbbound = fbbound_set ? fbbound_arg : cand->alim;
+    const uint32_t genlim = p_fbbound < cand->alim ? p_fbbound : cand->alim;
+    int saved_nv = norm_verbose;
+    int ok_pts = 0;
+    double max_vram = 0.0;
+    double est_ms_per_q = 0.0;
+    int rc = -1;
+
+    *npts_out = 0;
+    *vram_used_out = 0.0;
+    if (fb_ms_out) *fb_ms_out = 0.0;
+    *oom_out = 0;
+    if (degraded_out) *degraded_out = 0;
+    if (fb_fail_out) *fb_fail_out = 0;
+    *stopped_out = 0;
+
+    if (!fb_cache || bkthresh < (1u << cand->logI) || cand->J > bkthresh ||
+        !slab_region_ok(cand->log_region) || cand->log_region > 16 ||
+        cand->log_region > cand->logI ||
+        !slab_rows_shape_ok(cand->logI, cand->J) ||
+        ((((uint64_t)1 << cand->logI) * (uint64_t)cand->J) %
+         ((uint64_t)1 << cand->log_region)) != 0)
+        return -1;
+    if (base_cfg->slab_j) {
+        const uint32_t eff_sj = base_cfg->slab_j < cand->J ? base_cfg->slab_j : cand->J;
+        const uint32_t ajmax = slab_area_jmax(cand->logI);
+        if (!eff_sj || eff_sj > ajmax || !slab_rows_shape_ok(cand->logI, eff_sj))
+            return -1;
+    }
+
+    pcfg.pipeline = 1;
+    pcfg.cofactor = 1;
+    pcfg.td_verify = 0;
+    pcfg.relations = NULL;
+    pcfg.candidates = NULL;
+    pcfg.logpath = NULL;
+    pcfg.stopfile = NULL;
+    pcfg.qlist = NULL;
+    pcfg.resume = 0;
+    pcfg.restart = 0;
+    pcfg.target_rels = 0;
+    pcfg.nq_max = 0;
+    pcfg.verbose_q = 0;
+    pcfg.sq_side = cand->sq_side;
+    pcfg.logI = cand->logI;
+    pcfg.J = cand->J;
+    pcfg.log_region = cand->log_region;
+    pcfg.fb_maxbits = maxbits;
+    pcfg.lim0 = cand->rlim;
+    pcfg.lim  = p_fbbound;
+    pcfg.lpb0 = cand->lpbr;
+    pcfg.lpb  = cand->lpba;
+    pcfg.mfb0 = cand->mfbr;
+    pcfg.mfb  = cand->mfba;
+
+    /* Clear derived cofactor fields so each candidate picks its own ECM plan. */
+    if (!pcfg.ecm_b1_set[0]) pcfg.ecm_b1[0] = 0;
+    if (!pcfg.ecm_b1_set[1]) pcfg.ecm_b1[1] = 0;
+    if (!pcfg.ecm_b2_set[0]) pcfg.ecm_b2[0] = 0;
+    if (!pcfg.ecm_b2_set[1]) pcfg.ecm_b2[1] = 0;
+    if (!pcfg.ecm_curves_set) pcfg.ecm_curves = 0;
+    if (!pcfg.cof_abort_set) pcfg.cof_abort = 0;
+    if (!base_cfg->cof_limbs0) pcfg.cof_limbs0 = 0;
+    if (!base_cfg->cof_limbs)  pcfg.cof_limbs  = 0;
+
+    /* Resolve geometry-dependent pipeline defaults identically to main(). */
+    if (pcfg.fill_rows < 0)    pcfg.fill_rows    = (pcfg.logI <= 15) ? 4 : 0;
+    if (pcfg.resieve_rows < 0) pcfg.resieve_rows = (pcfg.fill_rows && pcfg.logI <= RESIEVE_ROWS_LOGI_MAX) ? 1 : 0;
+    if (pcfg.fill_merge < 0)   pcfg.fill_merge   = (pcfg.fill_rows && !pcfg.fill_concurrent) ? 1 : 0;
+    if (pcfg.fill_gate < 0)    pcfg.fill_gate    = (!pcfg.fill_concurrent) ? 1 : 0;
+    if (pcfg.resieve_scan < 0) pcfg.resieve_scan = pcfg.fill_gate ? 1 : 0;
+    if (pcfg.norm_gate < 0)    pcfg.norm_gate    = pcfg.fill_gate ? 1 : 0;
+    if (pcfg.q_pipeline < 0)   pcfg.q_pipeline   = (!pcfg.fill_concurrent && !pcfg.qspan) ? 1 : 0;
+    if (pcfg.fill_ahead < 0)   pcfg.fill_ahead   = pcfg.q_pipeline;
+    if (pcfg.td_ahead < 0)     pcfg.td_ahead     = pcfg.q_pipeline;
+
+    if (resolve_and_check_cofactor_config(&pcfg, cand->alim, cand->rlim,
+                                          cof_rounds, cof_budget))
+        return -1;
+
+    {
+        tuned_card_defaults_t card_def;
+        unsigned tuned_applied = 0;
+        char tuned_line[1024] = "";
+        int saved_fd;
+        tuned_card_defaults(prop->major, prop->minor, pcfg.logI,
+                            (int)prop->l2CacheSize, &card_def);
+        pcfg.ss_warp_cut_card = (uint32_t)card_def.ss_warp_cut;
+        pcfg.fill_blocks_card = card_def.fill_blocks;
+        saved_fd = bench_stdout_silence();
+        tuned_step(&pcfg, prop, argc, argv, tuned_path_arg, no_tuned,
+                   cand->alim, cand->rlim, &tuned_applied,
+                   tuned_line, sizeof(tuned_line));
+        bench_stdout_restore(saved_fd);
+
+        if (pcfg.fill_gate && !fill_gate_shift_set &&
+            !(tuned_applied & TUNED_F_GATE_SHIFT) &&
+            card_def.fill_gate_shift >= 0 && prop->l2CacheSize > 0) {
+            slab_plan_t gplan;
+            if (slab_make_plan(pcfg.logI, pcfg.log_region, pcfg.J, 0u,
+                               pcfg.slab_j, &gplan) == 0) {
+                const uint64_t xmax_b = ((uint64_t)1u << pcfg.logI) * (uint64_t)gplan.jmax;
+                const uint64_t g2_bytes = (xmax_b + 31u) >> 5;
+                if (g2_bytes * 3u <= (uint64_t)prop->l2CacheSize) {
+                    pcfg.fill_gate_shift = card_def.fill_gate_shift;
+                    pcfg.fill_gate_shift_default = 1;
+                }
+            }
+        }
+        if (pcfg.fill_s0_dyn < 0) {
+            const int s0_grid_timed =
+                fill_blocks_auto(&pcfg) == TUNED_CARD_FILL_BLOCKS &&
+                (pcfg.fill_threads ? pcfg.fill_threads : FILL_THREADS_DEFAULT) ==
+                    FILL_THREADS_DEFAULT;
+            pcfg.fill_s0_dyn = (card_def.fill_s0_atomic && s0_grid_timed) ? 0 : 1;
+        }
+        if (pcfg.slab_fill_ahead < 0)
+            pcfg.slab_fill_ahead = pcfg.q_pipeline && !pcfg.fill_rows &&
+                                   card_def.slab_fill_ahead;
+        {
+            const int athr = pcfg.apply_threads ? pcfg.apply_threads : 512;
+            const int sp_ok = (pcfg.logI >= SPARSE_APPLY_LOGI_MIN &&
+                               pcfg.logI <= SPARSE_APPLY_LOGI_MAX &&
+                               pcfg.log_region >= SPARSE_APPLY_REGION_MIN &&
+                               pcfg.log_region <= pcfg.logI && athr == 512);
+            if (pcfg.sparse_apply < 0)
+                pcfg.sparse_apply = (pcfg.norm_gate && sp_ok && card_def.sparse_apply) ? 1 : 0;
+            (void)sparse_apply_rows_set;
+            if (pcfg.norm_mode < 0)
+                pcfg.norm_mode = (card_def.norm_interp &&
+                                  norm_interp_shape_ok(pcfg.logI, pcfg.log_region,
+                                                       (uint32_t)athr))
+                                     ? NORM_INTERP : NORM_HORNER;
+        }
+        if (pcfg.blocks == 0) {
+            const uint64_t ab = (uint64_t)prop->multiProcessorCount * 6u;
+            if (!ab || ab > BENCH_BLOCKS_MAX ||
+                ab > (uint64_t)prop->maxGridSize[0])
+                return -1;
+            pcfg.blocks = (int)ab;
+        } else if (pcfg.blocks > prop->maxGridSize[0]) {
+            return -1;
+        }
+        if (fill_blocks_auto(&pcfg) > prop->maxGridSize[0])
+            return -1;
+    }
+
+    /* Derive scale & allowance from the first real (q, rho) at q_pts[0]. */
+    {
+        sqgen_t *g0 = sqgen_create(POLY, pcfg.sq_side, q_pts[0], 0, 1);
+        qsel_t first_q;
+        qlat_t L0;
+        norm_t N1, N0;
+        poly_t P0 = *POLY;
+        double m1, m0;
+        if (!g0 || sqgen_next(g0, &first_q) <= 0 ||
+            validate_qsel_or_report(&first_q, POLY, pcfg.sq_side,
+                                    "bench --auto: probe special-q", 0)) {
+            if (g0) sqgen_free(g0);
+            return -1;
+        }
+        sqgen_free(g0);
+        P0.deg = 1; P0.c[0] = P0.y0; P0.c[1] = P0.y1;
+        for (int z = 2; z < BENCH_NCOEFF; z++) P0.c[z] = 0.0;
+        norm_verbose = 0;
+        qlat_build(&L0, first_q.q, first_q.rho, POLY->skew);
+        norm_setup(&N1, POLY, &L0, pcfg.logI, pcfg.J, 1.0, pcfg.sq_side == 1);
+        norm_setup(&N0, &P0,  &L0, pcfg.logI, pcfg.J, 1.0, pcfg.sq_side == 0);
+        norm_verbose = saved_nv;
+        m1 = (double)(N1.log2M - N1.bias);
+        m0 = (double)(N0.log2M - N0.bias);
+        if (!isfinite(m1) || !isfinite(m0) || m1 <= 0.0 || m0 <= 0.0) return -1;
+        if (!scale_set)  pcfg.scale  = las_scale(m1);
+        if (!scale0_set) pcfg.scale0 = las_scale(m0);
+        if (pcfg.scale <= 0.0 || pcfg.scale0 <= 0.0) return -1;
+        if (!allowance_set)
+            pcfg.allowance = lambda1_set
+                ? las_allowance(m1, pcfg.scale, lambda1, pcfg.lpb, pcfg.mfb)
+                : sieve_allowance(m1, pcfg.scale, pcfg.mfb);
+        if (!allowance0_set)
+            pcfg.allowance0 = lambda0_set
+                ? las_allowance(m0, pcfg.scale0, lambda0, pcfg.lpb0, pcfg.mfb0)
+                : sieve_allowance(m0, pcfg.scale0, pcfg.mfb0);
+    }
+
+    /* Build (or reuse cached) factor bases for all probe points of this
+     * candidate, mirroring production's --fb1, --fbbound, --maxbits, and
+     * --bkthresh handling. */
+    {
+        const int cache_hit = fb_cache->valid &&
+                              fb_cache->genlim == genlim &&
+                              fb_cache->rlim == cand->rlim &&
+                              fb_cache->maxbits == maxbits &&
+                              fb_cache->bkthresh == bkthresh &&
+                              fb_cache->p_fbbound == p_fbbound &&
+                              fabs(fb_cache->scale - pcfg.scale) <= 1e-12 &&
+                              fabs(fb_cache->scale0 - pcfg.scale0) <= 1e-12;
+        if (!cache_hit) {
+            const double fb_t0 = bench_monotonic_ms();
+            int saved_fd = bench_stdout_silence();
+            int fb_rc;
+            wd_phase("auto.probe_fb");
+            auto_fb_cache_free(fb_cache);
+            if (base_cfg->cadofb) {
+                fb_rc = fb_load_cado(base_cfg->cadofb, pcfg.scale, &fb_cache->fb1);
+            } else {
+                fb_rc = afb_build_gpu(POLY, genlim, maxbits, pcfg.scale,
+                                      -1, 0, 0, &fb_cache->fb1);
+            }
+            if (fb_rc == 0) fb_rc = fb_split_small(&fb_cache->fb1, bkthresh, &fb_cache->fbs1);
+            if (fb_rc == 0) fb_rc = fb_restrict(&fb_cache->fb1, bkthresh, p_fbbound);
+            if (fb_rc == 0) fb_rc = rfb_build(POLY, cand->rlim, maxbits, pcfg.scale0, &fb_cache->fb0);
+            if (fb_rc == 0) fb_rc = fb_fill_logp(&fb_cache->fb0, pcfg.scale0);
+            if (fb_rc == 0) fb_rc = fb_split_small(&fb_cache->fb0, bkthresh, &fb_cache->fbs0);
+            if (fb_rc == 0) fb_rc = fb_restrict(&fb_cache->fb0, bkthresh, cand->rlim);
+            bench_stdout_restore(saved_fd);
+            if (fb_ms_out) *fb_ms_out = bench_monotonic_ms() - fb_t0;
+            if (fb_rc != 0) {
+                auto_fb_cache_free(fb_cache);
+                if (fb_fail_out) *fb_fail_out = 1;
+                rc = -4;
+                goto cleanup;
+            }
+            fb_cache->valid     = 1;
+            fb_cache->genlim    = genlim;
+            fb_cache->rlim      = cand->rlim;
+            fb_cache->maxbits   = maxbits;
+            fb_cache->bkthresh  = bkthresh;
+            fb_cache->p_fbbound = p_fbbound;
+            fb_cache->scale     = pcfg.scale;
+            fb_cache->scale0    = pcfg.scale0;
+        }
+    }
+
+    for (int k = 0; k < npts; k++) {
+        uint32_t nq_want;
+        sqgen_t *qgen;
+        qsel_t ql0;
+        pipe_stats_t st = {0};
+        int saved_fd, prc;
+        const double rem_ms = deadline_ms - bench_monotonic_ms();
+
+        /* Enforce --probe-seconds strictly even before the first point if the
+         * factor-base build already consumed the budget. */
+        if (rem_ms <= 0.0)
+            break;
+
+        if (est_ms_per_q > 0.0) {
+            const double slice_ms = fmin(1800.0, fmax(120.0, rem_ms / (double)(npts - k)));
+            const int ab = autoparam_ij_to_area(cand->logI, cand->J);
+            long nmin = (ab <= 29) ? 16 : (ab <= 31 ? 12 : 10);
+            const long n_slice = (long)(slice_ms / est_ms_per_q);
+            const long n_hard = (long)(rem_ms / est_ms_per_q);
+            long n = n_slice;
+            if (n_hard < 1) break;
+            if (n_slice < nmin) nmin = (n_slice < 2) ? 2 : n_slice;
+            if (n < nmin) n = nmin;
+            if (n > 64) n = 64;
+            if (n > n_hard) n = n_hard;
+            nq_want = (uint32_t)n;
+        } else {
+            const int ab = autoparam_ij_to_area(cand->logI, cand->J);
+            nq_want = (ab >= 32) ? 6u : (ab >= 30 ? 10u : 16u);
+            if (rem_ms < 2500.0 && nq_want > 4u) nq_want = 4u;
+            if (rem_ms < 800.0  && nq_want > 2u) nq_want = 2u;
+        }
+
+        qgen = sqgen_create(POLY, pcfg.sq_side, q_pts[k], 0, nq_want);
+        if (!qgen) break;
+        if (sqgen_next(qgen, &ql0) <= 0 ||
+            validate_qsel_or_report(&ql0, POLY, pcfg.sq_side,
+                                    "bench --auto: probe special-q", 0)) {
+            sqgen_free(qgen);
+            continue;
+        }
+        pcfg.qmin = ql0.q;
+        pcfg.qmax = 0;
+        pcfg.nq_max = nq_want;
+        pcfg.probe_stats = &st;
+        norm_verbose = 0;
+        wd_phase("auto.probe");
+        saved_fd = bench_stdout_silence();
+        {
+            int saved_err = auto_silence_stderr();
+            prc = run_pipeline(&fb_cache->fb1, &fb_cache->fbs1,
+                               &fb_cache->fb0, &fb_cache->fbs0,
+                               &ql0, 1u, qgen, POLY, &pcfg);
+            auto_restore_stderr(saved_err);
+        }
+        bench_stdout_restore(saved_fd);
+        norm_verbose = saved_nv;
+        sqgen_free(qgen);
+
+        if (st.stopped) {
+            *stopped_out = 1;
+            rc = 2;
+            goto cleanup;
+        }
+        if (st.oom) {
+            *oom_out = 1;
+            rc = -2;
+            goto cleanup;
+        }
+        if (st.degraded || st.nslab_skipped > 0 || st.nq_lost > 0) {
+            if (degraded_out) *degraded_out = 1;
+            rc = -3;
+            goto cleanup;
+        }
+        if (st.capped || prc != PIPE_RC_OK || st.nq_done == 0 ||
+            st.complete_wall_ms <= 0.0) {
+            break;
+        }
+
+        {
+            double steady_ms = probe_steady_wall_ms(&st);
+            double mpq = steady_ms / (double)st.nq_done;
+            if (st.vram_used_gb > max_vram) max_vram = st.vram_used_gb;
+            est_ms_per_q = mpq;
+
+            /* If the first fast pilot took < 250 ms (e.g. C135 at ~2.5 ms/q),
+             * immediately take a slightly wider sample at q_pts[0] to cut
+             * Poisson variance while staying strictly within the remaining budget. */
+            if (k == 0 && st.complete_wall_ms < 250.0) {
+                const double rem2 = deadline_ms - bench_monotonic_ms();
+                if (rem2 > 1200.0) {
+                    const double budget2 = fmin(900.0, rem2 * 0.4);
+                    long n2 = (long)(budget2 / fmax(mpq, 0.2));
+                    if (n2 > 80) n2 = 80;
+                    if (n2 > (long)nq_want + 10) {
+                        sqgen_t *g2 = sqgen_create(POLY, pcfg.sq_side, q_pts[0], 0, (uint32_t)n2);
+                        qsel_t ql2;
+                        pipe_stats_t st2 = {0};
+                        if (g2 && sqgen_next(g2, &ql2) > 0 &&
+                            !validate_qsel_or_report(&ql2, POLY, pcfg.sq_side,
+                                                     "bench --auto: probe special-q", 0)) {
+                            pcfg.qmin = ql2.q;
+                            pcfg.nq_max = (uint32_t)n2;
+                            pcfg.probe_stats = &st2;
+                            norm_verbose = 0;
+                            saved_fd = bench_stdout_silence();
+                            {
+                                int saved_err = auto_silence_stderr();
+                                prc = run_pipeline(&fb_cache->fb1, &fb_cache->fbs1,
+                                                   &fb_cache->fb0, &fb_cache->fbs0,
+                                                   &ql2, 1u, g2, POLY, &pcfg);
+                                auto_restore_stderr(saved_err);
+                            }
+                            bench_stdout_restore(saved_fd);
+                            norm_verbose = saved_nv;
+                            if (st2.stopped) { sqgen_free(g2); *stopped_out = 1; rc = 2; goto cleanup; }
+                            if (st2.oom)     { sqgen_free(g2); *oom_out = 1;     rc = -2; goto cleanup; }
+                            if (st2.degraded || st2.nslab_skipped > 0 || st2.nq_lost > 0) {
+                                sqgen_free(g2);
+                                if (degraded_out) *degraded_out = 1;
+                                rc = -3;
+                                goto cleanup;
+                            }
+                            if (!st2.capped && prc == PIPE_RC_OK &&
+                                st2.nq_done > 0 && st2.complete_wall_ms > 0.0) {
+                                st = st2;
+                                steady_ms = probe_steady_wall_ms(&st);
+                                mpq = steady_ms / (double)st.nq_done;
+                                if (st.vram_used_gb > max_vram) max_vram = st.vram_used_gb;
+                                est_ms_per_q = mpq;
+                            }
+                        }
+                        if (g2) sqgen_free(g2);
+                    }
+                }
+            }
+
+            pts_out[ok_pts].q            = q_pts[k];
+            pts_out[ok_pts].nq_done      = st.nq_done;
+            pts_out[ok_pts].nrel         = st.nrel;
+            pts_out[ok_pts].rel_per_pair = (double)st.nrel / (double)st.nq_done;
+            pts_out[ok_pts].ms_per_pair  = mpq;
+            ok_pts++;
+        }
+    }
+
+    *npts_out = ok_pts;
+    *vram_used_out = max_vram;
+    rc = (ok_pts > 0) ? 0 : -1;
+
+cleanup:
+    norm_verbose = saved_nv;
+    return rc;
+}
+
+static uint64_t auto_q_floor(const poly_t *POLY, const auto_plan_t *cand)
+{
+    const uint32_t lim_sq = cand->sq_side ? cand->alim : cand->rlim;
+    double qf = (double)lim_sq * 0.08;
+    if (POLY && POLY->skew > 2.0e6 && 0.25 * POLY->skew > qf)
+        qf = 0.25 * POLY->skew;
+    if (qf < 500000.0) qf = 500000.0;
+    return (uint64_t)qf;
+}
+
+static void build_probe_qpts(const poly_t *POLY, const auto_plan_t *cand,
+                             const auto_pins_t *pins,
+                             uint64_t q_pts[3], int *npts)
+{
+    const uint64_t qcap = 0xFFFFFF00ULL - 1000000ULL;
+    const uint64_t qfl = auto_q_floor(POLY, cand);
+    const double hi_mult = cand->poly.is_snfs ? 6.5 : 5.5;
+    uint64_t q0 = cand->qmin ? cand->qmin : 5000000ULL;
+    if (!pins->qrange_set && q0 < qfl) q0 = qfl;
+    if (q0 > qcap / 2ULL) q0 = qcap / 2ULL;
+
+    if (pins->qrange_set && pins->qmax > pins->qmin) {
+        const uint64_t qlo = pins->qmin >= 2ULL ? pins->qmin : 2ULL;
+        if (pins->qmax <= qlo) {
+            q_pts[0] = qlo;
+            *npts = 1;
+            return;
+        }
+        const double r = (double)pins->qmax / (double)qlo;
+        q_pts[0] = qlo;
+        if (r > 1.3) {
+            q_pts[1] = (uint64_t)((double)qlo * sqrt(r));
+            q_pts[2] = (uint64_t)((double)qlo + 0.88 * (double)(pins->qmax - qlo));
+            *npts = 3;
+        } else {
+            *npts = 1;
+        }
+        return;
+    }
+
+    q_pts[0] = q0;
+    q_pts[1] = (uint64_t)fmin((double)q0 * 2.5, (double)qcap);
+    q_pts[2] = (uint64_t)fmin((double)q0 * hi_mult, (double)qcap);
+    if (q_pts[1] <= q_pts[0] + 10000ULL) {
+        *npts = 1;
+    } else if (q_pts[2] <= q_pts[1] + 10000ULL) {
+        *npts = 2;
+    } else {
+        *npts = 3;
+    }
+}
+
+static void print_probe_row(const auto_plan_t *cand,
+                            const auto_probe_point_t *pts, int npts,
+                            const auto_window_fit_t *fit, double max_span,
+                            double vram_gb, int has_target)
+{
+    printf("    logI=%d J=%u (2^%d, lpb %u/%u mfb %u/%u): ",
+           cand->logI, cand->J, autoparam_ij_to_area(cand->logI, cand->J),
+           cand->lpbr, cand->lpba, cand->mfbr, cand->mfba);
+    for (int k = 0; k < npts; k++) {
+        printf("%s%.1f@%.1fM", k ? ", " : "",
+               pts[k].rel_per_pair, (double)pts[k].q / 1e6);
+    }
+    printf(" rel/q");
+    if (has_target && fit) {
+        if (fit->feasible) {
+            double s = fit->est_seconds;
+            if (s < 120.0)
+                printf(" | q %.1f-%.1fM (%.1fx) | ~%.0fs",
+                       (double)fit->qmin / 1e6, (double)fit->qmax / 1e6,
+                       fit->span, s);
+            else if (s < 7200.0)
+                printf(" | q %.1f-%.1fM (%.1fx) | ~%.1fm",
+                       (double)fit->qmin / 1e6, (double)fit->qmax / 1e6,
+                       fit->span, s / 60.0);
+            else if (s < 172800.0)
+                printf(" | q %.1f-%.1fM (%.1fx) | ~%.1fh",
+                       (double)fit->qmin / 1e6, (double)fit->qmax / 1e6,
+                       fit->span, s / 3600.0);
+            else
+                printf(" | q %.1f-%.1fM (%.1fx) | ~%.2fd",
+                       (double)fit->qmin / 1e6, (double)fit->qmax / 1e6,
+                       fit->span, s / 86400.0);
+        } else {
+            printf(" | >%.1fx span (%.0f%% of target in %.1f-%.1fM)",
+                   max_span,
+                   fit->target_rels ? 100.0 * fit->est_rels / (double)fit->target_rels : 0.0,
+                   (double)fit->qmin / 1e6, (double)fit->qmax / 1e6);
+        }
+    }
+    if (vram_gb > 0.0) printf(" | VRAM %.2f GB", vram_gb);
+    printf("\n");
+    fflush(stdout);
+}
+
+/* Live GPU calibration loop: probes the analytical candidate (with OOM
+ * backoff) and, within probe_budget_s, tests the most promising 1-bit area
+ * neighbor (smaller area when span has headroom, uncapped mfb or +1 area bit
+ * when span-starved). Returns 0 on success, 2 on Ctrl-C stop, -1 on failure. */
+static int auto_calibrate_gpu(const poly_t *POLY, const auto_pins_t *pins,
+                              const cudaDeviceProp *prop,
+                              const auto_gpu_info_t *gpu,
+                              int argc, char **argv,
+                              const char *tuned_path_arg, int no_tuned,
+                              const bench_cfg_t *base_cfg,
+                              int maxbits_set, int maxbits_arg,
+                              int bkthresh_set, uint32_t bkthresh_arg,
+                              int fbbound_set, uint32_t fbbound_arg,
+                              int cof_rounds, uint32_t cof_budget,
+                              int fill_gate_shift_set,
+                              int sparse_apply_rows_set,
+                              int scale_set, int scale0_set,
+                              int allowance_set, int allowance0_set,
+                              int lambda0_set, double lambda0,
+                              int lambda1_set, double lambda1,
+                              double probe_budget_s,
+                              auto_plan_t *plan)
+{
+    const double t0 = bench_monotonic_ms();
+    const double deadline = t0 + probe_budget_s * 1000.0;
+    const int has_target = (plan->target_rels > 0);
+    const double max_span = autoparam_max_span(plan->poly.is_snfs);
+    auto_plan_t best_plan = *plan;
+    auto_window_fit_t best_fit;
+    auto_fb_cache_t fb_cache;
+    double best_vram = 0.0;
+    double last_fb_ms = 0.0;
+    int have_best = 0;
+    int oom_reduced = 0;
+    int degraded_reduced = 0;
+    int last_fb_failed = 0;
+    auto_plan_t last_oom_cand = *plan;
+    int cal_rc = 0;
+
+    memset(&best_fit, 0, sizeof(best_fit));
+    memset(&fb_cache, 0, sizeof(fb_cache));
+    plan->cal_attempted = 1;
+    wd_phase("auto.calibrate");
+    printf("\n=== auto GPU calibration (budget %.0fs on %s) ===\n",
+           probe_budget_s, gpu->name);
+    fflush(stdout);
+
+    /* Probe 1: analytical candidate (with automatic OOM / degraded / FB-OOM backoff if unpinned). */
+    {
+        auto_plan_t cand = *plan;
+        for (int attempt = 0; attempt < 5; attempt++) {
+            uint64_t q_pts[3];
+            auto_probe_point_t pts[3];
+            int npts = 0, got_pts = 0, oom = 0, degraded = 0, fb_fail = 0, stopped = 0;
+            double vram = 0.0, fb_ms = 0.0;
+            int pr;
+
+            if (attempt > 0 && bench_monotonic_ms() + last_fb_ms + 1000.0 >= deadline)
+                break;
+
+            build_probe_qpts(POLY, &cand, pins, q_pts, &npts);
+            pr = auto_probe_candidate(POLY, prop, argc, argv, tuned_path_arg,
+                                      no_tuned, base_cfg,
+                                      maxbits_set, maxbits_arg,
+                                      bkthresh_set, bkthresh_arg,
+                                      fbbound_set, fbbound_arg,
+                                      cof_rounds, cof_budget,
+                                      fill_gate_shift_set, sparse_apply_rows_set,
+                                      scale_set, scale0_set,
+                                      allowance_set, allowance0_set,
+                                      lambda0_set, lambda0, lambda1_set, lambda1,
+                                      &fb_cache, &cand, q_pts, npts, deadline,
+                                      pts, &got_pts, &vram, &fb_ms,
+                                      &oom, &degraded, &fb_fail, &stopped);
+            if (fb_ms > last_fb_ms) last_fb_ms = fb_ms;
+            if (stopped) { cal_rc = 2; goto done; }
+            if (fb_fail) {
+                last_fb_failed = 1;
+                if (base_cfg->cadofb) {
+                    printf("    failed to load --fb1 during calibration probe\n");
+                    fflush(stdout);
+                    break;
+                }
+                if (cand.src_alim == AUTO_SRC_AUTO && cand.alim > 40000000u) {
+                    printf("    logI=%d J=%u rlim=%u alim=%u: factor-base build failed"
+                           " (likely out of memory); stepping lims down\n",
+                           cand.logI, cand.J, cand.rlim, cand.alim);
+                    fflush(stdout);
+                    cand.alim = (uint32_t)(cand.alim * 3ull / 4ull);
+                    if (cand.src_rlim == AUTO_SRC_AUTO && cand.rlim > 30000000u)
+                        cand.rlim = (uint32_t)(cand.rlim * 3ull / 4ull);
+                    oom_reduced = 1;
+                    last_oom_cand = cand;
+                    continue;
+                }
+                printf("    logI=%d J=%u rlim=%u alim=%u: factor-base build failed\n",
+                       cand.logI, cand.J, cand.rlim, cand.alim);
+                fflush(stdout);
+                break;
+            }
+            if (oom || degraded) {
+                const int can_area = (!pins->logI_set && !pins->J_set &&
+                                      autoparam_ij_to_area(cand.logI, cand.J) > 21);
+                const int can_lim  = (oom && cand.src_alim == AUTO_SRC_AUTO &&
+                                      cand.alim > 40000000u);
+                int stepped = 0;
+
+                if (oom)
+                    printf("    logI=%d J=%u rlim=%u alim=%u: out of VRAM; stepping down\n",
+                           cand.logI, cand.J, cand.rlim, cand.alim);
+                else
+                    printf("    logI=%d J=%u: degraded/skipped slabs during probe; stepping area down\n",
+                           cand.logI, cand.J);
+                fflush(stdout);
+
+                /* Prefer stepping slab area down on even attempts (biggest VRAM
+                 * win per step and relieves bucket pressure), interleaving lim
+                 * trims on odd OOM attempts so neither knob starves the other. */
+                if (can_area && (!can_lim || (attempt % 2) == 0)) {
+                    const int ab = autoparam_ij_to_area(cand.logI, cand.J);
+                    int reg = cand.log_region;
+                    autoparam_area_to_ij(ab - 1, &cand.logI, &cand.J, &reg);
+                    if (!pins->region_set) cand.log_region = reg;
+                    else if (cand.log_region > cand.logI) cand.log_region = cand.logI;
+                    stepped = 1;
+                } else if (can_lim) {
+                    cand.alim = (uint32_t)(cand.alim * 3ull / 4ull);
+                    if (cand.src_rlim == AUTO_SRC_AUTO && cand.rlim > 30000000u)
+                        cand.rlim = (uint32_t)(cand.rlim * 3ull / 4ull);
+                    stepped = 1;
+                } else if (can_area) {
+                    const int ab = autoparam_ij_to_area(cand.logI, cand.J);
+                    int reg = cand.log_region;
+                    autoparam_area_to_ij(ab - 1, &cand.logI, &cand.J, &reg);
+                    if (!pins->region_set) cand.log_region = reg;
+                    else if (cand.log_region > cand.logI) cand.log_region = cand.logI;
+                    stepped = 1;
+                }
+                if (stepped) {
+                    if (oom) oom_reduced = 1;
+                    else     degraded_reduced = 1;
+                    last_oom_cand = cand;
+                    continue;
+                }
+                break;
+            }
+            if (pr == 0 && got_pts > 0) {
+                auto_window_fit_t fit;
+                memset(&fit, 0, sizeof(fit));
+                if (has_target) {
+                    const uint64_t q_floor = auto_q_floor(POLY, &cand);
+                    autoparam_fit_window(pts, got_pts,
+                                         pins->qrange_set, pins->qmin, q_floor,
+                                         cand.lpbr, cand.lpba, cand.mfbr, cand.mfba,
+                                         cand.rlim, cand.alim,
+                                         cand.poly.d_eff, cand.poly.free_rel_density,
+                                         pins->target_rels_set, pins->target_rels,
+                                         max_span, &fit);
+                }
+                print_probe_row(&cand, pts, got_pts, has_target ? &fit : NULL,
+                                max_span, vram, has_target);
+                if (cand.logI != plan->logI) cand.src_logI = AUTO_SRC_CALIBRATED;
+                if (cand.J != plan->J)       cand.src_J    = AUTO_SRC_CALIBRATED;
+                if (cand.log_region != plan->log_region)
+                    cand.src_region = AUTO_SRC_CALIBRATED;
+                if (cand.alim != plan->alim) cand.src_alim = AUTO_SRC_CALIBRATED;
+                if (cand.rlim != plan->rlim) cand.src_rlim = AUTO_SRC_CALIBRATED;
+                best_plan = cand;
+                best_fit = fit;
+                best_vram = vram;
+                have_best = 1;
+            }
+            break;
+        }
+    }
+
+    if (!have_best) {
+        if (oom_reduced || degraded_reduced) {
+            if (last_oom_cand.logI != plan->logI) last_oom_cand.src_logI = AUTO_SRC_CALIBRATED;
+            if (last_oom_cand.J != plan->J)       last_oom_cand.src_J    = AUTO_SRC_CALIBRATED;
+            if (last_oom_cand.log_region != plan->log_region)
+                last_oom_cand.src_region = AUTO_SRC_CALIBRATED;
+            if (last_oom_cand.alim != plan->alim) last_oom_cand.src_alim = AUTO_SRC_CALIBRATED;
+            if (last_oom_cand.rlim != plan->rlim) last_oom_cand.src_rlim = AUTO_SRC_CALIBRATED;
+            *plan = last_oom_cand;
+            plan->cal_attempted = 1;
+            plan->est_vram_gb = autoparam_estimate_vram_gb(
+                plan->logI, plan->J, plan->log_region, plan->rlim, plan->alim, 0);
+            snprintf(plan->note, sizeof(plan->note),
+                     "calibration probes hit %s; kept stepped-down geometry logI=%d J=%u rlim=%u alim=%u",
+                     oom_reduced ? "VRAM/FB memory limit" : "slab degradation",
+                     plan->logI, plan->J, plan->rlim, plan->alim);
+            printf("    calibration probes hit %s; keeping stepped-down plan"
+                   " (logI=%d J=%u rlim=%u alim=%u)\n",
+                   oom_reduced ? "VRAM/FB memory limit" : "slab degradation",
+                   plan->logI, plan->J, plan->rlim, plan->alim);
+        } else if (last_fb_failed) {
+            printf("    factor-base build failed during calibration; keeping analytical plan\n");
+        } else if (bench_monotonic_ms() >= deadline) {
+            printf("    calibration probe could not complete within budget; keeping analytical plan\n");
+        } else {
+            printf("    calibration probe failed; keeping analytical plan\n");
+        }
+        plan->cal_wall_s = (bench_monotonic_ms() - t0) / 1000.0;
+        goto done;
+    }
+
+    /* Probe 2 (optional refinement within remaining time budget). */
+    if (has_target && bench_monotonic_ms() + 2000.0 < deadline) {
+        auto_plan_t alt = best_plan;
+        const int best_area = autoparam_ij_to_area(best_plan.logI, best_plan.J);
+        int alt_area = best_area;
+        int have_alt = 0;
+        int alt_changes_fb = 0;
+
+        if (!best_fit.feasible) {
+            /* Window-starved (>max_span): try uncapping 3LP mfb=96 first
+             * (reuses cached factor bases at 0 ms rebuild cost), else step up
+             * +1 bit on the wide-rectangle area ladder. */
+            const int alg_capped = (alt.src_mfba == AUTO_SRC_AUTO &&
+                                    alt.lpba >= 34u && alt.mfba == 96u &&
+                                    pins->cf_lmax >= 4);
+            const int rat_capped = (alt.src_mfbr == AUTO_SRC_AUTO &&
+                                    alt.lpbr >= 34u && alt.mfbr == 96u &&
+                                    pins->cf_lmax >= 4);
+            if (alg_capped) {
+                uint32_t m = 3u * alt.lpba - 4u;
+                if (m > 127u) m = 127u;
+                alt.mfba = m;
+                alt.src_mfba = AUTO_SRC_CALIBRATED;
+                have_alt = 1;
+            } else if (rat_capped) {
+                uint32_t m = 3u * alt.lpbr - 4u;
+                if (m > 127u) m = 127u;
+                alt.mfbr = m;
+                alt.src_mfbr = AUTO_SRC_CALIBRATED;
+                have_alt = 1;
+            } else if (!pins->logI_set && !pins->J_set && best_area < 34) {
+                int nI = alt.logI, reg = alt.log_region;
+                uint32_t nJ = alt.J;
+                alt_area = best_area + 1;
+                autoparam_area_to_ij(alt_area, &nI, &nJ, &reg);
+                if (pins->region_set) reg = alt.log_region;
+                if (reg <= nI &&
+                    (!bkthresh_set || (bkthresh_arg >= (1u << nI) && nJ <= bkthresh_arg)) &&
+                    (!base_cfg->slab_j ||
+                     ((base_cfg->slab_j < nJ ? base_cfg->slab_j : nJ) <= slab_area_jmax(nI) &&
+                      slab_rows_shape_ok(nI, base_cfg->slab_j < nJ ? base_cfg->slab_j : nJ)))) {
+                    alt.logI = nI;
+                    alt.J = nJ;
+                    alt.log_region = reg;
+                    if (!pins->qrange_set && best_fit.qmin)
+                        alt.qmin = (uint64_t)((double)best_fit.qmin * 0.58);
+                    have_alt = 1;
+                    alt_changes_fb = 1;
+                }
+            }
+        } else if (!pins->logI_set && !pins->J_set &&
+                   (bench_monotonic_ms() - t0) < 0.65 * probe_budget_s * 1000.0) {
+            /* Feasible: check -1 area bit whenever span has headroom (cuda-sieve
+             * likes smaller areas with wider ranges), or +1 area bit when span
+             * is right against the ceiling. */
+            if (best_fit.span < max_span * 0.80 && best_area > 21) {
+                int nI = alt.logI, reg = alt.log_region;
+                uint32_t nJ = alt.J;
+                alt_area = best_area - 1;
+                autoparam_area_to_ij(alt_area, &nI, &nJ, &reg);
+                if (pins->region_set) reg = alt.log_region;
+                if (reg <= nI &&
+                    (!base_cfg->slab_j ||
+                     ((base_cfg->slab_j < nJ ? base_cfg->slab_j : nJ) <= slab_area_jmax(nI) &&
+                      slab_rows_shape_ok(nI, base_cfg->slab_j < nJ ? base_cfg->slab_j : nJ)))) {
+                    alt.logI = nI;
+                    alt.J = nJ;
+                    alt.log_region = reg;
+                    if (!pins->qrange_set && best_fit.qmin)
+                        alt.qmin = (uint64_t)((double)best_fit.qmin * 1.65);
+                    have_alt = 1;
+                    alt_changes_fb = 1;
+                }
+            } else if (best_fit.span >= max_span * 0.92 && best_area < 34) {
+                int nI = alt.logI, nreg = alt.log_region;
+                uint32_t nJ = alt.J;
+                autoparam_area_to_ij(best_area + 1, &nI, &nJ, &nreg);
+                if (pins->region_set) nreg = alt.log_region;
+                const double est_v = autoparam_estimate_vram_gb(
+                    nI, nJ, nreg, alt.rlim, alt.alim, 0);
+                if (nreg <= nI && est_v < 0.90 * gpu->total_vram_gb &&
+                    (!bkthresh_set || (bkthresh_arg >= (1u << nI) && nJ <= bkthresh_arg)) &&
+                    (!base_cfg->slab_j ||
+                     ((base_cfg->slab_j < nJ ? base_cfg->slab_j : nJ) <= slab_area_jmax(nI) &&
+                      slab_rows_shape_ok(nI, base_cfg->slab_j < nJ ? base_cfg->slab_j : nJ)))) {
+                    alt_area = best_area + 1;
+                    alt.logI = nI;
+                    alt.J = nJ;
+                    alt.log_region = nreg;
+                    if (!pins->qrange_set && best_fit.qmin)
+                        alt.qmin = (uint64_t)((double)best_fit.qmin * 0.58);
+                    have_alt = 1;
+                    alt_changes_fb = 1;
+                }
+            }
+        }
+
+        if (have_alt &&
+            (!alt_changes_fb || bench_monotonic_ms() + last_fb_ms + 2000.0 < deadline)) {
+            uint64_t q_pts[3];
+            auto_probe_point_t pts[3];
+            int npts = 0, got_pts = 0, oom = 0, degraded = 0, fb_fail = 0, stopped = 0;
+            double vram = 0.0;
+            int pr;
+
+            build_probe_qpts(POLY, &alt, pins, q_pts, &npts);
+            pr = auto_probe_candidate(POLY, prop, argc, argv, tuned_path_arg,
+                                      no_tuned, base_cfg,
+                                      maxbits_set, maxbits_arg,
+                                      bkthresh_set, bkthresh_arg,
+                                      fbbound_set, fbbound_arg,
+                                      cof_rounds, cof_budget,
+                                      fill_gate_shift_set, sparse_apply_rows_set,
+                                      scale_set, scale0_set,
+                                      allowance_set, allowance0_set,
+                                      lambda0_set, lambda0, lambda1_set, lambda1,
+                                      &fb_cache, &alt, q_pts, npts, deadline,
+                                      pts, &got_pts, &vram, NULL,
+                                      &oom, &degraded, &fb_fail, &stopped);
+            if (stopped) { cal_rc = 2; goto done; }
+            if (oom || fb_fail) {
+                printf("    logI=%d J=%u: does not fit GPU VRAM / FB build failed (skipping)\n",
+                       alt.logI, alt.J);
+            } else if (degraded) {
+                printf("    logI=%d J=%u: degraded/skipped slabs (skipping)\n",
+                       alt.logI, alt.J);
+            } else if (pr == 0 && got_pts > 0) {
+                auto_window_fit_t fit;
+                const uint64_t q_floor = auto_q_floor(POLY, &alt);
+                autoparam_fit_window(pts, got_pts,
+                                     pins->qrange_set, pins->qmin, q_floor,
+                                     alt.lpbr, alt.lpba, alt.mfbr, alt.mfba,
+                                     alt.rlim, alt.alim,
+                                     alt.poly.d_eff, alt.poly.free_rel_density,
+                                     pins->target_rels_set, pins->target_rels,
+                                     max_span, &fit);
+                print_probe_row(&alt, pts, got_pts, &fit, max_span, vram, 1);
+
+                /* Prefer smaller areas when wall time is close (cuda-sieve
+                 * favours smaller areas + wider q ranges): require >5% faster
+                 * wall to step UP in area, >1% faster to step DOWN. */
+                {
+                    const double req_ratio = (alt_area > best_area) ? 0.95 : 0.99;
+                    int take = 0;
+                    if (fit.feasible && !best_fit.feasible) take = 1;
+                    else if (fit.feasible && best_fit.feasible &&
+                             fit.est_seconds < best_fit.est_seconds * req_ratio) take = 1;
+                    else if (!fit.feasible && !best_fit.feasible &&
+                             fit.est_rels > best_fit.est_rels * 1.15) take = 1;
+                    if (take) {
+                        if (alt.logI != best_plan.logI) alt.src_logI = AUTO_SRC_CALIBRATED;
+                        if (alt.J != best_plan.J)       alt.src_J    = AUTO_SRC_CALIBRATED;
+                        if (alt.log_region != best_plan.log_region)
+                            alt.src_region = AUTO_SRC_CALIBRATED;
+                        best_plan = alt;
+                        best_fit = fit;
+                        best_vram = vram;
+                    }
+                }
+            }
+        }
+    }
+
+    /* Commit winning calibrated plan. */
+    *plan = best_plan;
+    plan->calibrated = 1;
+    plan->cal_attempted = 1;
+    plan->cal_wall_s = (bench_monotonic_ms() - t0) / 1000.0;
+    if (best_vram > 0.0) {
+        plan->est_vram_gb = best_vram;
+        plan->vram_measured = 1;
+    }
+    if (has_target) {
+        if (!pins->qrange_set && best_fit.qmin) {
+            plan->qmin = best_fit.qmin;
+            plan->src_qmin = AUTO_SRC_CALIBRATED;
+        }
+        if (!pins->target_rels_set && best_fit.target_rels) {
+            plan->target_rels = best_fit.target_rels;
+            plan->src_target_rels = AUTO_SRC_CALIBRATED;
+        }
+        plan->est_unique_rels = best_fit.est_unique_rels;
+        plan->est_uniq_frac   = best_fit.est_uniq_frac;
+        plan->proj_qmax       = best_fit.qmax;
+        plan->proj_span       = best_fit.span;
+        plan->proj_seconds    = best_fit.est_seconds;
+        if (!best_fit.feasible) {
+            snprintf(plan->note, sizeof(plan->note),
+                     "target may require >%.1fx q-span at logI=%d J=%u (consider larger area or higher lpb)",
+                     max_span, plan->logI, plan->J);
+        }
+    }
+done:
+    auto_fb_cache_free(&fb_cache);
+    return cal_rc;
+}
+
 /* `outcome` is an OUT-PARAMETER and not the return value, because the return
  * value is the process exit status and 1 and 2 are already spoken for there by
  * the argument checks. main() supplies the default -- OK on a zero status,
@@ -1283,7 +2535,7 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
      * inside the --log block; and it must not be retried afterwards, because
      * by then the watchdog thread is reading what a retry would rewrite. The
      * run-log header reports this flag instead of calling bind itself. */
-    int  nvml_bound = 0;
+    int  nvml_bound = 0, nvml_attempted = 0, wd_started = 0;
     /* DEFAULT OFF, and the reasoning is about other people's hosts rather than
      * this one. The give-up threshold below is a claim about how long a phase
      * can legitimately take, and that claim has been measured on exactly one
@@ -1308,6 +2560,24 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
     const char *fbpath = "../oracle/input.job.afb.0";
     int fbpath_set = 0;
     const char *polypath = "../oracle/c183.poly";
+    int polypath_set = 0;
+    /* --auto mode state */
+    int auto_mode = 0, auto_plan_only = 0, auto_no_probe = 0, auto_reselect = 0;
+    int auto_probe_s_set = 0;
+    double auto_probe_s = 25.0;
+    const char *auto_write_job = NULL;
+    const char *bare_arg = NULL;
+    char auto_rel_buf[BENCH_PATH_MAX] = "";
+    char auto_log_buf[BENCH_PATH_MAX] = "";
+    char auto_job_buf[BENCH_PATH_MAX] = "";
+    char auto_fb_buf[BENCH_PATH_MAX] = "";
+    char auto_repro_cmd[4096] = "";
+    auto_pins_t auto_saved_pins;
+    auto_plan_t auto_saved_plan;
+    int auto_write_sidecar_after_lock = 0;
+    int auto_write_artifacts_after_lock = 0;
+    int poly_loaded = 0;
+    int cuda_inited = 0, ndev = 0;
     /* Zero-initialised so a field whose explicit default below is ever
      * forgotten reads 0 rather than stack garbage -- --fill-concurrent was
      * exactly that omission. The explicit defaults still stand: this is a
@@ -1443,6 +2713,9 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
      * thing: the whole point is that a run says where each number came from. */
     int rlim_set = 0, alim_set = 0, lpb_set = 0, mfb_set = 0;
     int lpb0_set = 0, mfb0_set = 0, J_set = 0;
+    int logI_set = 0, region_set = 0, sq_side_set = 0;
+    int target_rels_set = 0, nq_set = 0;
+    int bkthresh_set = 0, cof_rounds_set = 0;
     double lambda0 = 0.0, lambda1 = 0.0;   /* 0 = CADO's automatic 0.3+mfb/lpb */
     int lambda0_set = 0, lambda1_set = 0;  /* asked for CADO's rule at all?    */
     int cof_rounds = 6;
@@ -1455,13 +2728,13 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
             if (bench_boinc_resolve_path("--fb", argv[++i], &fbpath)) return 1;
             fbpath_set = 1;
         }
-        else if (!strcmp(argv[i], "--logI") && i + 1 < argc) cfg.logI = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--logI") && i + 1 < argc) { cfg.logI = atoi(argv[++i]); logI_set = 1; }
         else if (!strcmp(argv[i], "--J") && i + 1 < argc) { cfg.J = (uint32_t)strtoul(argv[++i], 0, 10); J_set = 1; }
         else if (!strcmp(argv[i], "--slab-j") && i + 1 < argc) {
             if (parse_u32_range_arg("--slab-j", argv[++i], 0u, UINT32_MAX,
                                     &cfg.slab_j)) return 1;
         }
-        else if (!strcmp(argv[i], "--region") && i + 1 < argc) cfg.log_region = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--region") && i + 1 < argc) { cfg.log_region = atoi(argv[++i]); region_set = 1; }
         else if (!strcmp(argv[i], "--bkthresh") && i + 1 < argc) {
             /* Floor (>= I) is checked once logI is final, below. The ceiling
              * keeps every line-sieved modulus under 2^30, where sieve_small's
@@ -1469,6 +2742,7 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
             if (parse_u32_range_arg("--bkthresh", argv[++i], 1u, 1u << 30,
                                     &bkthresh))
                 return 1;
+            bkthresh_set = 1;
         }
         else if (!strcmp(argv[i], "--fbbound") && i + 1 < argc) { fbbound = (uint32_t)strtoul(argv[++i], 0, 10); fbbound_set = 1; }
         else if (!strcmp(argv[i], "--q") && i + 1 < argc) {
@@ -1605,6 +2879,7 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
         else if (!strcmp(argv[i], "--verify-only")) return verify_walk_cases();
         else if (!strcmp(argv[i], "--poly") && i + 1 < argc) {
             if (bench_boinc_resolve_path("--poly", argv[++i], &polypath)) return 1;
+            polypath_set = 1;
         }
         else if (!strcmp(argv[i], "--stage") && i + 1 < argc) {
             const char *s = argv[++i];
@@ -1701,6 +2976,7 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
          * limit.  Keep the option parser in two independent chains so the
          * native Windows build has ample nesting headroom. */
         if (parsed) continue;
+        parsed = 1;
 
         if (!strcmp(argv[i], "--no-td-verify")) cfg.td_verify = 0;
         /* strtol, not atoi: atoi("rational") is 0, which is a LEGAL value here,
@@ -1716,12 +2992,13 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
                 return 1;
             }
             cfg.sq_side = (int)v;
+            sq_side_set = 1;
         }
         else if (!strcmp(argv[i], "--cofac") && i + 1 < argc) {
             if (bench_boinc_resolve_path("--cofac", argv[++i], &cofac_in)) return 1;
         }
         else if (!strcmp(argv[i], "--cofactor")) cfg.cofactor = 1;
-        else if (!strcmp(argv[i], "--cof-rounds") && i + 1 < argc) { cof_rounds = atoi(argv[++i]); cfg.cof_rounds = cof_rounds; }
+        else if (!strcmp(argv[i], "--cof-rounds") && i + 1 < argc) { cof_rounds = atoi(argv[++i]); cfg.cof_rounds = cof_rounds; cof_rounds_set = 1; }
         else if (!strcmp(argv[i], "--cof-budget") && i + 1 < argc) { cof_budget = (uint32_t)strtoul(argv[++i], 0, 10); cfg.cof_budget = cof_budget; cfg.cof_budget_set = 1; }
         else if (!strcmp(argv[i], "--cof-chunk") && i + 1 < argc) {
             /* Through the shared parser, not a bare strtoul: strtoul maps
@@ -1809,6 +3086,7 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
             if (parse_u32_range_arg("--nq", argv[++i], 1u, UINT32_MAX,
                                     &cfg.nq_max))
                 return 1;
+            nq_set = 1;
         }
         else if (!strcmp(argv[i], "--target-rels") && i + 1 < argc) {
             if (parse_u64_arg("--target-rels", argv[++i], &cfg.target_rels))
@@ -1817,6 +3095,7 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
                 fprintf(stderr, "--target-rels: must be greater than zero\n");
                 return 1;
             }
+            target_rels_set = 1;
         }
         else if (!strcmp(argv[i], "--verbose-q")) cfg.verbose_q = 1;
         else if (!strcmp(argv[i], "--alim") && i + 1 < argc) { alim = (uint32_t)strtoul(argv[++i], 0, 10); alim_set = 1; }
@@ -1938,7 +3217,596 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
             }
             cfg.probe_i = pi; cfg.probe_j = pj;
         }
+        else parsed = 0;
+
+        if (parsed) continue;
+
+        /* Third independent chain for --auto options (keeps MSVC nesting shallow). */
+        if (!strcmp(argv[i], "--auto")) {
+            auto_mode = 1;
+            if (i + 1 < argc && argv[i + 1][0] != '-' && !polypath_set) {
+                if (bench_boinc_resolve_path("--auto", argv[++i], &polypath)) return 1;
+                polypath_set = 1;
+            }
+        }
+        else if (!strcmp(argv[i], "--plan-only") || !strcmp(argv[i], "--dry-run"))
+            auto_plan_only = 1;
+        else if (!strcmp(argv[i], "--no-probe") || !strcmp(argv[i], "--no-calibrate"))
+            auto_no_probe = 1;
+        else if (!strcmp(argv[i], "--reselect"))
+            auto_reselect = 1;
+        else if (!strcmp(argv[i], "--write-job") && i + 1 < argc) {
+            if (bench_boinc_resolve_path("--write-job", argv[++i], &auto_write_job))
+                return 1;
+        }
+        else if (!strcmp(argv[i], "--probe-seconds") && i + 1 < argc) {
+            if (parse_positive_double_arg("--probe-seconds", argv[++i], &auto_probe_s))
+                return 1;
+            if (auto_probe_s < 2.0 || auto_probe_s > 600.0) {
+                fprintf(stderr, "--probe-seconds must be in [2, 600]\n");
+                return 1;
+            }
+            auto_probe_s_set = 1;
+        }
+        else if (argv[i][0] != '-' && !bare_arg) {
+            bare_arg = argv[i];
+        }
         else { usage(); return 1; }
+    }
+    if (bare_arg) {
+        if (auto_mode && !polypath_set) {
+            if (bench_boinc_resolve_path("--auto", bare_arg, &polypath)) return 1;
+            polypath_set = 1;
+        } else {
+            fprintf(stderr, "bench: unexpected argument '%s'\n", bare_arg);
+            usage();
+            return 1;
+        }
+    }
+    if (!auto_mode && (auto_plan_only || auto_no_probe || auto_reselect ||
+                       auto_write_job || auto_probe_s_set)) {
+        fprintf(stderr, "bench: --plan-only, --no-probe, --reselect,"
+                        " --write-job and --probe-seconds require --auto\n");
+        return 2;
+    }
+
+    /* ---- automatic parameter selection & calibration (--auto) ---------- */
+    if (auto_mode) {
+        auto_pins_t pins;
+        auto_gpu_info_t gpu_info;
+        auto_plan_t plan;
+        char stem[BENCH_PATH_MAX] = "";
+        int resumed_plan = 0;
+
+        if (!polypath_set) {
+            fprintf(stderr, "bench --auto: specify a .job or .poly file"
+                            " (e.g. bench --auto JOB.job)\n");
+            return 2;
+        }
+        if (cofac_in || check_rel || fbpath_set) {
+            fprintf(stderr, "bench --auto: cannot be combined with --cofac,"
+                            " --check-relations, or legacy --fb\n");
+            return 2;
+        }
+        /* Reject harness-only flags and cheap argument range/compatibility
+         * errors BEFORE initialising CUDA or spending calibration budget. */
+        {
+            const int hrc = reject_harness_only_flags(argc, argv, &cfg, "--auto");
+            if (hrc) return hrc;
+        }
+        if (logI_set && (cfg.logI < 2 || cfg.logI > 20)) {
+            fprintf(stderr, "bench --auto: --logI must be in [2, 20]\n");
+            return 1;
+        }
+        if (J_set && cfg.J == 0) {
+            fprintf(stderr, "bench --auto: --J must be > 0\n");
+            return 1;
+        }
+        if (J_set && logI_set && !slab_rows_shape_ok(cfg.logI, cfg.J)) {
+            fprintf(stderr,
+                    "bench --auto: geometry logI=%d J=%u is not aligned to the"
+                    " %u-position TD rank group\n",
+                    cfg.logI, cfg.J, (unsigned)SLAB_TD_GROUP_POS);
+            return 1;
+        }
+        if (region_set && (!slab_region_ok(cfg.log_region) || cfg.log_region > 16)) {
+            fprintf(stderr, "bench --auto: --region must be in [1, 16]\n");
+            return 1;
+        }
+        if (region_set && logI_set && cfg.log_region > cfg.logI) {
+            fprintf(stderr, "bench --auto: --region %d > --logI %d\n",
+                    cfg.log_region, cfg.logI);
+            return 1;
+        }
+        if (maxbits_set && (maxbits < 1 || maxbits > 31)) {
+            fprintf(stderr, "--maxbits must be in [1,31]\n");
+            return 1;
+        }
+        if (bkthresh_set && logI_set && bkthresh < (1u << cfg.logI)) {
+            fprintf(stderr, "--bkthresh %u is below I = 2^%d: the lattice walk"
+                            " needs p >= I and would miss hits\n",
+                    bkthresh, cfg.logI);
+            return 1;
+        }
+        if (bkthresh_set && J_set && cfg.J > bkthresh) {
+            fprintf(stderr, "--J %u is above --bkthresh %u\n", cfg.J, bkthresh);
+            return 1;
+        }
+        if (cfg.cofgate && !cfg.td_verify) {
+            fprintf(stderr, "--cofgate requires TD verification; remove"
+                            " --no-td-verify\n");
+            return 1;
+        }
+        if (row_cap_set && cfg.sieve_skip == 0) {
+            fprintf(stderr, "--no-row-cap changes nothing under --sieve-skip 0\n");
+            return 1;
+        }
+        if (tiny_fold_set && !cfg.small_sieve) {
+            fprintf(stderr, "--no-tiny-fold changes nothing under --no-smallsieve\n");
+            return 1;
+        }
+        if (tiny_table_set && !cfg.small_sieve) {
+            fprintf(stderr, "--no-tiny-table changes nothing under --no-smallsieve\n");
+            return 1;
+        }
+        if ((cfg.ss_block_cut || cfg.ss_warp_cut) && !cfg.small_sieve) {
+            fprintf(stderr, "--ss-block-cut and --ss-warp-cut change nothing under"
+                    " --no-smallsieve\n");
+            return 1;
+        }
+        if (ss_warp_cut(&cfg) <= ss_block_cut(&cfg)) {
+            fprintf(stderr, "the warp cut (%u) must be above the block cut (%u)\n",
+                    ss_warp_cut(&cfg), ss_block_cut(&cfg));
+            return 1;
+        }
+        if (cfg.threads < 32 || cfg.threads > 1024 || (cfg.threads & 31)) {
+            fprintf(stderr, "--threads must be a multiple of 32 in [32,1024] (got %d)\n",
+                    cfg.threads);
+            return 1;
+        }
+        if (cfg.fill_concurrent && cfg.fill_gate > 0) {
+            fprintf(stderr, "--fill-gate needs side 1's survivors before side 0's"
+                    " fill; --fill-concurrent overlaps them. Pick one.\n");
+            return 1;
+        }
+        if (cfg.fill_concurrent && cfg.fill_merge > 0) {
+            fprintf(stderr, "--fill-merge and --fill-concurrent exclude each other\n");
+            return 1;
+        }
+        if (cfg.q_pipeline > 0 && (cfg.fill_concurrent || cfg.qspan)) {
+            fprintf(stderr, "--q-pipeline overlaps slabs and special-q on its own"
+                    " stream; it is not combined with %s\n",
+                    cfg.fill_concurrent ? "--fill-concurrent" : "--qspan");
+            return 1;
+        }
+        if (cfg.fill_skip57 > 0 && cfg.sieve_skip != 2) {
+            fprintf(stderr, "--fill-skip57 needs --sieve-skip 2\n");
+            return 1;
+        }
+        if (cfg.resieve_rows > 0 && cfg.fill_rows == 0) {
+            fprintf(stderr, "--resieve-rows uses the --fill-rows tier; give both\n");
+            return 1;
+        }
+        if (fill_row_bands_set && cfg.fill_rows == 0) {
+            fprintf(stderr, "--fill-row-bands needs the row tier\n");
+            return 1;
+        }
+        if (cfg.fill_merge_cut && cfg.fill_merge == 0) {
+            fprintf(stderr, "--fill-merge-cut needs --fill-merge\n");
+            return 1;
+        }
+        if (cfg.sparse_apply > 0 && (cfg.norm_gate == 0 || cfg.fill_gate == 0 || cfg.fill_concurrent)) {
+            fprintf(stderr, "--sparse-apply needs --norm-gate\n");
+            return 1;
+        }
+        if (sparse_apply_rows_set && cfg.sparse_apply == 0) {
+            fprintf(stderr, "--sparse-apply-rows needs --sparse-apply\n");
+            return 1;
+        }
+        if (cfg.slab_fill_blocks && cfg.slab_fill_ahead == 0) {
+            fprintf(stderr, "--slab-fill-blocks sets --slab-fill-ahead's grid;"
+                    " add --slab-fill-ahead\n");
+            return 1;
+        }
+        if ((cfg.fill_ahead > 0 || cfg.slab_fill_ahead > 0 || cfg.td_ahead > 0 || q_prep_set) &&
+            (cfg.q_pipeline == 0 || cfg.fill_concurrent || cfg.qspan)) {
+            fprintf(stderr, "--fill-ahead/--slab-fill-ahead/--td-ahead/--q-prep"
+                    " require --q-pipeline\n");
+            return 1;
+        }
+        if ((cfg.resieve_scan > 0 || cfg.norm_gate > 0 || fill_gate_shift_set || resieve_scan_knob) &&
+            (cfg.fill_gate == 0 || cfg.fill_concurrent)) {
+            fprintf(stderr, "--resieve-scan/--norm-gate/--fill-gate-shift require --fill-gate\n");
+            return 1;
+        }
+        if (resieve_scan_knob && cfg.resieve_scan == 0) {
+            fprintf(stderr, "--resieve-scan-cap/--resieve-scan-pairs require --resieve-scan\n");
+            return 1;
+        }
+        if (cfg.qlist && qrange_set) {
+            fprintf(stderr, "bench --auto: pass --qlist or --qrange, not both\n");
+            return 2;
+        }
+        if (qrange_set && cfg.qmin < 2) {
+            fprintf(stderr, "bench --auto: --qrange start must be >= 2\n");
+            return 1;
+        }
+
+        cfg.pipeline = 1;
+        cfg.cofactor = 1;
+
+        if (poly_load(polypath, &POLY) != 0) return 1;
+        poly_loaded = 1;
+
+        /* Derive default output paths next to the input job (or --relations). */
+        if (!cfg.relations) {
+            if (autoparam_derive_stem(polypath, stem, sizeof(stem)) ||
+                snprintf(auto_rel_buf, sizeof(auto_rel_buf), "%s.dat", stem) >=
+                    (int)sizeof(auto_rel_buf)) {
+                fprintf(stderr, "bench --auto: cannot derive default --relations path from %s\n",
+                        polypath);
+                return 1;
+            }
+            cfg.relations = auto_rel_buf;
+        } else {
+            if (autoparam_derive_stem(cfg.relations, stem, sizeof(stem)))
+                snprintf(stem, sizeof(stem), "%s", cfg.relations);
+        }
+        if (!cfg.logpath) {
+            if (snprintf(auto_log_buf, sizeof(auto_log_buf), "%s.runlog", stem) >=
+                (int)sizeof(auto_log_buf)) {
+                fprintf(stderr, "bench --auto: cannot derive default --log path\n");
+                return 1;
+            }
+            cfg.logpath = auto_log_buf;
+        }
+        if (ckpt_path_usable(cfg.relations, "--relations")) return 1;
+
+        memset(&pins, 0, sizeof(pins));
+        pins.reselect        = auto_reselect;
+        pins.cf_lmax         = CF_LMAX;
+        pins.sq_side_set     = sq_side_set;     pins.sq_side     = cfg.sq_side;
+        pins.rlim_set        = rlim_set;        pins.rlim        = rlim;
+        pins.alim_set        = alim_set;        pins.alim        = alim;
+        pins.lpb0_set        = lpb0_set;        pins.lpb0        = cfg.lpb0;
+        pins.lpb_set         = lpb_set;         pins.lpb         = cfg.lpb;
+        pins.mfb0_set        = mfb0_set;        pins.mfb0        = cfg.mfb0;
+        pins.mfb_set         = mfb_set;         pins.mfb         = cfg.mfb;
+        pins.logI_set        = logI_set;        pins.logI        = cfg.logI;
+        pins.J_set           = J_set;           pins.J           = cfg.J;
+        pins.region_set      = region_set;      pins.log_region  = cfg.log_region;
+        pins.qrange_set      = qrange_set;      pins.qmin        = cfg.qmin;
+                                                pins.qmax        = cfg.qmax;
+        pins.target_rels_set = target_rels_set; pins.target_rels = cfg.target_rels;
+        pins.nq_set          = nq_set;          pins.nq_max      = cfg.nq_max;
+        pins.qlist_set       = (cfg.qlist != NULL);
+
+        /* Protect completed output and check for a resumable --auto plan. */
+        if (!auto_plan_only && !cfg.restart) {
+            char part[CKPT_PATH_MAX];
+            int part_exists = 0;
+            if (ckpt_part_path(cfg.relations, part, sizeof(part))) return 1;
+            part_exists = bench_path_exists(part);
+            if (!part_exists && bench_path_exists(cfg.relations)) {
+                fprintf(stderr,
+                        "bench --auto: %s already exists (completed run?).\n"
+                        "  Remove it, pass --relations OTHER, or pass --restart.\n",
+                        cfg.relations);
+                return 1;
+            }
+            if (part_exists) {
+                int matched = 0;
+                const int sr = autoparam_sidecar_read(cfg.relations, &POLY,
+                                                      &pins, &plan, &matched);
+                if (sr == 0 && matched) {
+                    resumed_plan = 1;
+                    printf("auto: resuming saved plan from %s.part.auto"
+                           " (skipping calibration)\n", cfg.relations);
+                } else if (sr == 0 && !matched) {
+                    fprintf(stderr,
+                            "bench --auto: %s.part.auto belongs to a different"
+                            " polynomial or CLI overrides.\n"
+                            "  Re-run with the original flags, or pass --restart"
+                            " to discard the partial run.\n", cfg.relations);
+                    return 1;
+                } else if (sr == -2) {
+                    fprintf(stderr,
+                            "bench --auto: %s.part.auto is malformed or unreadable."
+                            " Pass --restart to discard.\n", cfg.relations);
+                    return 1;
+                }
+            }
+        }
+
+        if (!resumed_plan) {
+            cudaDeviceProp prop;
+            memset(&prop, 0, sizeof(prop));
+            memset(&gpu_info, 0, sizeof(gpu_info));
+
+            if (!(auto_plan_only && auto_no_probe)) {
+                int dev = 0;
+                size_t free_b = 0, total_b = 0;
+                if (select_and_init_cuda_device(&cuda_device, blocking_sync, &ndev))
+                    return 1;
+                cuda_inited = 1;
+                if (cudaGetDevice(&dev) != cudaSuccess ||
+                    cudaGetDeviceProperties(&prop, dev) != cudaSuccess) {
+                    fprintf(stderr, "bench --auto: cannot query CUDA device\n");
+                    return 1;
+                }
+                gpu_info.available = 1;
+                snprintf(gpu_info.name, sizeof(gpu_info.name), "%s", prop.name);
+                snprintf(dev_pci, sizeof dev_pci, "%08x:%02x:%02x.0",
+                         prop.pciDomainID, prop.pciBusID, prop.pciDeviceID);
+                if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+                    gpu_info.free_vram_gb  = (double)free_b  / 1073741824.0;
+                    gpu_info.total_vram_gb = (double)total_b / 1073741824.0;
+                } else {
+                    gpu_info.total_vram_gb = (double)prop.totalGlobalMem / 1073741824.0;
+                    gpu_info.free_vram_gb  = gpu_info.total_vram_gb * 0.85;
+                }
+                /* Arm NVML + watchdog BEFORE GPU calibration so a hung driver
+                 * during --auto probes / FB generation is detected and reported
+                 * identically to the production band. */
+                if (!nvml_attempted && (watchdog_s > 0 || cfg.logpath)) {
+                    nvml_bound = runlog_gpu_bind(dev_pci) == 0;
+                    nvml_attempted = 1;
+                }
+                if (!wd_started && watchdog_s > 0 &&
+                    wd_start(watchdog_s, watchdog_kill_s, watchdog_log) == 0) {
+                    atexit(wd_stop);
+                    wd_started = 1;
+                    wd_phase("auto.setup");
+                }
+            }
+
+            if (autoparam_select(&POLY, &pins, &gpu_info, &plan) != 0) {
+                fprintf(stderr, "bench --auto: failed to analyse polynomial %s\n",
+                        polypath);
+                return 1;
+            }
+
+            /* Respect an explicit --bkthresh before calibration: step down an
+             * unpinned area to fit, or refuse immediately if pinned wider. */
+            if (bkthresh_set && !pins.logI_set && !pins.J_set) {
+                int ab = autoparam_ij_to_area(plan.logI, plan.J);
+                int moved_bk = 0;
+                while (ab > 21 && ((1u << plan.logI) > bkthresh || plan.J > bkthresh)) {
+                    int reg = plan.log_region;
+                    ab--;
+                    autoparam_area_to_ij(ab, &plan.logI, &plan.J, &reg);
+                    if (!pins.region_set) plan.log_region = reg;
+                    moved_bk = 1;
+                }
+                if (moved_bk) {
+                    plan.est_vram_gb = autoparam_estimate_vram_gb(
+                        plan.logI, plan.J, plan.log_region,
+                        plan.rlim, plan.alim, 0);
+                }
+            }
+            if (validate_auto_plan_geometry(&plan, bkthresh_set, bkthresh,
+                                            cfg.slab_j))
+                return 1;
+
+            if (!auto_no_probe && gpu_info.available) {
+                const int cr = auto_calibrate_gpu(
+                    &POLY, &pins, &prop, &gpu_info, argc, argv,
+                    tuned_path_arg, no_tuned, &cfg,
+                    maxbits_set, maxbits, bkthresh_set, bkthresh,
+                    fbbound_set, fbbound,
+                    cof_rounds, cof_budget,
+                    fill_gate_shift_set, sparse_apply_rows_set,
+                    scale_set, scale0_set, allowance_set, allowance0_set,
+                    lambda0_set, lambda0, lambda1_set, lambda1,
+                    auto_probe_s, &plan);
+                if (cr == 2) {
+                    fprintf(stderr, "bench --auto: calibration interrupted\n");
+                    *outcome = BENCH_OUTCOME_STOPPED;
+                    return 0;
+                }
+                if (validate_auto_plan_geometry(&plan, bkthresh_set, bkthresh,
+                                                cfg.slab_j))
+                    return 1;
+            }
+
+            /* Fast CPU exact-norm check over the projected band (~10 ms). If it
+             * predicts overflow of BN_LIMBS*32 and area is unpinned, try
+             * stepping area down (up to 3 bits) before warning/refusing. */
+            {
+                uint64_t nq0 = plan.qmin ? plan.qmin : 1000000ULL;
+                uint64_t nq1 = plan.proj_qmax > nq0 ? plan.proj_qmax
+                                                    : (nq0 < 0x7FFFFFFFULL ? nq0 * 4ULL : 0xFFFFFF00ULL);
+                if (nq1 > 0xFFFFFF00ULL) nq1 = 0xFFFFFF00ULL;
+                if (nq1 > nq0) {
+                    (void)autoparam_normscan(&POLY, plan.sq_side, plan.logI,
+                                             plan.J, nq0, nq1,
+                                             BN_LIMBS * 32, 2000L,
+                                             &plan.normscan);
+                    if (plan.normscan.surveyed && plan.normscan.verdict == 2 &&
+                        !pins.logI_set && !pins.J_set) {
+                        int step = 0;
+                        int cur_ab = autoparam_ij_to_area(plan.logI, plan.J);
+                        while (step < 3 && cur_ab > 21 && plan.normscan.verdict == 2) {
+                            int nI = plan.logI, nreg = plan.log_region;
+                            uint32_t nJ = plan.J;
+                            auto_normscan_t ns2;
+                            cur_ab--;
+                            step++;
+                            autoparam_area_to_ij(cur_ab, &nI, &nJ, &nreg);
+                            if (pins.region_set) nreg = plan.log_region;
+                            if (nreg > nI) break;
+                            memset(&ns2, 0, sizeof(ns2));
+                            if (autoparam_normscan(&POLY, plan.sq_side, nI, nJ,
+                                                   nq0, nq1, BN_LIMBS * 32,
+                                                   2000L, &ns2) == 0) {
+                                plan.logI = nI;
+                                plan.J = nJ;
+                                plan.log_region = nreg;
+                                plan.src_logI = AUTO_SRC_CALIBRATED;
+                                plan.src_J = AUTO_SRC_CALIBRATED;
+                                if (!pins.region_set) plan.src_region = AUTO_SRC_CALIBRATED;
+                                plan.normscan = ns2;
+                                plan.est_vram_gb = autoparam_estimate_vram_gb(
+                                    plan.logI, plan.J, plan.log_region,
+                                    plan.rlim, plan.alim, 0);
+                                plan.vram_measured = 0;
+                                snprintf(plan.note, sizeof(plan.note),
+                                         "stepped area down to logI=%d J=%u to stay within %d-bit exact-norm width",
+                                         plan.logI, plan.J, BN_LIMBS * 32);
+                            } else {
+                                break;
+                            }
+                        }
+                        if (validate_auto_plan_geometry(&plan, bkthresh_set,
+                                                        bkthresh, cfg.slab_j))
+                            return 1;
+                    }
+                    if (plan.normscan.surveyed && plan.normscan.verdict == 2) {
+                        const int need_limbs = bn_limbs_for_bits(plan.normscan.proj_max_bits);
+                        if (need_limbs)
+                            snprintf(plan.note, sizeof(plan.note),
+                                     "exact norms projected at %.1f bits > %d-bit build; rebuild with `make BN_LIMBS=%d`",
+                                     plan.normscan.proj_max_bits, BN_LIMBS * 32, need_limbs);
+                        else
+                            snprintf(plan.note, sizeof(plan.note),
+                                     "exact norms projected at %.1f bits > %d-bit build; no supported BN_LIMBS is wide enough",
+                                     plan.normscan.proj_max_bits, BN_LIMBS * 32);
+                    }
+                }
+            }
+        } else {
+            /* Resumed sidecar plan: populate polynomial analysis metadata for
+             * .auto.job headers and re-validate geometry against current flags. */
+            (void)autoparam_analyze_poly(&POLY, &plan.poly);
+            if (validate_auto_plan_geometry(&plan, bkthresh_set, bkthresh,
+                                            cfg.slab_j))
+                return 1;
+        }
+
+        if (cfg.qlist) {
+            plan.qmin = 0;
+            plan.qmax = 0;
+        }
+        {
+            auto_repro_extras_t repro_ex;
+            memset(&repro_ex, 0, sizeof(repro_ex));
+            repro_ex.qlist          = cfg.qlist;
+            repro_ex.nq_max         = cfg.nq_max;
+            repro_ex.maxbits_set    = maxbits_set;    repro_ex.maxbits    = maxbits;
+            repro_ex.bkthresh_set   = bkthresh_set;   repro_ex.bkthresh   = bkthresh;
+            repro_ex.fbbound_set    = fbbound_set;    repro_ex.fbbound    = fbbound;
+            repro_ex.slab_j         = cfg.slab_j;
+            repro_ex.tuned_path     = tuned_path_arg;
+            repro_ex.no_tuned       = no_tuned;
+            repro_ex.cof_ecm        = cfg.cof_ecm;
+            repro_ex.cof_rounds_set = cof_rounds_set; repro_ex.cof_rounds = cof_rounds;
+            repro_ex.cof_budget_set = cfg.cof_budget_set; repro_ex.cof_budget = cfg.cof_budget;
+            repro_ex.cof_chunk      = cfg.cof_chunk;
+            repro_ex.cof_limbs0     = cfg.cof_limbs0;
+            repro_ex.cof_limbs      = cfg.cof_limbs;
+            repro_ex.ecm_b1_set[0]  = cfg.ecm_b1_set[0]; repro_ex.ecm_b1[0] = cfg.ecm_b1[0];
+            repro_ex.ecm_b1_set[1]  = cfg.ecm_b1_set[1]; repro_ex.ecm_b1[1] = cfg.ecm_b1[1];
+            repro_ex.ecm_b2_set[0]  = cfg.ecm_b2_set[0]; repro_ex.ecm_b2[0] = cfg.ecm_b2[0];
+            repro_ex.ecm_b2_set[1]  = cfg.ecm_b2_set[1]; repro_ex.ecm_b2[1] = cfg.ecm_b2[1];
+            repro_ex.ecm_curves_set = cfg.ecm_curves_set; repro_ex.ecm_curves = cfg.ecm_curves;
+            repro_ex.cof_abort_set  = cfg.cof_abort_set;  repro_ex.cof_abort  = cfg.cof_abort;
+            repro_ex.scale_set      = scale_set;      repro_ex.scale      = cfg.scale;
+            repro_ex.scale0_set     = scale0_set;     repro_ex.scale0     = cfg.scale0;
+            repro_ex.allowance_set  = allowance_set;  repro_ex.allowance  = cfg.allowance;
+            repro_ex.allowance0_set = allowance0_set; repro_ex.allowance0 = cfg.allowance0;
+            repro_ex.lambda0_set    = lambda0_set;    repro_ex.lambda0    = lambda0;
+            repro_ex.lambda1_set    = lambda1_set;    repro_ex.lambda1    = lambda1;
+            repro_ex.sieve_skip_set = sieve_skip_set; repro_ex.sieve_skip = cfg.sieve_skip;
+            repro_ex.no_smallsieve  = !cfg.small_sieve;
+            repro_ex.no_td_verify   = !cfg.td_verify;
+            repro_ex.stopfile       = cfg.stopfile;
+            autoparam_format_repro_cmd(argv[0], polypath, &plan,
+                                       cfg.relations, cfg.logpath,
+                                       cfg.cadofb, cuda_device, &repro_ex,
+                                       auto_repro_cmd, sizeof(auto_repro_cmd));
+        }
+
+        /* Resolve .job / .msieve.fb output paths for BOTH fresh and resumed
+         * runs. In --plan-only mode write explicit --write-job right away; for
+         * a real run defer all file writes until after ckpt_lock() and resume
+         * validation so lock contention or a refused resume leaves artifacts
+         * untouched. */
+        if (auto_write_job) {
+            if (snprintf(auto_job_buf, sizeof(auto_job_buf), "%s",
+                         auto_write_job) >= (int)sizeof(auto_job_buf)) {
+                fprintf(stderr, "bench --auto: --write-job path too long: %s\n",
+                        auto_write_job);
+                return 1;
+            }
+            if (auto_plan_only &&
+                autoparam_write_resolved_job(auto_job_buf, &POLY, &plan,
+                                             polypath, auto_repro_cmd) != 0)
+                return 1;
+        } else if (!auto_plan_only) {
+            if (snprintf(auto_job_buf, sizeof(auto_job_buf), "%s.auto.job",
+                         stem) >= (int)sizeof(auto_job_buf))
+                auto_job_buf[0] = '\0';
+        }
+        if (!auto_plan_only && POLY.ns[0]) {
+            if (snprintf(auto_fb_buf, sizeof(auto_fb_buf), "%s.msieve.fb",
+                         stem) >= (int)sizeof(auto_fb_buf))
+                auto_fb_buf[0] = '\0';
+        }
+
+        if (!resumed_plan) {
+            autoparam_print_plan(&plan, &gpu_info, polypath,
+                                 auto_plan_only ? NULL : cfg.relations,
+                                 auto_plan_only ? NULL : cfg.logpath,
+                                 auto_job_buf[0] ? auto_job_buf : NULL,
+                                 auto_fb_buf[0] ? auto_fb_buf : NULL,
+                                 auto_repro_cmd);
+
+            if (auto_plan_only) return 0;
+
+            if (plan.normscan.surveyed && plan.normscan.verdict == 2) {
+                const int need_limbs = bn_limbs_for_bits(plan.normscan.proj_max_bits);
+                fprintf(stderr,
+                        "bench --auto: refusing to start band -- exact norms projected"
+                        " at %.1f bits vs %d-bit build (BN_LIMBS=%d).\n",
+                        plan.normscan.proj_max_bits, BN_LIMBS * 32, BN_LIMBS);
+                if (need_limbs)
+                    fprintf(stderr,
+                            "  Rebuild with `make BN_LIMBS=%d`, or run the explicit"
+                            " --pipeline command above to override.\n", need_limbs);
+                else
+                    fprintf(stderr,
+                            "  No supported BN_LIMBS is wide enough for this geometry;"
+                            " lower --logI/--J or run explicit --pipeline flags to override.\n");
+                return 1;
+            }
+        }
+
+        /* Deferred until after ckpt_lock() below so a --restart invocation
+         * cannot overwrite or unlink a live siever's artifacts. */
+        auto_saved_pins = pins;
+        auto_saved_plan = plan;
+        auto_write_sidecar_after_lock = !resumed_plan;
+        auto_write_artifacts_after_lock = 1;
+
+        /* Apply resolved plan into the standard bench_main variables so the
+         * rest of startup, resume, factor-base build, runlog, and run_pipeline
+         * execute identically to an explicit CLI invocation. */
+        cfg.sq_side     = plan.sq_side;
+        rlim            = plan.rlim;      rlim_set = 1;
+        alim            = plan.alim;      alim_set = 1;
+        cfg.lpb0        = plan.lpbr;      lpb0_set = 1;
+        cfg.lpb         = plan.lpba;      lpb_set  = 1;
+        cfg.mfb0        = plan.mfbr;      mfb0_set = 1;
+        cfg.mfb         = plan.mfba;      mfb_set  = 1;
+        cfg.logI        = plan.logI;      logI_set = 1;
+        cfg.J           = plan.J;         J_set    = 1;
+        cfg.log_region  = plan.log_region; region_set = 1;
+        if (!cfg.qlist) {
+            cfg.qmin = plan.qmin;
+            cfg.qmax = plan.qmax;
+            qrange_set = 1;
+        }
+        if (plan.target_rels) cfg.target_rels = plan.target_rels;
     }
     if (cfg.cell_bits != 8 && cfg.cell_bits != 16) { usage(); return 1; }
     /* logI bounds FIRST: every default below shifts by it (bkthresh, the area
@@ -2393,7 +4261,7 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
 
     printf("=== cuda-sieve bucket-fill benchmark ===\n");
 
-    if (poly_load(polypath, &POLY) != 0) return 1;
+    if (!poly_loaded && poly_load(polypath, &POLY) != 0) return 1;
     printf("polynomial %s: algebraic degree %d, skew %.4g\n",
            polypath, POLY.deg, POLY.skew);
 
@@ -2497,141 +4365,10 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
      * Whether an assignment arrived at all is the first thing to check when a
      * host reports every task on one card, so it goes to stderr, which BOINC
      * uploads with the result -- stdout is discarded with the slot. */
-    {
-        const int boinc_device = bench_boinc_gpu_device();
-        if (boinc_device >= 0) {
-            if (cuda_device >= 0 && cuda_device != boinc_device)
-                fprintf(stderr,
-                        "BOINC: ignoring --device %d; the client assigned this"
-                        " task CUDA device %d\n", cuda_device, boinc_device);
-            cuda_device = boinc_device;
-            fprintf(stderr, "BOINC: client assigned CUDA device %d\n",
-                    cuda_device);
-        }
-#ifdef HAVE_BOINC
-        else if (cuda_device < 0) {
-            /* Distinguishes "the client assigned device 0" from "the client
-             * assigned nothing", which is what tells a project whether its app
-             * version's plan class actually declares an NVIDIA coprocessor.
-             * Without that declaration the client sets neither this field nor
-             * --device, and every task on the host lands on the same card no
-             * matter what the application does. */
-            fprintf(stderr,
-                    "BOINC: no usable GPU assignment in init_data.xml; using"
-                    " CUDA's default device\n");
-        }
-#endif
-    }
-
-    /* CUDA 12 and later initialise a device's primary context inside
-     * cudaSetDevice(), so a scheduling policy must be attached before that
-     * call -- and, with the assignment above, to a device that is not
-     * necessarily 0. cudaInitDevice() does exactly that for the selected
-     * device without accidentally creating a context on device 0. Older
-     * runtimes lack that API; there the legacy
-     * cudaSetDeviceFlags() ordering is safe only for CUDA's default device, so
-     * select first for a nonzero assignment and verify the effective flags. */
-    int ndev = 0;               /* CUDA devices visible to THIS process */
-    {
-        const int selected_device = cuda_device >= 0 ? cuda_device : 0;
-        cudaError_t err;
-
-        /* The client and this process can disagree about how many GPUs exist
-         * -- a card outside this build's gencode set, a driver/runtime
-         * mismatch, CUDA_VISIBLE_DEVICES in the environment. That surfaces
-         * downstream as a bare "invalid device ordinal", which does not say
-         * whether the ordinal or the enumeration is the wrong one, on a host
-         * whose only report is the uploaded stderr. Name both numbers here,
-         * once. This does not create a primary context on any device, so it is
-         * safe ahead of the flag/selection ordering below. */
-        err = cudaGetDeviceCount(&ndev);
-        if (err != cudaSuccess) {
-            fprintf(stderr, "bench: cannot enumerate CUDA devices: %s\n",
-                    cudaGetErrorString(err));
+    if (!cuda_inited) {
+        if (select_and_init_cuda_device(&cuda_device, blocking_sync, &ndev))
             return 1;
-        }
-        if (ndev < 1) {
-            fprintf(stderr, "bench: this process sees no CUDA device\n");
-            return 1;
-        }
-        if (selected_device >= ndev) {
-            fprintf(stderr,
-                    "bench: CUDA device %d requested, but this process sees"
-                    " only %d device%s (valid ordinals 0..%d).%s\n",
-                    selected_device, ndev, ndev == 1 ? "" : "s", ndev - 1,
-                    getenv("CUDA_VISIBLE_DEVICES")
-                        ? " CUDA_VISIBLE_DEVICES is set, which renumbers"
-                          " devices from 0."
-                        : "");
-            return 1;
-        }
-
-        if (blocking_sync) {
-#if CUDART_VERSION >= 12000
-            err = cudaInitDevice(selected_device,
-                                 cudaDeviceScheduleBlockingSync,
-                                 cudaInitDeviceFlagsAreValid);
-            if (err != cudaSuccess) {
-                fprintf(stderr,
-                        "bench: cannot initialise CUDA device %d with blocking"
-                        " synchronization: %s\n",
-                        selected_device, cudaGetErrorString(err));
-                return 1;
-            }
-#else
-            if (selected_device == 0) {
-                err = cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync);
-                if (err != cudaSuccess) {
-                    fprintf(stderr,
-                            "bench: cannot configure CUDA device 0 for blocking"
-                            " synchronization: %s\n",
-                            cudaGetErrorString(err));
-                    return 1;
-                }
-            }
-#endif
-        }
-
-        if (cuda_device >= 0 || blocking_sync) {
-            err = cudaSetDevice(selected_device);
-            if (err != cudaSuccess) {
-                fprintf(stderr, "bench: cannot select CUDA device %d: %s\n",
-                        selected_device, cudaGetErrorString(err));
-                return 1;
-            }
-        }
-
-#if CUDART_VERSION < 12000
-        if (blocking_sync && selected_device != 0) {
-            err = cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync);
-            if (err != cudaSuccess) {
-                fprintf(stderr,
-                        "bench: cannot configure CUDA device %d for blocking"
-                        " synchronization: %s\n",
-                        selected_device, cudaGetErrorString(err));
-                return 1;
-            }
-        }
-#endif
-        if (blocking_sync) {
-            unsigned int flags = 0;
-            err = cudaGetDeviceFlags(&flags);
-            if (err != cudaSuccess) {
-                fprintf(stderr,
-                        "bench: cannot verify CUDA scheduling flags for device"
-                        " %d: %s\n",
-                        selected_device, cudaGetErrorString(err));
-                return 1;
-            }
-            if ((flags & cudaDeviceScheduleMask) !=
-                cudaDeviceScheduleBlockingSync) {
-                fprintf(stderr,
-                        "bench: CUDA device %d did not retain blocking"
-                        " synchronization flags (effective flags 0x%x)\n",
-                        selected_device, flags);
-                return 1;
-            }
-        }
+        cuda_inited = 1;
     }
 
     /* Grid width is 6 resident blocks per SM, so it MUST come from the device.
@@ -2825,9 +4562,11 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
          * already reading and CALLING those pointers. The header below now
          * reports `nvml_bound` rather than re-binding, so the bind stays
          * single-threaded as it has always assumed it is. */
-        if (watchdog_s > 0 || cfg.logpath)
+        if (!nvml_attempted && (watchdog_s > 0 || cfg.logpath)) {
             nvml_bound = runlog_gpu_bind(dev_pci) == 0;
-        if (watchdog_s > 0 &&
+            nvml_attempted = 1;
+        }
+        if (!wd_started && watchdog_s > 0 &&
             wd_start(watchdog_s, watchdog_kill_s, watchdog_log) == 0) {
             /* On EVERY exit, not just the one at the end of the band. There
              * are some seventy error returns below this point, plus
@@ -2835,8 +4574,9 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
              * exit() -- which tears down stdio and runs atexit handlers while
              * a live watchdog thread may be mid-report. */
             atexit(wd_stop);
-            wd_phase("setup");
+            wd_started = 1;
         }
+        if (wd_started) wd_phase("setup");
 #ifdef HAVE_BOINC
         /* The one line that answers "did this task actually run on the card the
          * client gave it?". The grid: line below carries the same ordinal, but
@@ -2987,42 +4727,11 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
         uint32_t nq = 0, capq = 0;
         int prc;
         int fb1_generated = 0;
-        /* Options that belong to the measurement harness only. The pipeline
-         * runs ONE configuration -- the one every gate was closed against:
-         * single-level atomic fill, 4 B records, 16-bit cells, guarded
-         * quadratic log-norm interpolation (or --norm horner), both stages, no
-         * repetitions, side 1 then side 0. Taking
-         * a flag that changes none of that and running anyway is how a run gets
-         * quoted as something it was not, so it is an error rather than a
-         * silent no-op. */
-        static const char *harness_only[] = {
-            /* --fill-streams reaches k_fill_atomic in run_bench ONLY. The
-             * pipeline never reads it, so `--pipeline --fill-streams 4` used
-             * to print the concurrency banner above and then sieve with one
-             * stream -- a log that proves a configuration the run did not
-             * have, which is the exact defect this list exists to prevent. */
-            "--fill-streams",
-            "--record-bytes", "--mode", "--cells", "--apply-mode",
-            "--stage", "--reps", "--verify", "--verify-only", "--side", "--dump", "--probe",
-            "--survbits", "--other-bits", "--emit", "--emit-cof", "--td",
-            "--ab-resieve", "--resieve-sweep", NULL
-        };
-        int nbad = 0;
-        for (int i = 1; i < argc; i++)
-            for (int k = 0; harness_only[k]; k++)
-                if (!strcmp(argv[i], harness_only[k])) {
-                    fprintf(stderr, "bench --pipeline: %s applies to the"
-                            " benchmark harness, not the pipeline\n", argv[i]);
-                    nbad++;
-                }
-        if (nbad) {
-            fprintf(stderr, "  drop --pipeline to use them, or drop them.\n");
-            return 2;
-        }
-        if (cfg.norm_mode == NORM_CONST) {
-            fprintf(stderr, "bench --pipeline: --norm const applies to the"
-                    " benchmark harness, not the pipeline (use horner or interp)\n");
-            return 2;
+        /* Options that belong to the measurement harness only. Shared with
+         * --auto above so both paths refuse the exact same set. */
+        {
+            const int hrc = reject_harness_only_flags(argc, argv, &cfg, "--pipeline");
+            if (hrc) return hrc;
         }
         /* The pipeline uses the FULL factor base up to each side's lim; the
          * special-q stream is separate and may continue beyond that lim.
@@ -3232,6 +4941,7 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
                         return 1;
                     }
                 }
+                autoparam_sidecar_remove(cfg.relations);
                 part_exists = 0;
             } else if (part_exists) {
                 const int r = ckpt_read(cfg.relations, &ck);
@@ -3472,6 +5182,32 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
         }
 resume_artifacts_ready:
 #undef BOINC_RECOVER_OR_RETURN
+
+        if (auto_write_sidecar_after_lock && cfg.relations) {
+            if (autoparam_sidecar_write(cfg.relations, &POLY, &auto_saved_pins,
+                                        &auto_saved_plan) != 0) {
+                fprintf(stderr, "bench --auto: failed to write resume plan sidecar\n");
+                return 1;
+            }
+        }
+        if (auto_write_artifacts_after_lock) {
+            if (auto_job_buf[0]) {
+                if (autoparam_write_resolved_job(auto_job_buf, &POLY,
+                                                 &auto_saved_plan, polypath,
+                                                 auto_repro_cmd) != 0) {
+                    if (auto_write_job) return 1;
+                    fprintf(stderr, "bench --auto: warning: failed to write %s\n",
+                            auto_job_buf);
+                }
+            }
+            if (auto_fb_buf[0]) {
+                if (autoparam_write_msieve_fb(auto_fb_buf, &POLY,
+                                              &auto_saved_plan) != 0) {
+                    fprintf(stderr, "bench --auto: warning: failed to write %s\n",
+                            auto_fb_buf);
+                }
+            }
+        }
 
         /* --qlist is read HERE, before the factor base, for two reasons. It
          * needs nothing from the base, so a missing or malformed list should
@@ -4111,6 +5847,8 @@ resume_artifacts_ready:
             prc = BENCH_EXIT_DEGRADED;
             break;
         default:                    /* 0 = finished, negative = failed */
+            if (prc == PIPE_RC_OK && auto_mode && cfg.relations)
+                autoparam_sidecar_remove(cfg.relations);
             break;
         }
         return prc;

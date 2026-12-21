@@ -99,10 +99,31 @@ halves (8.99 MB to 4.02 MB), and `ptxas` has roughly half as much to do. Its
 relations are byte-identical to a full build's on any job both can run, so it
 is a shippable variant rather than a debug one.
 
-For a real job, the complete algebraic factor base is generated in-process
-on the assigned GPU when `--fb1` is omitted.  Rare prime-power, ramified and
-projective branches are completed by the same exact CPU Hensel code used by
-`fbgen`:
+For a real job, the minimal fire-and-forget entry point is `--auto`, which
+analyses the polynomial (GNFS or SNFS), respects any bounds already present in
+a `.job` file (or picks fresh `cuda-sieve` bounds from a bare `.poly` or with
+`--reselect`), runs a brief live GPU calibration (~25 s default) to verify
+VRAM and choose `logI`, `qmin`, and `--target-rels`, writes default outputs
+(`<stem>.dat`, `<stem>.runlog`, `<stem>.auto.job`, `<stem>.msieve.fb`), and
+sieves to target:
+
+```sh
+./bench/bench --auto JOB.job
+```
+
+Useful `--auto` modifiers: `--plan-only` (`--dry-run`) prints the selected
+parameters, projections, and an equivalent explicit `bench` command without
+sieving; `--no-probe` skips GPU calibration (so `--plan-only --no-probe` runs
+CPU-only); `--reselect` ignores `rlim`/`alim`/`lpb`/`mfb`/`lss` in a `.job`
+file; `--write-job PATH` writes the resolved `.job` file; and
+`--probe-seconds S` adjusts the calibration budget. Any explicit `bench` flag
+(`--logI`, `--qrange`, `--target-rels`, `--relations`, `--sq-side`, etc.)
+overrides the corresponding automatic choice.
+
+For manual control, the complete algebraic factor base is still generated
+in-process on the assigned GPU when `--fb1` is omitted.  Rare prime-power,
+ramified and projective branches are completed by the same exact CPU Hensel
+code used by `fbgen`:
 
 ```sh
 ./bench/bench --pipeline --cofactor --poly JOB.job \

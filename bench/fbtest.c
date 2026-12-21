@@ -525,6 +525,8 @@ static int verify_poly_parser_strict(void)
         "Y0: 0\n"
         "Y1: 1\n"
         "rlim: 100\n"
+        "lss: 1\n"
+        "type: snfs\n"
         "rlambda: 2.5 # comment\n";
     static const char *bad[] = {
         "c0:-1\nc1:2\nY0:0\nY1:1\n",                    /* no skew */
@@ -574,7 +576,9 @@ static int verify_poly_parser_strict(void)
     size_t i, off;
 
     if (!poly_parse_case(good, 1, &P) || P.deg != 1 || P.skew != 1.5 ||
-        P.rlim != 100u || P.rlambda != 2.5 || strcmp(P.cs[1], "2"))
+        P.rlim != 100u || P.rlambda != 2.5 || strcmp(P.cs[1], "2") ||
+        strcmp(P.ns, "12345678901234567890") || strcmp(P.skews, "1.5") ||
+        !P.has_lss || P.lss != 1 || P.type_hint != 1)
         return 0;
     for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
         if (!poly_parse_case(bad[i], 0, NULL)) return 0;
@@ -584,6 +588,18 @@ static int verify_poly_parser_strict(void)
         if (!poly_parse_case(good_deg1[i], 1, &P) || P.deg != 1 ||
             strcmp(P.cs[1], "2"))
             return 0;
+
+    /* Malformed n:, lss:, and type: warn and clear rather than rejecting
+     * legacy job files that loaded before those metadata fields were read. */
+    if (!poly_parse_case("n:-5\nskew:1\nc0:-1\nc1:2\nY0:0\nY1:1\n", 1, &P) ||
+        P.deg != 1 || P.ns[0] != '\0')
+        return 0;
+    if (!poly_parse_case("skew:1\nc0:-1\nc1:2\nY0:0\nY1:1\nlss:2\n", 1, &P) ||
+        P.deg != 1 || P.has_lss != 0 || P.lss != 0)
+        return 0;
+    if (!poly_parse_case("skew:1\nc0:-1\nc1:2\nY0:0\nY1:1\ntype:snf\n", 1, &P) ||
+        P.deg != 1 || P.type_hint != 0)
+        return 0;
 
     off = (size_t)snprintf(long_coeff, sizeof(long_coeff),
                            "skew:1\nc0:-1\nc1:");
