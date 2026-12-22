@@ -328,6 +328,14 @@ int poly_has_root_mod2(const poly_t *P);
 int rfb_build(const poly_t *P, uint32_t lim, int maxbits, double scale, fb_t *fb);
 
 int poly_load(const char *path, poly_t *P);
+/* 0: the file's two polynomials share a root mod n:, or it carries no n: to
+ * check. -1: they do NOT -- a wrong n:, or polynomials from different jobs.
+ * -2: n: is 10 or less, so there is nothing to reduce against. -3: Y0, Y1 or a
+ * coefficient did not parse. -4: n: is wider than the check carries. -5: the
+ * degree is outside [1, BENCH_NCOEFF). ONLY -1 means the file is wrong, and it
+ * is the only code poly_load refuses on: -2 and -4 are "unable to check" and
+ * are treated like a malformed n:. Exposed for the gates. */
+int poly_check_n(const poly_t *P);
 
 /* Everything the apply kernel needs to compute log2|F(a,b)| in fp32.
  * See poly.c for why the homogeneous normalisation is mandatory. */

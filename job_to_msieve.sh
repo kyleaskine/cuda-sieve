@@ -26,28 +26,75 @@ out_dir=$(cd "$out_dir" && pwd)
 
 # Read one key/value pair from the GGNFS job format. Values are kept as
 # strings so that the large decimal N is not rounded by shell arithmetic.
+# Matches "key: value" AND "key:value" -- poly.c's parser accepts both (fbtest's
+# own good cases use "c0:-1"), and the old pattern, which compared $1 to
+# "key:", matched only the spaced form. A file written as "c3:18" then had
+# read_key fail, the caller substituted 0, and msieve.fb silently described a
+# DIFFERENT POLYNOMIAL than the job: every relation still verifies against the
+# siever's own polynomial, and nothing notices until the linear algebra yields
+# only trivial dependencies. Exit 1 means the key is absent (a coefficient may
+# legitimately be), exit 2 that the line is there but carries no value, which
+# is always an error.
 read_key() {
     local key=$1
     awk -v wanted="$key" '
-        $1 == wanted ":" { print $2; found = 1; exit }
+        {
+            line = $0
+            sub(/\r$/, "", line)   # CRLF job files are normal -- oracle/AS276.job is one
+            sub(/#.*/, "", line)
+            if (match(line, /^[ \t]*[A-Za-z_][A-Za-z_0-9]*[ \t]*:/)) {
+                k = substr(line, RSTART, RLENGTH)
+                sub(/[ \t]*:$/, "", k)
+                sub(/^[ \t]*/, "", k)
+                if (k == wanted) {
+                    v = substr(line, RSTART + RLENGTH)
+                    sub(/^[ \t]+/, "", v)
+                    sub(/[ \t]+$/, "", v)
+                    if (v == "") exit 2
+                    print v
+                    found = 1
+                    exit
+                }
+            }
+        }
         END { if (!found) exit 1 }
     ' "$job"
+}
+
+# read_key, but an empty value is fatal rather than "absent".
+read_key_strict() {
+    local key=$1 out rc
+    out=$(read_key "$key"); rc=$?
+    if [[ $rc -eq 2 ]]; then
+        echo "error: '$key:' in $job_file has no value" >&2
+        exit 1
+    fi
+    printf '%s' "$out"
+    return $rc
 }
 
 required=(n skew Y0 Y1 rlim alim lpbr lpba)
 declare -A value
 for key in "${required[@]}"; do
-    value[$key]=$(read_key "$key") || {
+    value[$key]=$(read_key_strict "$key") || {
         echo "error: missing '$key:' in $job_file" >&2
         exit 1
     }
 done
 
 degree=$(awk '
-    $1 ~ /^c[0-9]+:$/ {
-        coeff_index = substr($1, 2, length($1) - 2) + 0
-        if (!found || coeff_index > degree) degree = coeff_index
-        found = 1
+    {
+        line = $0
+        sub(/\r$/, "", line)
+        sub(/#.*/, "", line)
+        if (match(line, /^[ \t]*c[0-9]+[ \t]*:/)) {
+            k = substr(line, RSTART, RLENGTH)
+            sub(/[ \t]*:$/, "", k)
+            sub(/^[ \t]*c/, "", k)
+            coeff_index = k + 0
+            if (!found || coeff_index > degree) degree = coeff_index
+            found = 1
+        }
     }
     END { if (found) print degree; else exit 1 }
 ' "$job") || {
@@ -57,6 +104,59 @@ degree=$(awk '
 
 is_nonnegative_integer() {
     [[ $1 =~ ^[0-9]+$ ]]
+}
+
+# msieve's square-root phase (-nc3) stops with "cannot handle negative leading
+# algebraic polynomial coefficient" (gnfs/sqrt/sqrt.c) AND EXITS 0, so the only
+# sign of it is that no dependency ever yields a factor -- a job can sieve to
+# completion, filter, solve the matrix, and then end with "sieve more" for a
+# reason more relations cannot fix.
+#
+# -F has the same roots modulo every prime, the same number field and the same
+# smooth values (only the sign of F(a, b) changes), so when the leading
+# coefficient is negative every A0..Ad is written with the opposite sign and
+# R0/R1 are left alone. The job file, the relations, filtering and the
+# dependencies are unaffected and valid for either sign. An msieve.fb written
+# earlier with the negative sign is repaired by negating its A lines by hand
+# and rerunning -nc3 on the existing dependencies.
+#
+# Negation is done on the decimal string: coefficients run past 64 bits, so
+# shell arithmetic would silently wrap them.
+# A leading '+' is legal (poly.c's parser accepts one), so it must be dropped
+# rather than carried: "+10" negated by prepending '-' would emit "A0 -+10",
+# which msieve cannot read. Zero negates to zero in every spelling.
+negate_decimal() {
+    local v=$1 sign= digits=$1
+    case $v in
+        -*) sign=-; digits=${v#-} ;;
+        +*) sign=+; digits=${v#+} ;;
+    esac
+    if [[ -z $digits || $digits =~ ^0+$ ]]; then
+        printf '0'
+    elif [[ $sign == - ]]; then
+        printf '%s' "$digits"
+    else
+        printf -- '-%s' "$digits"
+    fi
+}
+
+# The sign of the polynomial is decided by its highest NONZERO coefficient, not
+# the highest index that happens to appear. A job padded with an explicit
+# "c6: 0" above a negative c5 would otherwise be written unnegated -- which is
+# precisely the failure this script exists to prevent -- and poly.c sets
+# P->deg to the highest nonzero coefficient, so the two writers would disagree
+# on the same file.
+leading_nonzero_index() {
+    local i
+    for ((i = degree; i >= 0; --i)); do
+        local c=${coeff[i]}
+        c=${c#-}; c=${c#+}
+        if [[ -n $c && ! $c =~ ^0+$ ]]; then
+            printf '%s' "$i"
+            return 0
+        fi
+    done
+    return 1
 }
 
 for key in rlim alim lpbr lpba; do
@@ -88,6 +188,28 @@ pow2() {
     '
 }
 
+# Read the coefficients once: the leading one decides the sign of all of them.
+declare -a coeff
+for ((i = 0; i <= degree; ++i)); do
+    # Sparse jobs are valid: an OMITTED coefficient is zero. A coefficient that
+    # is present but unreadable is not -- read_key_strict exits on it rather
+    # than letting it become a silent 0 in a polynomial that then differs from
+    # the job's.
+    coeff[i]=$(read_key_strict "c$i") || coeff[i]=0
+done
+lead_idx=$(leading_nonzero_index) || {
+    echo "error: every polynomial coefficient in $job_file is zero" >&2
+    exit 1
+}
+negate_alg=0
+if [[ ${coeff[lead_idx]} == -* ]]; then
+    negate_alg=1
+    echo "note: c$lead_idx (the highest nonzero coefficient) is negative, so" >&2
+    echo "      msieve.fb's A0..A$degree are written negated (msieve -nc3" >&2
+    echo "      refuses a negative leading algebraic coefficient); same number" >&2
+    echo "      field, relations unaffected." >&2
+fi
+
 sr_lpmax=$(pow2 "${value[lpbr]}")
 sa_lpmax=$(pow2 "${value[lpba]}")
 fb_tmp=$(mktemp "$out_dir/.msieve.fb.XXXXXX")
@@ -101,9 +223,11 @@ trap cleanup EXIT
     printf 'R0 %s\n' "${value[Y0]}"
     printf 'R1 %s\n' "${value[Y1]}"
     for ((i = 0; i <= degree; ++i)); do
-        # Sparse jobs are valid: an omitted coefficient is zero.
-        coefficient=$(read_key "c$i" 2>/dev/null || printf '0')
-        printf 'A%s %s\n' "$i" "$coefficient"
+        if ((negate_alg)); then
+            printf 'A%s %s\n' "$i" "$(negate_decimal "${coeff[i]}")"
+        else
+            printf 'A%s %s\n' "$i" "${coeff[i]}"
+        fi
     done
     printf 'FRMAX %s\n' "${value[rlim]}"
     printf 'FAMAX %s\n' "${value[alim]}"

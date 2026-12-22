@@ -20,7 +20,17 @@
 #include <string.h>
 #include <math.h>
 
-#define MAXLIMB 8
+/* 20 limbs = 640 bits, matching fbgen.c's BIG_LIMBS, because the two parse the
+ * SAME Y0/Y1 out of the same job file and disagreeing on the cap means one of
+ * them refuses a job the other accepts. The old 8 (256 bits) was already short
+ * of what poly_t carries: the large-base SNFS forms go well past 256 bits --
+ * 15^97's Y0 alone is 361 bits. The 640 is headroom, not a reachable limit:
+ * poly_t's y0s/y1s are BN_DEC_MAX (122) bytes, so parse_exact_integer refuses
+ * anything over 121 digits -- about 401 bits -- long before rfb_build sees it.
+ * Nothing is paid for the headroom: bigint_t is a host stack struct (88 bytes
+ * now, 48 more than before), big_mod iterates the ACTUAL limb count B->n
+ * rather than MAXLIMB, and a 256-bit Y0 still parses to n == 8. */
+#define MAXLIMB 20
 
 typedef struct { uint32_t l[MAXLIMB]; int n, neg; } bigint_t;
 

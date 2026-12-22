@@ -372,6 +372,157 @@ static int token_eq_ci(const char *s, size_t n, const char *lit)
     return i == n && lit[i] == '\0';
 }
 
+/* ---- n is a common root of both polynomials ---------------------------- *
+ *
+ * The two polynomials of an NFS job share a root m modulo n: G(m) = Y1*m + Y0
+ * = 0 and f(m) = 0. A file that pairs ONE job's algebraic polynomial with
+ * ANOTHER's rational one, or that carries the wrong n, sieves happily and
+ * every relation verifies -- against polynomials that cannot factor n.
+ * Nothing downstream notices until the linear algebra has produced only
+ * trivial dependencies, days of sieving later. That happened in production on
+ * NFS@Home, which is why this is checked on load rather than trusted.
+ *
+ * With m = -Y0/Y1, f(m) == 0 (mod n) is the homogeneous
+ *
+ *     F(-Y0, Y1) = sum_i c_i (-Y0)^i Y1^(d-i) == 0  (mod n),
+ *
+ * which needs no division and so no inverse of Y1. Plain schoolbook
+ * arithmetic on 32-bit limbs, run once per load: speed is irrelevant here and
+ * the only operations needed are add, subtract, compare and multiply mod n.
+ *
+ * From Greg's fork (gchilders), fe69c2e. */
+#define PB_LIMBS 140   /* 4480 bits; poly_t::ns caps n at 1023 digits (~3400) */
+typedef struct { uint32_t v[PB_LIMBS]; } pbig_t;
+
+static int pb_cmp(const pbig_t *a, const pbig_t *b)
+{
+    int i;
+    for (i = PB_LIMBS - 1; i >= 0; i--)
+        if (a->v[i] != b->v[i]) return a->v[i] < b->v[i] ? -1 : 1;
+    return 0;
+}
+
+static void pb_sub(pbig_t *a, const pbig_t *b)          /* a -= b; needs a >= b */
+{
+    uint64_t borrow = 0;
+    int i;
+    for (i = 0; i < PB_LIMBS; i++) {
+        const uint64_t d = (uint64_t)a->v[i] - b->v[i] - borrow;
+        a->v[i] = (uint32_t)d;
+        borrow = (d >> 63) & 1u;
+    }
+}
+
+/* a = (a + b) mod n, for a, b < n. n leaves the top limb free (pb_from_dec
+ * with a NULL modulus refuses an n that does not), so a + b cannot carry out. */
+static void pb_addmod(pbig_t *a, const pbig_t *b, const pbig_t *n)
+{
+    uint64_t carry = 0;
+    int i;
+    for (i = 0; i < PB_LIMBS; i++) {
+        const uint64_t t = (uint64_t)a->v[i] + b->v[i] + carry;
+        a->v[i] = (uint32_t)t;
+        carry = t >> 32;
+    }
+    if (pb_cmp(a, n) >= 0) pb_sub(a, n);
+}
+
+static void pb_mulmod(pbig_t *r, const pbig_t *a, const pbig_t *b,
+                      const pbig_t *n)
+{
+    pbig_t acc;
+    int i, bit;
+    memset(&acc, 0, sizeof acc);
+    for (i = PB_LIMBS - 1; i >= 0; i--)
+        for (bit = 31; bit >= 0; bit--) {
+            pbig_t d = acc;
+            pb_addmod(&acc, &d, n);                        /* acc *= 2 */
+            if ((b->v[i] >> bit) & 1u) pb_addmod(&acc, a, n);
+        }
+    *r = acc;
+}
+
+/* The decimal string s (optionally signed) reduced mod n. n == NULL reads it
+ * exactly instead, failing if it does not leave the top limb free. */
+static int pb_from_dec(pbig_t *x, const char *s, const pbig_t *n)
+{
+    int neg = 0;
+    memset(x, 0, sizeof *x);
+    if (!s) return 0;
+    if (*s == '+' || *s == '-') neg = (*s++ == '-');
+    for (; *s; s++) {
+        const uint32_t dig = (uint32_t)(*s - '0');
+        if (dig > 9u) return -1;
+        if (n) {
+            pbig_t x2, x8, dv;
+            x2 = *x; pb_addmod(&x2, x, n);             /* 2x  */
+            x8 = x2; pb_addmod(&x8, &x2, n);           /* 4x  */
+            { pbig_t t = x8; pb_addmod(&x8, &t, n); }  /* 8x  */
+            *x = x8; pb_addmod(x, &x2, n);             /* 10x */
+            memset(&dv, 0, sizeof dv);
+            dv.v[0] = dig;
+            if (pb_cmp(&dv, n) >= 0) pb_sub(&dv, n);   /* n > 10 is checked */
+            pb_addmod(x, &dv, n);
+        } else {
+            uint64_t carry = dig;
+            int i;
+            for (i = 0; i < PB_LIMBS; i++) {
+                const uint64_t t = (uint64_t)x->v[i] * 10u + carry;
+                x->v[i] = (uint32_t)t;
+                carry = t >> 32;
+            }
+            if (carry || x->v[PB_LIMBS - 1]) return -1;
+        }
+    }
+    if (neg && n) {
+        pbig_t z;
+        memset(&z, 0, sizeof z);
+        if (pb_cmp(x, &z)) { pbig_t t = *n; pb_sub(&t, x); *x = t; }
+    }
+    return 0;
+}
+
+/* 0: the polynomials share a root mod n, or there is no n to check against.
+ * -1: they do NOT -- the file is wrong and must be refused.
+ * -2: n is 10 or less, so there is nothing to reduce against (the digit step
+ *     below needs n > 9).
+ * -3: a coefficient, Y0 or Y1 did not parse as a decimal integer.
+ * -4: n is wider than PB_LIMBS carries, so it cannot be checked.
+ * -5: the degree is outside [1, BENCH_NCOEFF).
+ * ONLY -1 means the polynomials are wrong. -2 and -4 mean "unable to check",
+ * which poly_load treats like a malformed n:: warn and carry on. */
+int poly_check_n(const poly_t *P)
+{
+    pbig_t n, a, b, acc, bp, c, t, ten, z;
+    int i;
+    if (!P || !P->ns[0]) return 0;
+    if (P->deg < 1 || P->deg >= BENCH_NCOEFF) return -5;
+    if (pb_from_dec(&n, P->ns, NULL)) return -4;
+    memset(&ten, 0, sizeof ten);
+    ten.v[0] = 10;
+    if (pb_cmp(&n, &ten) <= 0) return -2;
+
+    if (pb_from_dec(&t, P->y0s, &n)) return -3;       /* Y0 mod n      */
+    memset(&a, 0, sizeof a);
+    if (pb_cmp(&t, &a)) { a = n; pb_sub(&a, &t); }    /* a = -Y0 mod n */
+    if (pb_from_dec(&b, P->y1s, &n)) return -3;       /* b = Y1 mod n  */
+
+    /* Horner on the homogeneous form: acc starts at c_d and each step
+     * multiplies by (-Y0) while bp tracks the matching power of Y1. */
+    if (pb_from_dec(&acc, P->cs[P->deg], &n)) return -3;
+    memset(&bp, 0, sizeof bp);
+    bp.v[0] = 1;
+    for (i = P->deg - 1; i >= 0; i--) {
+        pb_mulmod(&t, &bp, &b, &n);  bp = t;          /* Y1^(d-i)         */
+        pb_mulmod(&t, &acc, &a, &n); acc = t;         /* acc * (-Y0)      */
+        if (pb_from_dec(&c, P->cs[i], &n)) return -3; /* "" (absent) is 0 */
+        pb_mulmod(&t, &c, &bp, &n);
+        pb_addmod(&acc, &t, &n);
+    }
+    memset(&z, 0, sizeof z);
+    return pb_cmp(&acc, &z) ? -1 : 0;
+}
+
 int poly_load(const char *path, poly_t *P)
 {
     FILE *f = NULL;
@@ -633,6 +784,42 @@ bad_u32:
     if (P->deg < 1) {
         poly_diag(path, 0, "algebraic polynomial must have degree at least 1");
         goto done;
+    }
+    {
+        /* Refuse a mismatched pair BEFORE anything is generated or sieved.
+         * A malformed or absent n: stays non-fatal, as it has been (the
+         * warning above says msieve.fb output is skipped), because legacy
+         * files loaded before n: was captured at all; but an n: that parsed
+         * and does NOT admit a common root means the file pairs polynomials
+         * from different jobs or carries the wrong n, and every relation it
+         * produces would be worthless. See poly_check_n above. */
+        const int nr = poly_check_n(P);
+        /* "Cannot check" is NOT "wrong". An n: too small or too wide to
+         * reduce against is treated exactly like the malformed n: above --
+         * warn, clear it so msieve.fb output is skipped, and LOAD THE FILE --
+         * because a job that loaded before this check existed must keep
+         * loading. Only a well-formed n: that contradicts the polynomials is
+         * fatal. */
+        if (nr == -2 || nr == -4) {
+            poly_diag(path, 0, "%s", nr == -2
+                      ? "warning: n is 10 or less, so the common-root check was"
+                        " skipped (msieve.fb output will be skipped)"
+                      : "warning: n is wider than this build can check, so the"
+                        " common-root check was skipped (msieve.fb output will"
+                        " be skipped)");
+            P->ns[0] = '\0';
+        } else if (nr == -3 || nr == -5) {
+            poly_diag(path, 0, "n: is present but the polynomial could not be"
+                               " read back for the common-root check (Y0, Y1,"
+                               " a coefficient, or the degree)");
+            goto done;
+        } else if (nr) {
+            poly_diag(path, 0, "the two polynomials have no common root mod n:"
+                               " F(-Y0, Y1) is not 0 mod n. The file pairs"
+                               " polynomials from different jobs, or carries"
+                               " the wrong n");
+            goto done;
+        }
     }
     if (fclose(f)) {
         f = NULL;

@@ -2832,7 +2832,26 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
                                     BENCH_BLOCKS_MAX,
                                     &cfg.slab_fill_blocks)) return 1;
         }
-        else if (!strcmp(argv[i], "--td-ahead")) { cfg.td_ahead = 1; }
+        else parsed = 0;
+
+        /* CHAIN BREAK 1 of 3.  MSVC counts an else-if chain toward its C1061
+         * block-nesting limit, and it counts more than one block per link: a
+         * chain of 89 links was refused outright -- "blocks nested too
+         * deeply", a FATAL error, not a warning -- at about link 80, while
+         * GCC, clang and nvcc on Linux take the whole chain without comment.
+         * This chain had reached 81 links, past the length that failed, so
+         * it is split here at the --slab-fill-blocks / --td-ahead group
+         * boundary.  Each chain ends in `else parsed = 0` so that the arm
+         * which matched leaves the iteration at the `continue` below it.
+         *
+         * WHEN A CHAIN PASSES ABOUT 60 LINKS, BREAK IT AGAIN rather than
+         * letting it grow: the Windows build is the only thing that enforces
+         * this, and it is the build least often run.  Current lengths are in
+         * the comment on the last break. */
+        if (parsed) continue;
+        parsed = 1;
+
+        if (!strcmp(argv[i], "--td-ahead")) { cfg.td_ahead = 1; }
         else if (!strcmp(argv[i], "--no-td-ahead")) { cfg.td_ahead = 0; }
         else if (!strcmp(argv[i], "--fill-gate-shift") && i + 1 < argc) {
             if (parse_int_range_arg("--fill-gate-shift", argv[++i], 0, 5,
@@ -2972,9 +2991,8 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
         else if (!strcmp(argv[i], "--pipeline")) cfg.pipeline = 1;
         else parsed = 0;
 
-        /* MSVC counts a long else-if chain toward its C1061 block-nesting
-         * limit.  Keep the option parser in two independent chains so the
-         * native Windows build has ample nesting headroom. */
+        /* CHAIN BREAK 2 of 3; the first break above says why, and what to do
+         * when a chain grows. */
         if (parsed) continue;
         parsed = 1;
 
@@ -3219,9 +3237,15 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
         }
         else parsed = 0;
 
+        /* CHAIN BREAK 3 of 3.  Chain lengths, in links, after this break:
+         * 37, 44, 49, 6, covering 143 distinct option names -- more names than
+         * arms, since some arms accept two spellings.  Recount the names with
+         *   grep -o '"--[a-z0-9-]*"' over this loop | sort -u | wc -l
+         * rather than trusting a figure here.  The first break above says why,
+         * and when to break again. */
         if (parsed) continue;
 
-        /* Third independent chain for --auto options (keeps MSVC nesting shallow). */
+        /* Fourth independent chain, for the --auto options. */
         if (!strcmp(argv[i], "--auto")) {
             auto_mode = 1;
             if (i + 1 < argc && argv[i + 1][0] != '-' && !polypath_set) {
@@ -5206,6 +5230,17 @@ resume_artifacts_ready:
                     fprintf(stderr, "bench --auto: warning: failed to write %s\n",
                             auto_fb_buf);
                 }
+                /* Say it, because the .fb's A lines then disagree with the
+                 * .job's cN lines on sign and that looks like a bug. msieve's
+                 * -nc3 refuses a negative leading algebraic coefficient and
+                 * exits 0, so the .fb carries -F; see neg_dec() in
+                 * autoparam.c. Both describe the same number field. */
+                else if (POLY.deg >= 0 && POLY.deg < BENCH_NCOEFF &&
+                         POLY.cs[POLY.deg][0] == '-')
+                    printf("bench --auto: %s: leading algebraic coefficient is "
+                           "negative, so A0..A%d are written negated (msieve "
+                           "-nc3 refuses the negative sign; same number field, "
+                           "relations unaffected)\n", auto_fb_buf, POLY.deg);
             }
         }
 

@@ -102,7 +102,10 @@ static void test_snfs_and_precedence(const char *dir)
      * capped at 96 on 34-bit lpb. */
     snprintf(p_snfs301, sizeof(p_snfs301), "%s/snfs301.poly", dir);
     check(write_text(p_snfs301,
-        "n: 10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000179999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999990\n"
+        /* The REAL SNFS-301 modulus (10^300 + 18*10^150 - 10), not a
+         * shortened stand-in: poly_load now checks F(-Y0, Y1) == 0 mod n
+         * and the old value did not satisfy it with c6/c3/c0 and Y0. */
+        "n: 1000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000017999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999990\n"
         "skew: 1.4678\n"
         "c6: 1\nc3: 18\nc0: -10\n"
         "Y1: 1\nY0: -100000000000000000000000000000000000000000000000000\n") == 0,
@@ -337,6 +340,130 @@ static void test_helpers_and_roundtrips(const char *dir)
               strstr(buf, "FRMAX 16700000\n") != NULL &&
               strstr(buf, "FAMAX 33500000\n") != NULL,
               "msieve.fb contains exact N, FRMAX, FAMAX, SRLPMAX, SALPMAX");
+    }
+
+    /* A negative leading algebraic coefficient is written as -F: msieve's
+     * -nc3 refuses the negative sign and exits 0, so the job would sieve to
+     * completion and then find no factor. Every A line flips, R0/R1 do not,
+     * an absent coefficient stays "0", and coefficients past 64 bits survive
+     * because the negation is done on the decimal string. */
+    {
+        poly_t PN = P;
+        FILE *f;
+        char buf[4096], a_lead[32];
+        size_t n;
+        int i, flipped = 1;
+        char orig[BENCH_NCOEFF][BN_DEC_MAX];
+
+        for (i = 0; i <= PN.deg; i++)
+            snprintf(orig[i], sizeof(orig[i]), "%s",
+                     PN.cs[i][0] ? PN.cs[i] : "0");
+
+        /* Flip the sign of every coefficient, so the leading one is negative
+         * (c147's is positive) and the writer must flip them all back. */
+        for (i = 0; i <= PN.deg; i++) {
+            size_t len = strlen(orig[i]);
+            if (orig[i][0] == '-') {
+                memmove(PN.cs[i], orig[i] + 1, len);      /* includes the NUL */
+            } else if (strcmp(orig[i], "0") != 0 &&
+                       len + 2 <= sizeof(PN.cs[i])) {
+                memmove(PN.cs[i] + 1, orig[i], len + 1);
+                PN.cs[i][0] = '-';
+            }
+        }
+        check(PN.cs[PN.deg][0] == '-', "test poly has a negative leading coeff");
+        check(autoparam_write_msieve_fb(fb_path, &PN, &plan) == 0,
+              "write .msieve.fb with a negative leading coefficient");
+        f = fopen(fb_path, "rb");
+        /* Without this, an fopen failure leaves buf empty and the
+         * "leading A coefficient written positive" strstr below passes
+         * vacuously against a file that was never read. */
+        check(f != NULL, "reopen the negated .msieve.fb");
+        n = f ? fread(buf, 1, sizeof(buf) - 1, f) : 0;
+        buf[n] = '\0';
+        if (f) fclose(f);
+        for (i = 0; i <= PN.deg; i++) {
+            char want[BN_DEC_MAX + 32];
+            int wn = snprintf(want, sizeof(want), "A%d %s\n", i, orig[i]);
+            if (wn < 0 || (size_t)wn >= sizeof(want) || !strstr(buf, want))
+                flipped = 0;
+        }
+        check(flipped, "every A line is negated back to the original signs");
+        snprintf(a_lead, sizeof(a_lead), "A%d -", PN.deg);
+        check(strstr(buf, a_lead) == NULL,
+              "leading A coefficient written positive");
+        check(strstr(buf, "A2 0\n") != NULL || PN.deg < 2 || orig[2][0] != '0',
+              "an absent coefficient stays 0 under negation");
+        {
+            char r0[BN_DEC_MAX + 32], r1[BN_DEC_MAX + 32];
+            snprintf(r0, sizeof(r0), "R0 %s\n", P.y0s);
+            snprintf(r1, sizeof(r1), "R1 %s\n", P.y1s);
+            check(strstr(buf, r0) != NULL && strstr(buf, r1) != NULL,
+                  "R0/R1 are untouched by the negation");
+        }
+
+        /* A LEADING '+' REACHES THE WRITER VERBATIM. poly.c's
+         * parse_exact_integer accepts one (`if (s[i] == '+' || s[i] == '-')
+         * i++;`) and copies the whole token, sign and all, into cs[], so a job
+         * may legitimately carry "c0: +10". Negating that by prepending a '-'
+         * emitted "A0 -+10", which msieve cannot read -- and the write still
+         * returned 0, so the broken .fb went out with no warning at all. */
+        {
+            poly_t PX = P;
+            FILE *g;
+            char pbuf[8192];
+            size_t pn;
+            snprintf(PX.cs[PX.deg], sizeof(PX.cs[PX.deg]), "-1");
+            snprintf(PX.cs[0], sizeof(PX.cs[0]), "+10");
+            check(autoparam_write_msieve_fb(fb_path, &PX, &plan) == 0,
+                  "msieve.fb is written for a '+'-signed coefficient");
+            g = fopen(fb_path, "rb");
+            check(g != NULL, "reopen the '+'-signed .msieve.fb");
+            pn = g ? fread(pbuf, 1, sizeof(pbuf) - 1, g) : 0;
+            pbuf[pn] = '\0';
+            if (g) fclose(g);
+            check(strstr(pbuf, "-+") == NULL,
+                  "no '-+' is ever emitted into msieve.fb");
+            check(strstr(pbuf, "A0 -10\n") != NULL,
+                  "a '+'-signed coefficient negates to a plain '-'");
+            {
+                char lead[32];
+                snprintf(lead, sizeof(lead), "A%d 1\n", PX.deg);
+                check(strstr(pbuf, lead) != NULL,
+                      "the negative leading coefficient still flips positive");
+            }
+        }
+
+        /* THE LONGEST COEFFICIENT cs[] CAN HOLD, negated. cs[i] carries up to
+         * BN_DEC_MAX - 1 characters, and putting a '-' in front of a positive
+         * one of that length needs BN_DEC_MAX + 1 bytes. A negbuf one byte
+         * short made neg_dec return NULL, which fails the WHOLE msieve.fb
+         * write -- --auto then sieved to completion and left no .fb behind,
+         * with a single stderr warning as the only trace. */
+        {
+            poly_t PY = P;
+            char longc[BN_DEC_MAX], wantln[BN_DEC_MAX + 8];
+            FILE *g;
+            char pbuf[8192];
+            size_t pn;
+            memset(longc, '7', sizeof(longc) - 1);
+            longc[0] = '1';
+            longc[sizeof(longc) - 1] = '\0';     /* BN_DEC_MAX - 1 digits */
+            snprintf(PY.cs[PY.deg], sizeof(PY.cs[PY.deg]), "-1");
+            snprintf(PY.cs[0], sizeof(PY.cs[0]), "%s", longc);
+            check(PY.deg > 0 && strlen(PY.cs[0]) == BN_DEC_MAX - 1,
+                  "the fixture really is a maximal-length coefficient");
+            check(autoparam_write_msieve_fb(fb_path, &PY, &plan) == 0,
+                  "msieve.fb is still written for a maximal-length coefficient");
+            g = fopen(fb_path, "rb");
+            check(g != NULL, "reopen the maximal-length .msieve.fb");
+            pn = g ? fread(pbuf, 1, sizeof(pbuf) - 1, g) : 0;
+            pbuf[pn] = '\0';
+            if (g) fclose(g);
+            snprintf(wantln, sizeof(wantln), "A0 -%s\n", longc);
+            check(strstr(pbuf, wantln) != NULL,
+                  "a maximal-length coefficient is negated in full");
+        }
     }
 
     /* Sidecar write, read+match, mismatch on pin change, remove. */

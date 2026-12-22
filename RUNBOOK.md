@@ -1882,6 +1882,33 @@ msieve -s msieve.dat -l msieve.log -nc3 -v    # square root -> factors
 
 There is **no `N` header line** in `msieve.dat`; N comes from `msieve.fb`.
 
+**The leading algebraic coefficient in `msieve.fb` must be positive.** msieve's
+square-root phase (`-nc3`) stops with *"cannot handle negative leading algebraic
+polynomial coefficient"* (`gnfs/sqrt/sqrt.c`) **and exits 0**, so the only sign
+of it is that no dependency ever yields a factor: the job sieves to completion,
+filters, solves the matrix, and then reports *"no dependency split N; sieve
+more"* for a reason more relations cannot fix. If the highest `cN` of the job is
+negative, write **every** `A0..AN` with the opposite sign and leave `R0`/`R1`,
+`nfs.job` and the relations alone: `-f` has the same roots modulo every prime,
+the same number field and the same smooth values, so the relations, filtering
+and the dependencies are valid for either sign. `job_to_msieve.sh` and `bench
+--auto` do this already and say so when they do. An `msieve.fb` written earlier
+with the negative sign is repaired by negating its `A` lines by hand and
+rerunning `-nc3` on the existing `msieve.dat.dep` -- no resieving.
+
+**A polynomial file is refused if its two polynomials have no common root mod
+`n`.** `poly_load` checks `F(-Y0, Y1) == 0 (mod n:)` and refuses the file before
+anything is generated. A file that pairs one job's algebraic polynomial with
+another's rational one, or that carries the wrong `n:`, otherwise sieves
+normally and every relation verifies -- against polynomials that cannot factor
+`n` -- and nothing notices until the linear algebra yields only trivial
+dependencies, days later. That happened in production on NFS@Home. **Only a
+well-formed `n:` that contradicts the polynomials is fatal**: a file with no
+`n:` at all, an unreadable one, or one the check cannot be run against -- `n:`
+of 10 or less, or wider than the build carries -- still loads, with a warning,
+and `msieve.fb` output is skipped. "Cannot check" is never reported as
+"wrong", so legacy and hand-written job files are unaffected.
+
 We generate **no free relations**. CADO made 122,390 for the c123 and msieve's
 filtering still cleared its target without them, so they are not load-bearing at
 that size. Watch for it on larger jobs.

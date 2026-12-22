@@ -517,13 +517,16 @@ static int poly_parse_case(const char *text, int want_ok, poly_t *out)
 static int verify_poly_parser_strict(void)
 {
     static const char good[] =
+        /* Y0/Y1 give the root of c1 x + c0 = 2x - 1, so
+         * F(-Y0, Y1) = c0*Y1 + c1*(-Y0) = -2 + 2 = 0 for ANY n:
+         * poly_load checks that the two polynomials share a root. */
         "n: 12345678901234567890\n"
         "cost: 2.7e18\n"
         "skew: 1.5\n"
         "c0: -1\n"
         "c1: 2\n"
-        "Y0: 0\n"
-        "Y1: 1\n"
+        "Y0: -1\n"
+        "Y1: 2\n"
         "rlim: 100\n"
         "lss: 1\n"
         "type: snfs\n"
@@ -566,7 +569,7 @@ static int verify_poly_parser_strict(void)
     /* A Notepad byte-order mark, a zero-padded coefficient name longer than
      * any field name, and non-ASCII inside a comment all still load. */
     static const char *good_deg1[] = {
-        "\xEF\xBB\xBFn: 12345\nskew:1\nc0:-1\nc1:2\nY0:0\nY1:1\n",
+        "\xEF\xBB\xBFn: 12345\nskew:1\nc0:-1\nc1:2\nY0:-1\nY1:2\n",
         "\xEF\xBB\xBFskew:1\nc0:-1\nc1:2\nY0:0\nY1:1\n",
         "skew:1\nc0:-1\nc0000000000000001:2\nY0:0\nY1:1\n",
         "skew:1 # caf\xC3\xA9\nc0:-1\nc1:2\nY0:0\nY1:1\n",
@@ -588,6 +591,59 @@ static int verify_poly_parser_strict(void)
         if (!poly_parse_case(good_deg1[i], 1, &P) || P.deg != 1 ||
             strcmp(P.cs[1], "2"))
             return 0;
+
+    /* ---- n: is a common root of both polynomials (poly_check_n) ----
+     *
+     * A file that pairs one job's algebraic polynomial with another's
+     * rational one, or carries the wrong n, sieves normally and every
+     * relation verifies -- against polynomials that cannot factor n. It is
+     * caught only by the linear algebra, days later, and it HAPPENED in
+     * production on NFS@Home. These cases keep the check honest in both
+     * directions: it must refuse a mismatch AND must not refuse a file
+     * whose n is absent or unreadable, which loaded before n: was read. */
+    {
+        /* f(x) = 2x - 1, root 1/2; G's root is -Y0/Y1. */
+        static const char *no_common_root[] = {
+            "n:12345678901234567890\nskew:1\nc0:-1\nc1:2\nY0:0\nY1:1\n",
+            "n:12345678901234567890\nskew:1\nc0:-1\nc1:2\nY0:-1\nY1:3\n",
+            "n:11\nskew:1\nc0:-1\nc1:2\nY0:-1\nY1:2\nc2:1\n",
+        };
+        /* n <= 10 cannot be reduced against (the digit step needs n > 9), so
+         * the check is SKIPPED rather than failed: the file still loads and
+         * n: is cleared, exactly as for a malformed n:. "Cannot check" must
+         * never be reported as "wrong". */
+        static const char *n_too_small[] = {
+            "n:10\nskew:1\nc0:-1\nc1:2\nY0:-1\nY1:2\n",
+            "n:1\nskew:1\nc0:-1\nc1:2\nY0:-1\nY1:2\n",
+        };
+        size_t k;
+        for (k = 0; k < sizeof(no_common_root) / sizeof(no_common_root[0]); k++)
+            if (!poly_parse_case(no_common_root[k], 0, NULL)) return 0;
+        if (!poly_diag_case(no_common_root[0], "no common root mod n")) return 0;
+        for (k = 0; k < sizeof(n_too_small) / sizeof(n_too_small[0]); k++)
+            if (!poly_parse_case(n_too_small[k], 1, &P) || P.deg != 1 ||
+                P.ns[0] != '\0')
+                return 0;
+        /* ...and an n <= 10 that DOES contradict the polynomials is still only
+         * skipped, never refused: there is nothing to contradict. */
+        if (!poly_parse_case("n:7\nskew:1\nc0:-1\nc1:2\nY0:0\nY1:1\n", 1, &P) ||
+            P.ns[0] != '\0')
+            return 0;
+        /* A higher-degree consistent pair: f(x) = x^2 - 3 with Y0 = -4,
+         * Y1 = 1, so the shared root is m = -Y0/Y1 = 4 and f(4) = 16 - 3 = 13;
+         * n is that value, the smallest divisor of f(m) above 10. */
+        if (!poly_parse_case("n:13\nskew:1\nc0:-3\nc2:1\nY0:-4\nY1:1\n",
+                             1, &P) || P.deg != 2)
+            return 0;                              /* 16 - 3 = 13 == 0 mod 13 */
+        /* No n: at all, and an n: that does not parse, both still load. */
+        if (!poly_parse_case("skew:1\nc0:-1\nc1:2\nY0:0\nY1:1\n", 1, &P) ||
+            P.deg != 1 || P.ns[0] != '\0')
+            return 0;
+        /* poly_check_n agrees when called directly on a loaded poly. */
+        if (!poly_parse_case("n:13\nskew:1\nc0:-3\nc2:1\nY0:-4\nY1:1\n",
+                             1, &P) || poly_check_n(&P) != 0)
+            return 0;
+    }
 
     /* Malformed n:, lss:, and type: warn and clear rather than rejecting
      * legacy job files that loaded before those metadata fields were read. */

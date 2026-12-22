@@ -1714,14 +1714,76 @@ int autoparam_write_resolved_job(const char *path, const poly_t *P,
     return 0;
 }
 
+/* msieve's square-root phase (-nc3) stops with "cannot handle negative
+ * leading algebraic polynomial coefficient" (gnfs/sqrt/sqrt.c) AND EXITS 0,
+ * so the only sign of it is that no dependency ever yields a factor: a job
+ * can sieve to completion, filter, solve the matrix and then end with
+ * "sieve more" for a reason more relations cannot fix. CADO hands back a
+ * negative leading coefficient often enough to matter.
+ *
+ * -F has the same roots modulo every prime, the same number field and the
+ * same smooth values -- only the sign of F(a, b) changes -- so when A_d < 0
+ * every A0..Ad is written with the opposite sign and R0/R1 are left alone.
+ * The .job file, the relations, filtering and the dependencies are all
+ * unaffected and stay valid for either sign.
+ *
+ * Negation is done on the decimal STRING, not a parsed integer: these
+ * coefficients run past 64 bits (c0 is 147 bits on the reference job). out
+ * must hold BN_DEC_MAX bytes. Returns the written string, or NULL if it
+ * would not fit. */
+static const char *neg_dec(const char *src, char *out, size_t cap)
+{
+    const char *d;
+    const char *z;
+    size_t n;
+    int neg;
+
+    if (!src) src = "";
+    /* A LEADING '+' IS LEGAL IN A JOB FILE and reaches us verbatim:
+     * parse_exact_integer accepts one and copies the whole token, sign and
+     * all, into poly_t::cs. Prepending '-' to "+10" would write "A0 -+10",
+     * which msieve cannot read -- and the writer would still return 0, so the
+     * broken .fb would go out silently. Strip the sign, then re-apply it. */
+    neg = (src[0] == '-');
+    d = src + ((neg || src[0] == '+') ? 1 : 0);
+
+    /* Zero negates to zero in every spelling ("0", "-0", "+000", ""). */
+    for (z = d; *z == '0'; z++)
+        ;
+    if (!*z) {
+        if (cap < 2) return NULL;
+        out[0] = '0'; out[1] = '\0';
+        return out;
+    }
+
+    n = strlen(d);
+    if (neg) {                           /* -k -> k */
+        if (n + 1 > cap) return NULL;
+        memcpy(out, d, n + 1);
+        return out;
+    }
+    if (n + 2 > cap) return NULL;        /* k -> -k, and +k -> -k */
+    out[0] = '-';
+    memcpy(out + 1, d, n + 1);
+    return out;
+}
+
 int autoparam_write_msieve_fb(const char *path, const poly_t *P,
                               const auto_plan_t *plan)
 {
     char buf[8192];
-    char skewbuf[64], srlp[32], salp[32];
+    /* BN_DEC_MAX + 1, not BN_DEC_MAX: cs[i] holds up to BN_DEC_MAX - 1
+     * characters, and negating a positive one of that length needs a '-'
+     * in front of it plus the NUL. One byte short here made neg_dec
+     * return NULL and the whole msieve.fb write fail with only a warning. */
+    char skewbuf[64], srlp[32], salp[32], negbuf[BN_DEC_MAX + 1];
     size_t k = 0;
-    int i, w;
+    int i, w, negate;
     if (!path || !P || !plan || !P->ns[0]) return -1;
+    if (P->deg < 0 || P->deg >= BENCH_NCOEFF) return -1;
+
+    /* Leading coefficient negative -> write -F (see neg_dec above). */
+    negate = (P->cs[P->deg][0] == '-');
 
     autoparam_format_pow2_decimal(plan->lpbr, srlp, sizeof(srlp));
     autoparam_format_pow2_decimal(plan->lpba, salp, sizeof(salp));
@@ -1736,8 +1798,14 @@ int autoparam_write_msieve_fb(const char *path, const poly_t *P,
     CAT("SKEW %s\n", poly_skew_str(P, skewbuf));
     CAT("R0 %s\n", P->y0s);
     CAT("R1 %s\n", P->y1s);
-    for (i = 0; i <= P->deg; i++)
-        CAT("A%d %s\n", i, P->cs[i][0] ? P->cs[i] : "0");
+    for (i = 0; i <= P->deg; i++) {
+        const char *cs = P->cs[i][0] ? P->cs[i] : "0";
+        if (negate) {
+            cs = neg_dec(cs, negbuf, sizeof(negbuf));
+            if (!cs) return -1;
+        }
+        CAT("A%d %s\n", i, cs);
+    }
     CAT("FRMAX %u\n", plan->rlim);
     CAT("FAMAX %u\n", plan->alim);
     CAT("SRLPMAX %s\n", srlp);
