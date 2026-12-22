@@ -196,9 +196,24 @@ static void test_snfs_and_precedence(const char *dir)
                                    193.2, 0.01, 5.5, &r194, NULL, NULL);
         autoparam_estimate_targets(33, 34, 64, 96, 200000000u, 300000000u,
                                    209.2, 0.01, 5.8, &r208, NULL, NULL);
-        check(r183 >= 300000000ULL && r183 <= 380000000ULL, "c183 31/32 target ~340M");
-        check(r194 >= 610000000ULL && r194 <= 720000000ULL, "c194 32/33 target ~670M");
-        check(r208 >= 1150000000ULL && r208 <= 1400000000ULL, "AS276 33/34 target ~1.29B");
+        check(r183 >= 300000000ULL && r183 <= 380000000ULL, "c183 31/32 target ~360M");
+        check(r194 >= 610000000ULL && r194 <= 750000000ULL, "c194 32/33 target ~715M");
+        check(r208 >= 1150000000ULL && r208 <= 1450000000ULL, "AS276 33/34 target ~1.35B");
+
+        /* Equal-unique span scaling: wider span raises raw target by 1/ufrac(span)
+         * while keeping the underlying unique-relation need invariant. */
+        {
+            uint64_t r_nar = 0, r_wid = 0;
+            double u_nar = 0.0, u_wid = 0.0, f_nar = 0.0, f_wid = 0.0;
+            autoparam_estimate_targets(29, 30, 56, 59, 29000000u, 44000000u,
+                                       148.5, 0.01, 2.5, &r_nar, &u_nar, &f_nar);
+            autoparam_estimate_targets(29, 30, 56, 59, 29000000u, 44000000u,
+                                       148.5, 0.01, 3.5, &r_wid, &u_wid, &f_wid);
+            check(fabs(u_nar - u_wid) < 1.0, "unique target invariant to q-span");
+            check(f_nar > 0.80 && f_nar < 0.84 && f_wid > 0.74 && f_wid < 0.79,
+                  "ufrac matches measured cuda-sieve duplicate curve");
+            check(r_wid > r_nar, "wider q-span increases raw target for equal uniques");
+        }
     }
 
     /* Small GPU VRAM budget shrinks auto lims/geometry cleanly. */

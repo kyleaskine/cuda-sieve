@@ -559,9 +559,14 @@ double autoparam_estimate_vram_gb(int logI, uint32_t J, int log_region,
     return (bkt_bytes * 1.6 + fb_bytes + bm_bytes + fixed_bytes) / 1073741824.0;
 }
 
-/* Required raw & unique relations calibrated against 203 completed NFS@Home
- * jobs (14e/15e/15e_small/16e/cuda) plus the C152 and SNFS-196 studies
- * (2.5% median residual error across 28/29..33/35 and 2LP..3LP). */
+/* Required unique & raw relations calibrated against 203 completed NFS@Home
+ * jobs (14e/15e/15e_small/16e/cuda), the C152 and SNFS-196 studies, and end-to-
+ * end cuda-sieve + msieve factorizations (C116..C151).
+ *
+ * Computes the unique-relation requirement first (independent of qmax/qmin
+ * span) and divides by the measured cuda-sieve unique fraction ufrac(span) so
+ * wider q-spans honestly pay their duplicate tax and GPU calibration compares
+ * candidate sieve areas on equal unique relations. */
 void autoparam_estimate_targets(uint32_t lpbr, uint32_t lpba,
                                 uint32_t mfbr, uint32_t mfba,
                                 uint32_t rlim, uint32_t alim,
@@ -578,21 +583,21 @@ void autoparam_estimate_targets(uint32_t lpbr, uint32_t lpba,
     const int r_is_1lp = (mfbr <= lpbr + 4u) ? 1 : 0;
     const int a_is_1lp = (mfba <= lpba + 4u) ? 1 : 0;
     const double limsum = fmax((double)rlim + (double)alim, 10e6);
-    double ln_raw, mfb_fac = 1.0, free_fac = 1.0, raw, ufrac, uniq;
+    double ln_uniq, mfb_fac = 1.0, free_fac = 1.0, uniq, ufrac, raw;
 
     if (span < 1.5) span = 1.5;
 
-    /* Base: 331.1M raw at 31/32 (1x3LP), D_eff=180, limsum=200M, span=4.0.
-     * Single-side lpb steps: x1.29 (lp_lo) / x1.40 (lp_hi), x1.81 lockstep;
+    /* Base: 260.0M unique at 31/32 (1x3LP), D_eff=180, limsum=200M (~5% above
+     * bare filtering threshold so msieve target density stays cleanly >100).
+     * Single-side lpb steps: x1.28 (lp_lo) / x1.39 (lp_hi), x1.77 lockstep;
      * 2LP->3LP on one side: x1.225; difficulty: +2.4% per +10 D_eff;
-     * factor base: +6% per doubling; span: +5% per doubling. */
-    ln_raw = log(331.1e6)
-           + 0.2528 * ((double)lp_lo - 31.0)
-           + 0.3383 * ((double)lp_hi - 32.0)
-           + 0.2028 * ((double)n3lp - 1.0)
-           + 0.00237 * (d_eff - 180.0)
-           + 0.0821 * log(limsum / 200e6)
-           + 0.0682 * log(span / 4.0);
+     * factor base: +6% per doubling. */
+    ln_uniq = log(260.0e6)
+            + 0.245  * ((double)lp_lo - 31.0)
+            + 0.328  * ((double)lp_hi - 32.0)
+            + 0.2028 * ((double)n3lp - 1.0)
+            + 0.00237 * (d_eff - 180.0)
+            + 0.0821 * log(limsum / 200e6);
 
     if (r_is_1lp && a_is_1lp)      mfb_fac *= 0.35;
     else if (r_is_1lp || a_is_1lp) mfb_fac *= 0.65;
@@ -616,13 +621,19 @@ void autoparam_estimate_targets(uint32_t lpbr, uint32_t lpba,
         if (free_fac < 0.92) free_fac = 0.92;
     }
 
-    raw = exp(ln_raw) * mfb_fac * free_fac;
-    if (raw < 100000.0) raw = 100000.0;
+    /* Poisson/Mertens unique-fraction model fitted to cuda-sieve runs across
+     * 1.86x..3.63x spans (~13% dup at 1.9x, ~18% at 2.5x, ~23% at 3.3x,
+     * ~30% at 5.5x). */
+    ufrac = 1.0 / (1.0 + 0.245 * log(span));
+    if (ufrac < 0.55) ufrac = 0.55;
+    if (ufrac > 0.90) ufrac = 0.90;
 
-    ufrac = 0.84 - 0.012 * ((double)lp_hi - 30.0) - 0.065 * log(span / 2.5);
-    if (ufrac < 0.58) ufrac = 0.58;
-    if (ufrac > 0.88) ufrac = 0.88;
-    uniq = raw * ufrac;
+    uniq = exp(ln_uniq) * mfb_fac * free_fac;
+    raw = uniq / ufrac;
+    if (raw < 100000.0) {
+        raw = 100000.0;
+        uniq = raw * ufrac;
+    }
 
     if (uniq_out)  *uniq_out  = uniq;
     if (ufrac_out) *ufrac_out = ufrac;
@@ -1194,7 +1205,7 @@ static int solve_qmax_for_qmin(const auto_probe_point_t *pts, int npts,
     double qmax = qmax_cap, secs = 0.0, rels = 0.0;
     int iter;
 
-    for (iter = 0; iter < 3; iter++) {
+    for (iter = 0; iter < 4; iter++) {
         double lo, hi, r_cap, s_cap;
         int b;
         if (target_pinned) {
