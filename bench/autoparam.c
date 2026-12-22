@@ -171,7 +171,7 @@ typedef struct {
     uint32_t p;
 } ram_ctx_t;
 
-static void ram_ctx_init(ram_ctx_t *ctx, const char cs[BENCH_NCOEFF][80],
+static void ram_ctx_init(ram_ctx_t *ctx, const char cs[BENCH_NCOEFF][BN_DEC_MAX],
                          int deg, int reversed, uint32_t p)
 {
     uint64_t pk = (uint64_t)p;
