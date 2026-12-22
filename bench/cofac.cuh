@@ -414,7 +414,9 @@ found:
  *       32 KB at L=4; 2 blocks/SM on sm_80..120), built in a 15-op differential
  *       chain + peeled shared denominator, with x_mul_pair computing both
  *       [vmin](60Q) and [vmin+1](60Q) in one ladder. Halves giant steps while
- *       preserving uint8_t masks and the B1 >= 30 (= D/2) stage-2 domain.
+ *       preserving uint8_t masks. Stage 2 reaches no prime below D/2 = 30;
+ *       cf_ecm_s2_lo folds those into stage 1, so B1 may be anything from 2
+ *       up and the domain restriction is on the CONTINUATION, not on B1.
  */
 
 #define CF_ECM_D       60u
@@ -595,17 +597,43 @@ static uint32_t cf_prac_build_odd(uint32_t k, uint8_t best_ops[512], int *cost_o
     return best_len;
 }
 
-/* Host stage-1 PRAC schedule for lcm(1..B1): emits the flat opcode stream into
- * *ops_out (caller frees) and stores the prime-power count in *npp_out.
+/* Stage 2's first giant step is v >= 1 and every prime is written q = vD +/- u
+ * with 0 < u < D/2, so stage 2 can only reach primes above D/2. A B1 below
+ * that would leave (B1, D/2] covered by NEITHER stage. cf_ecm_s2_lo is where
+ * stage 2 actually starts; the primes between B1 and it are folded into
+ * stage 1 instead, one power each, so every prime up to B2 is still covered
+ * exactly once.
+ *
+ * Ported from origin/main 924e62b, whose version sits on the D=210 prime-power
+ * stage 1. Here stage 1 is Kyle's PRAC opcode stream, so the fold lands in
+ * cf_ecm_prac_plan's loop rather than in an exponent array. Without this the
+ * build simply REFUSES a B1 below D/2 -- cf_ecm_dev_init prints "empty ECM
+ * stage-2 plan" and fails -- which is loud but is a capability origin/main
+ * has and this tree did not. */
+static uint32_t cf_ecm_s2_lo(uint32_t b1)
+{
+    return b1 > CF_ECM_D / 2u ? b1 : CF_ECM_D / 2u;
+}
+
+/* Host stage-1 PRAC schedule for lcm(1..B1) -- times the primes in (B1, D/2]
+ * when stage 2 is on and B1 < D/2, see cf_ecm_s2_lo: emits the flat opcode
+ * stream into *ops_out (caller frees) and stores the prime-power count in
+ * *npp_out. b2 == 0 means stage 1 alone, and then nothing is folded.
  * Returns the opcode count (0 on invalid B1 or allocation failure). */
-static uint32_t cf_ecm_prac_plan(uint32_t b1, uint8_t **ops_out, uint32_t *npp_out)
+static uint32_t cf_ecm_prac_plan(uint32_t b1, uint32_t b2, uint8_t **ops_out,
+                                 uint32_t *npp_out)
 {
     uint8_t *sieve, *ops = NULL;
     uint32_t nops = 0, cap = 0, npp = 0;
     *ops_out = NULL;
     if (npp_out) *npp_out = 0;
+    uint32_t top = b1;
     if (b1 < 2u || b1 > CF_ECM_MAX_B1) return 0u;
-    sieve = cf_ecm_sieve(b1);
+    /* the fold: stage 2 starts at cf_ecm_s2_lo(b1), so stage 1 has to carry
+     * everything below it that B1 does not already cover. */
+    if (b2 > b1 && b1 < CF_ECM_D / 2u)
+        top = b2 < CF_ECM_D / 2u ? b2 : CF_ECM_D / 2u;
+    sieve = cf_ecm_sieve(top);
     if (!sieve) return 0u;
 
     auto append = [&](const uint8_t *src, uint32_t cnt) -> int {
@@ -622,12 +650,15 @@ static uint32_t cf_ecm_prac_plan(uint32_t b1, uint8_t **ops_out, uint32_t *npp_o
         return 0;
     };
 
-    for (uint32_t p = 2u; p <= b1; p++) {
+    for (uint32_t p = 2u; p <= top; p++) {
         if (sieve[p]) continue;
         npp++;
         uint32_t e = 0;
         uint64_t pe = 1;
         while (pe * p <= b1) { pe *= p; e++; }
+        /* A folded prime is above B1, so the loop above never ran and e is 0.
+         * It is contributed once, like any prime whose square exceeds B1. */
+        if (!e) e = 1u;
         if (p == 2u) {
             uint8_t dbls[32];
             for (uint32_t i = 0; i < e; i++) dbls[i] = CF_PRAC_DBL_A;
@@ -662,33 +693,43 @@ fail:
 }
 
 /* Build the stage-2 prime-pair schedule for D = 60. For every prime q in
- * (B1, B2], write q = vD +/- u with 0 < u < D/2. Since q > B1 >= D/2 = 30,
+ * (lo, B2], where lo = cf_ecm_s2_lo(B1) >= D/2 = 30, write q = vD +/- u with
+ * 0 < u < D/2. THE LOWER BOUND IS lo, NOT B1 -- that is what makes the
+ * residue mapping total, and it holds however small B1 is. Since q > 30,
  * q >= 31 is coprime to 60, v >= 1, and u is one of the 8 residues
- * {1,7,11,13,17,19,23,29} (one uint8_t mask bit each). One x-coordinate
- * comparison covers both signs. Empty giant steps remain in the schedule so
- * the device advances with one differential addition. */
-static uint32_t cf_ecm_stage2_plan(uint32_t b1, uint32_t b2, uint32_t *vmin_out,
-                                   uint8_t **mask_out)
+ * {1,7,11,13,17,19,23,29} (one uint8_t mask bit each): a q whose u matched
+ * none of them would be dropped from the schedule in silence, so the bound
+ * is load-bearing rather than decorative. One x-coordinate comparison covers
+ * both signs. Empty giant steps remain in the schedule so the device
+ * advances with one differential addition. */
+/* Returns 0 on success -- with *nv_out possibly 0, meaning every prime in
+ * (B1, B2] was folded into stage 1 and there is no stage 2 to run, which the
+ * launch already handles by dispatching k_cofac<L,1,0> on s2nv -- or -1 on
+ * bad bounds or an allocation failure. The count is an out-param because 0
+ * stopped being a failure when B1 below D/2 became legal (924e62b). */
+static int cf_ecm_stage2_plan(uint32_t b1, uint32_t b2, uint32_t *vmin_out,
+                              uint8_t **mask_out, uint32_t *nv_out)
 {
     uint8_t *composite = NULL, *mask = NULL;
     uint32_t qlo, qhi, vmin, vmax, nv;
-    if (b2 <= b1 || b1 < CF_ECM_D / 2u || b1 > CF_ECM_MAX_B1 ||
-        b2 > CF_ECM_MAX_B2) {
-        *vmin_out = 0; *mask_out = NULL; return 0;
-    }
+    /* Stage 2 starts here, not at B1: see cf_ecm_s2_lo. The B1 < D/2 case
+     * used to be refused outright; the primes it cannot reach are now in
+     * stage 1's schedule instead. */
+    const uint32_t lo = cf_ecm_s2_lo(b1);
+    *vmin_out = 0; *mask_out = NULL; *nv_out = 0;
+    if (b2 <= b1 || b1 > CF_ECM_MAX_B1 || b2 > CF_ECM_MAX_B2) return -1;
+    if (b2 <= lo) return 0;   /* every prime in (B1, B2] folded into stage 1 */
     composite = cf_ecm_sieve(b2);
-    if (!composite) { *vmin_out = 0; *mask_out = NULL; return 0; }
-    for (qlo = b1 + 1; qlo <= b2 && composite[qlo]; qlo++) {}
-    if (qlo > b2) {
-        free(composite); *vmin_out = 0; *mask_out = NULL; return 0;
-    }
+    if (!composite) return -1;
+    for (qlo = lo + 1; qlo <= b2 && composite[qlo]; qlo++) {}
+    if (qlo > b2) { free(composite); return 0; }
     for (qhi = b2; qhi > qlo && composite[qhi]; qhi--) {}
     vmin = (qlo + CF_ECM_D / 2) / CF_ECM_D;
     vmax = (qhi + CF_ECM_D / 2) / CF_ECM_D;
     nv = vmax - vmin + 1;
     mask = (uint8_t *)calloc(nv, 1);
-    if (!mask) { free(composite); *vmin_out = 0; *mask_out = NULL; return 0; }
-    for (uint32_t q = b1 + 1; q <= b2; q++) if (!composite[q]) {
+    if (!mask) { free(composite); return -1; }
+    for (uint32_t q = qlo; q <= qhi; q++) if (!composite[q]) {
         const uint32_t v = (q + CF_ECM_D / 2) / CF_ECM_D;
         const uint32_t vd = v * CF_ECM_D;
         const uint32_t u = q > vd ? q - vd : vd - q;
@@ -698,8 +739,8 @@ static uint32_t cf_ecm_stage2_plan(uint32_t b1, uint32_t b2, uint32_t *vmin_out,
             }
     }
     free(composite);
-    *vmin_out = vmin; *mask_out = mask;
-    return nv;
+    *vmin_out = vmin; *mask_out = mask; *nv_out = nv;
+    return 0;
 }
 
 template <int L> struct mpt { mz<L> X, Z; };
@@ -2093,12 +2134,23 @@ static int cf_run_rounds_mixed(const mz<4> *d_n, uint64_t lim, uint32_t lpb, uin
  */
 #define COF_CHUNK_TARGET_MS   250.0f
 
-/* Giant steps per curve above which cf_ecm_dev_init warns that record
- * chunking can no longer bound a launch. At D = 60, ~18x the derived default's
- * largest (~560, at B1 1120) and ~16x below the ~160,000 of the one
- * configuration known to trip a watchdog; see the warning site for why this is
- * a judgement rather than a measurement. */
-#define COF_S2NV_WATCHDOG_WARN  10000u
+/* B2 above which cf_ecm_dev_init warns that record chunking can no longer
+ * bound a launch. A record's stage-2 work is its giant steps, ~(B2-B1)/D,
+ * times the baby residues scanned at each -- and the product is ~B2 * NBABY/D,
+ * which barely moves with D, while the giant-step COUNT moves with it
+ * directly. So B2 is the measure that means the same thing at every D.
+ *
+ * Ported from origin/main 4505bb4, which was Phase 3's "re-examine at D = 60"
+ * action. At D = 60 this is the SAME LINE as the 10,000 giant steps it
+ * replaces (10,000 x 60 = 600,000), so nothing changes here today; what
+ * changes is that moving D no longer silently moves the threshold, which is
+ * exactly what happened upstream when D went 30 -> 210 and the warning began
+ * firing 7x later than meant.
+ *
+ * 40x the derived default's B2 of ~15,000 and ~16x below the 10^7 of the one
+ * configuration known to trip a watchdog; see the warning site for why this
+ * is a judgement rather than a measurement. */
+#define COF_S2_B2_WATCHDOG_WARN  600000u
 
 /* The floor is `blocks * threads`: one record per thread, and never less.
  *
@@ -2169,7 +2221,7 @@ static int cf_ecm_dev_init(cf_ecm_dev_t *E, uint32_t b1, uint32_t b2,
     uint8_t *h_s2mask = NULL;
     memset(E, 0, sizeof(*E));
     E->b1 = b1; E->b2 = b2;
-    E->nprac = cf_ecm_prac_plan(b1, &h_prac, &E->ns);
+    E->nprac = cf_ecm_prac_plan(b1, b2, &h_prac, &E->ns);
     if (!E->nprac) {
         fprintf(stderr, "  cofac: empty ECM plan for B1=%u\n", b1);
         return -1;
@@ -2180,15 +2232,18 @@ static int cf_ecm_dev_init(cf_ecm_dev_t *E, uint32_t b1, uint32_t b2,
         goto fail;
     free(h_prac); h_prac = NULL;
     if (b2) {
-        E->s2nv = cf_ecm_stage2_plan(b1, b2, &E->s2vmin, &h_s2mask);
-        if (!E->s2nv) {
-            fprintf(stderr, "  cofac: empty ECM stage-2 plan for B1=%u B2=%u\n",
-                    b1, b2);
+        if (cf_ecm_stage2_plan(b1, b2, &E->s2vmin, &h_s2mask, &E->s2nv)) {
+            fprintf(stderr, "  cofac: cannot build the ECM stage-2 plan for"
+                    " B1=%u B2=%u\n", b1, b2);
             goto fail;
         }
-        if (CUDA_CHECKED(cudaMalloc(&E->d_s2mask, E->s2nv)) ||
-            CUDA_CHECKED(cudaMemcpy(E->d_s2mask, h_s2mask, E->s2nv,
-                                    cudaMemcpyHostToDevice)))
+        /* s2nv == 0 is legal now: B1 below D/2 with B2 no higher than D/2
+         * puts every stage-2 prime into stage 1, and the launch dispatches
+         * k_cofac<L,1,0>. Nothing to upload in that case. */
+        if (E->s2nv &&
+            (CUDA_CHECKED(cudaMalloc(&E->d_s2mask, E->s2nv)) ||
+             CUDA_CHECKED(cudaMemcpy(E->d_s2mask, h_s2mask, E->s2nv,
+                                     cudaMemcpyHostToDevice))))
             goto fail;
         free(h_s2mask); h_s2mask = NULL;
     }
@@ -2216,7 +2271,7 @@ static int cf_ecm_dev_init(cf_ecm_dev_t *E, uint32_t b1, uint32_t b2,
      * derived default and well below the one value known to fail, and it
      * warns rather than refuses because a fast card runs these settings
      * perfectly well. Do not restate it as a supported limit. */
-    if (E->s2nv > COF_S2NV_WATCHDOG_WARN)
+    if (b2 > COF_S2_B2_WATCHDOG_WARN)
         fprintf(stderr, "  cofactor queue: WARNING: side %d: %u giant steps/curve"
                 " x %u curves is far above the derived default (~50-560"
                 " steps at B1 100-1120). --cof-chunk bounds a launch by"

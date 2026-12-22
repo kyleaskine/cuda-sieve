@@ -644,19 +644,23 @@ static int resolve_and_check_cofactor_config(bench_cfg_t *cfg, uint32_t alim,
              * and must not be filled in merely because it is zero.
              *
              * 30*B1, CLAMPED INTO THE VALIDATOR'S OWN RANGE. A derived value
-             * must never be able to fail the check that follows it: B1 below
-             * 30 is outside the D=60 continuation's domain (B1 >= D/2 = 30),
-             * and 30*B1 above
-             * 10^7 exceeds the B2 ceiling -- so an unclamped rule turned
-             * `--ecm-b1 2` and every `--ecm-b1` above 333,333 into a hard
-             * refusal citing an --ecm-b2 the user never passed. Two thirds of
-             * --ecm-b1's own documented range was unusable. Clamp, do not
-             * refuse: the user asked for a B1, not a B2. */
+             * must never be able to fail the check that follows it: 30*B1
+             * above 10^7 exceeds the B2 ceiling -- so an unclamped rule
+             * turned every `--ecm-b1` above 333,333 into a hard refusal
+             * citing an --ecm-b2 the user never passed. Clamp, do not
+             * refuse: the user asked for a B1, not a B2.
+             *
+             * B1 BELOW D/2 USED TO DERIVE B2 = 0 HERE, silently turning
+             * stage 2 off, because the D=60 continuation cannot reach a
+             * prime below D/2 = 30. cf_ecm_s2_lo now folds those primes
+             * into stage 1 instead, so a small B1 is no longer a special
+             * case and derives 30*B1 like every other value. The low end of
+             * --ecm-b1's documented range was the other two thirds that
+             * clamping was meant to recover. */
             if (!cfg->ecm_b2_set[s]) {
                 const uint32_t b1 = cfg->ecm_b1[s];
-                if (b1 < 30u)                    cfg->ecm_b2[s] = 0u;
-                else if (b1 > 10000000u / 30u)   cfg->ecm_b2[s] = 10000000u;
-                else                             cfg->ecm_b2[s] = 30u * b1;
+                if (b1 > 10000000u / 30u) cfg->ecm_b2[s] = 10000000u;
+                else                      cfg->ecm_b2[s] = 30u * b1;
             }
             /* The abort rule only where a record that has found nothing is a
              * lost cause: a 3LP ECM side. A 2LP side's unsplit records go on
@@ -750,9 +754,15 @@ static int resolve_and_check_cofactor_config(bench_cfg_t *cfg, uint32_t alim,
                 fprintf(stderr, "--ecm-b1 %u (side %d): must be 2..1000000\n", b1, s);
                 bad = 1;
             }
-            if (b2 && (b1 < 30u || b2 <= b1 || b2 > 10000000u)) {
+            /* No lower bound on B1 here: cf_ecm_s2_lo folds the primes
+             * stage 2 cannot reach into stage 1, so B1 below D/2 = 30 is a
+             * supported configuration rather than a refusal. A B2 at or
+             * below D/2 folds ENTIRELY and reports 0 giant steps, which is
+             * legal too -- it is stage-1-only ECM by arithmetic rather than
+             * by a flag. */
+            if (b2 && (b2 <= b1 || b2 > 10000000u)) {
                 fprintf(stderr, "--ecm-b2 %u (side %d): want 0 (disabled), or"
-                        " B1 < B2 <= 10000000 with B1 >= 30\n", b2, s);
+                        " B1 < B2 <= 10000000\n", b2, s);
                 bad = 1;
             }
         }
