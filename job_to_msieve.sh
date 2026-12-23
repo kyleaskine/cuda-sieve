@@ -50,9 +50,14 @@ read_key() {
                     v = substr(line, RSTART + RLENGTH)
                     sub(/^[ \t]+/, "", v)
                     sub(/[ \t]+$/, "", v)
+                    # found BEFORE the empty-value exit: awk runs the END
+                    # block on the way out of exit, and the test there for
+                    # an unset found would otherwise overwrite status 2 with
+                    # 1 -- turning "present but empty" into "absent", which
+                    # the caller treats as a legitimate zero.
+                    found = 1
                     if (v == "") exit 2
                     print v
-                    found = 1
                     exit
                 }
             }
@@ -192,10 +197,24 @@ pow2() {
 declare -a coeff
 for ((i = 0; i <= degree; ++i)); do
     # Sparse jobs are valid: an OMITTED coefficient is zero. A coefficient that
-    # is present but unreadable is not -- read_key_strict exits on it rather
-    # than letting it become a silent 0 in a polynomial that then differs from
-    # the job's.
-    coeff[i]=$(read_key_strict "c$i") || coeff[i]=0
+    # is PRESENT but empty is not -- it would become a silent 0 in a .fb that
+    # then describes a different polynomial than the job, and every relation
+    # would still verify against the siever's own polynomial, so nothing
+    # notices until the linear algebra yields only trivial dependencies.
+    #
+    # The status is read HERE, in the parent, and read_key is called rather
+    # than read_key_strict: the latter's `exit 1` runs inside the command
+    # substitution's SUBSHELL and cannot stop this script, so a bare
+    # `|| coeff[i]=0` would swallow the fatal case into the silent one.
+    # 1 = absent (a legitimate zero), 2 = present but empty (fatal).
+    rc=0
+    coeff[i]=$(read_key "c$i") || rc=$?
+    if (( rc == 2 )); then
+        echo "error: 'c$i:' in $job_file has no value" >&2
+        exit 1
+    elif (( rc != 0 )); then
+        coeff[i]=0
+    fi
 done
 lead_idx=$(leading_nonzero_index) || {
     echo "error: every polynomial coefficient in $job_file is zero" >&2
@@ -222,7 +241,13 @@ trap cleanup EXIT
     printf 'SKEW %s\n' "${value[skew]}"
     printf 'R0 %s\n' "${value[Y0]}"
     printf 'R1 %s\n' "${value[Y1]}"
-    for ((i = 0; i <= degree; ++i)); do
+    # A0..A<highest NONZERO>, not A0..A<highest index present>: autoparam.c
+    # writes the same file and loops to P->deg, which poly.c sets to the
+    # highest nonzero coefficient. A job padded with an explicit "c6: 0"
+    # above a nonzero c5 would otherwise get a trailing "A6 0" from this
+    # writer and not from that one -- two .fb files for one job, and msieve
+    # may take the degree from the highest A index.
+    for ((i = 0; i <= lead_idx; ++i)); do
         if ((negate_alg)); then
             printf 'A%s %s\n' "$i" "$(negate_decimal "${coeff[i]}")"
         else

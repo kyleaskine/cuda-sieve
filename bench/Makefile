@@ -586,12 +586,12 @@ mkcofbatch: mkcofbatch.c $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE
 clean:
 	rm -f bench fbtest fbgen fbgen_gpu sqgentest normscan dumpcmp mkcofbatch ckpttest stoptest runlogtest tunedtest autoparamtest slabtest multest xftest *.o *.d $(ARCH_STAMP) $(BOINC_STAMP) $(LINK_STAMP) $(GIT_STAMP) $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE_K_STAMP)
 
-.PHONY: all clean check ckptcheck stopcheck runlogcheck tunedcheck tunecheck autoparamcheck mulcheck xfcheck cofcheck chunkcheck chunksimcheck fbgencheck fbgpucheck sqgencheck walkcheck slabcheck skipcheck degradecheck
+.PHONY: all clean check ckptcheck stopcheck runlogcheck tunedcheck tunecheck autoparamcheck mulcheck xfcheck cofcheck chunkcheck chunksimcheck fbgencheck fbgpucheck sqgencheck walkcheck slabcheck skipcheck degradecheck jobcheck
 
 # `check` depended on fbtest alone, so the whole CUDA path -- kernels, the
 # cofactoriser, the pipeline -- could fail to compile while the gates reported
 # "all gates passed". Depend on `all`.
-check: all ckptcheck stopcheck runlogcheck tunedcheck tunecheck autoparamcheck mulcheck xfcheck cofcheck chunksimcheck fbgencheck sqgencheck walkcheck slabcheck
+check: all ckptcheck stopcheck runlogcheck tunedcheck tunecheck autoparamcheck mulcheck xfcheck cofcheck chunksimcheck fbgencheck sqgencheck walkcheck slabcheck jobcheck
 	./fbtest --fb1 ../oracle/c183.fb1
 
 # The cofactor products' gate (finding 153): cofac_arith.cuh's PTX mz_mul<3>
@@ -724,6 +724,15 @@ sqgencheck: sqgentest
 # change of method or a truncated parse fails here rather than in a band run.
 cofcheck: bench
 	@./cofcheck.sh
+
+# job_to_msieve.sh, which writes the polynomial msieve post-processes with.
+# No binary and no card: it is in `check` because its failure mode is SILENT
+# (a wrong A line still parses, and the relations still verify against the
+# SIEVER's polynomial, so nothing shows until the linear algebra returns only
+# trivial dependencies) and because nothing covered that file until a
+# present-but-empty coefficient was found becoming "A2 0" on 2026-12-22.
+jobcheck:
+	@cd .. && sh jobcheck.sh
 
 # The AUTO chunk controller. NOT in `check`: it needs its own build (the valve
 # bound has to be lowered before any healthy card can reach it) and a band of

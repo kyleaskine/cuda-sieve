@@ -21,6 +21,27 @@
 #             NAME=FLAGS, space-separated, commas for spaces in FLAGS,
 #             e.g. "B48=--ss-block-cut,48 F9216=--fill-blocks,9216";
 #             the ladders (below) do not step past -a arms
+#
+#             THE ROW TIER AT logI 16 (FILL_ROWS_I16_MIN_SMS, bench.h) is the
+#             open question this is most useful for. The threshold is a guess
+#             and its anchors go stale -- it was 64, drawn partly from finding
+#             107's "+1-3% fill" at c194 I16 on a 48-SM card, and replaying
+#             that same job on 2026-12-22 gave +165.8% fill, because two
+#             months of fill work made the walk the tier replaces much
+#             cheaper. To ask this card directly, at logI 16:
+#
+#               sh tune.sh -n -a "R0=--fill-rows,0 R4=--fill-rows,4 R8=--fill-rows,8" \
+#                   -- --pipeline --cofactor --poly JOB --logI 16 --qrange Q: --nq N
+#
+#             Both directions are given on purpose, so the informative arm is
+#             present whichever side of the threshold the card falls on: below
+#             it the default is 0 and R4/R8 ask whether it should be on, above
+#             it the default is 4 and R0 asks whether it should be off. Use -n
+#             while the answer is a threshold question and not a saved knob.
+#             These are NOT in the grid below: three more arms lengthen every
+#             tune on every card by several minutes, and tunecheck's -t
+#             budgets are calibrated to the grid's size.
+#
 #   -q        quick: stage 1, the ladders and the confirmation; no stage 2
 #   -t MIN    a time budget, in minutes. The confirmation stage's time is
 #             held back from the start (none when the tune cannot save:
@@ -217,6 +238,7 @@ SFA_DEF_SMS=30       # SLAB_FILL_DEFAULT_SMS, ... per this many SMs
 # ladder neighbours of tuned.h's card defaults that the grid lacks: timed only
 # where they are next to this card's default (tunecheck.sh section 47 checks
 # them against tuned.h).
+
 BLOCK_LADDER="40 48 64 96 128"
 BRACKET_ARMS="W2048 F294912 F1048576"
 ARMS_GIVEN=$ARMS
@@ -257,6 +279,18 @@ for a in $ARMS; do
   # what bench takes on its command line but the saved file would not
   case ",${a#*=}," in *,--fill-blocks,0,*)
     echo "tune: arm $nm: --fill-blocks 0 is bench's automatic grid, which a saved entry cannot hold; give a number"; exit 2 ;;
+  esac
+  # --fill-rows 0 takes the row tier away, and bench REFUSES the tier's
+  # sub-options without it (fill_rows_dependents). A refused arm fails in
+  # every round and voids the whole tune, so say so now rather than after
+  # the rounds. HERE and not in the grid filter above: that filter runs only
+  # when no -a was given, and --fill-rows,0 can only arrive through -a.
+  case ",${a#*=}," in *,--fill-rows,0,*)
+    for _b in --resieve-rows --fill-merge --fill-merge-cut --fill-row-bands; do
+      case " $* " in *" $_b "*)
+        echo "tune: arm $nm turns the row tier off (--fill-rows 0), but the job line gives $_b, which bench refuses without the tier; drop one of them"; exit 2 ;;
+      esac
+    done ;;
   esac
   dup=$(echo "${a#*=}" | tr , '\n' | grep -- '^--' | sort | uniq -d | head -1)
   [ -z "$dup" ] || { echo "tune: arm $nm gives $dup twice"; exit 2; }

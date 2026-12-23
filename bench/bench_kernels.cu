@@ -4633,15 +4633,29 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
         if (!ss_pack_ok(cfg->J)) {
             fprintf(stderr, "small sieve: J %u exceeds the packed table's %u\n",
                     cfg->J, SS_PK_GMAX);
-            return -1;   /* CK's convention in run_bench; there is no done: */
+            /* Leaves this run's device buffers, as every other error exit in
+             * run_bench does -- CK returns -1 outright and there is no done:
+             * label to unwind to. The process exits on a nonzero return, so
+             * the driver reclaims them. pipeline.cuh's twin of this guard DOES
+             * unwind, because prepare_q is called per q and must not leak. */
+            return -1;
         }
         {
             uint4 *hpk = (uint4 *)malloc((size_t)nsmall * 16);
+            cudaError_t perr;
             if (!hpk) { fprintf(stderr, "small sieve: out of memory for the packed table\n"); return -1; }
             for (uint32_t i = 0; i < nsmall; i++)
                 hpk[i] = ss_pack(hsp[i], hsrt[i], hsmag[i], hsg[i], hslp[i]);
-            CK(cudaMemcpy(D.spk, hpk, (size_t)nsmall * 16, cudaMemcpyHostToDevice));
+            /* Not CK: it returns on failure, which would step over the free.
+             * The copy is finished with hpk either way, so free first and
+             * report after. */
+            perr = cudaMemcpy(D.spk, hpk, (size_t)nsmall * 16, cudaMemcpyHostToDevice);
             free(hpk);
+            if (perr != cudaSuccess) {
+                fprintf(stderr, "small sieve: packed table upload: %s\n",
+                        cudaGetErrorString(perr));
+                return -1;
+            }
         }
         CK(cudaDeviceSynchronize());
         h_ms_xfer = host_ms() - h_ms_xfer;

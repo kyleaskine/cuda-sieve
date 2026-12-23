@@ -2149,7 +2149,12 @@ static int cf_run_rounds_mixed(const mz<4> *d_n, uint64_t lim, uint32_t lpb, uin
  *
  * 40x the derived default's B2 of ~15,000 and ~16x below the 10^7 of the one
  * configuration known to trip a watchdog; see the warning site for why this
- * is a judgement rather than a measurement. */
+ * is a judgement rather than a measurement.
+ *
+ * Compared against the SPAN stage 2 walks, b2 - cf_ecm_s2_lo(b1), and not
+ * against b2: stage 2 starts at max(b1, D/2), so for the small B1 of every
+ * derived configuration the two are the same to within 30, while a
+ * deliberately high-B1 pair is no longer warned about work it does not do. */
 #define COF_S2_B2_WATCHDOG_WARN  600000u
 
 /* The floor is `blocks * threads`: one record per thread, and never less.
@@ -2271,7 +2276,19 @@ static int cf_ecm_dev_init(cf_ecm_dev_t *E, uint32_t b1, uint32_t b2,
      * derived default and well below the one value known to fail, and it
      * warns rather than refuses because a fast card runs these settings
      * perfectly well. Do not restate it as a supported limit. */
-    if (b2 > COF_S2_B2_WATCHDOG_WARN)
+    /* The SPAN stage 2 actually walks, not B2 itself: it starts at
+     * cf_ecm_s2_lo(b1), so a high-B1 pair does far less stage-2 work than its
+     * B2 suggests. --ecm-b1 500000 --ecm-b2 700000 is ~3,300 giant steps, a
+     * third of the 10,000 this threshold stands for, and warning there names
+     * a figure that contradicts the warning's own reason to exist. Still
+     * D-independent, which is the point of keying on a B2 scale rather than
+     * on the giant-step count (see COF_S2_B2_WATCHDOG_WARN): the span is a
+     * B2-scale quantity too. The subtraction is guarded because both are
+     * unsigned and a plan with no stage 2 at all has b2 <= lo. */
+    {
+        const uint32_t s2_lo = cf_ecm_s2_lo(b1);
+        const uint32_t s2_span = b2 > s2_lo ? b2 - s2_lo : 0u;
+    if (s2_span > COF_S2_B2_WATCHDOG_WARN)
         fprintf(stderr, "  cofactor queue: WARNING: side %d: %u giant steps/curve"
                 " x %u curves is far above the derived default (~50-560"
                 " steps at B1 100-1120). --cof-chunk bounds a launch by"
@@ -2281,6 +2298,7 @@ static int cf_ecm_dev_init(cf_ecm_dev_t *E, uint32_t b1, uint32_t b2,
                 " (cudaErrorLaunchTimeout, or \"unspecified launch"
                 " failure\" on AMD). Lower --ecm-b2 if tasks fail that"
                 " way.\n", side, E->s2nv, curves);
+    }
     return 0;
 fail:
     free(h_prac); free(h_s2mask);

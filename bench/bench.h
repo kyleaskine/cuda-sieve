@@ -683,8 +683,10 @@ typedef struct {
     /* --fill-rows N: bucketed moduli q < N*I are filled row by row in bands
      * (k_fill_rows) instead of one thread walking all xmax/q of their hits,
      * which is what sets k_fill_atomic's tail (finding 105 follow-up).
-     * Output-identical by construction. 0 = off; default 4 at logI <= 15
-     * (bench_main resolves -1). --fill-row-bands sets the bands per slab;
+     * Output-identical by construction. 0 = off; default 4 at logI <= 15, and
+     * at logI 16 the card's call (FILL_ROWS_I16_MIN_SMS: bench_main resolves
+     * -1 to FILL_ROWS_CARD, and that to 4 or 0 once the device is known).
+     * --fill-row-bands sets the bands per slab;
      * 0 = one per FILL_ROW_RUN rows. */
     int      fill_rows;
     int      fill_row_bands;
@@ -1184,6 +1186,62 @@ static inline int fill_blocks_auto(const bench_cfg_t *cfg)
 #define ROWRT_NONE           0xFFFFFFFFu
 /* --resieve-rows is on by default at logI <= this (finding 107). */
 #define RESIEVE_ROWS_LOGI_MAX   13
+/* --fill-rows at logI 16 is the CARD's call and not logI's, so bench_main
+ * parks cfg.fill_rows at FILL_ROWS_CARD through the argument defaults and
+ * settles it at the device query, where the card is first known.
+ *
+ * The tail the row tier removes is one thread's walk of xmax/I dependent
+ * steps -- the same time on any card -- while the bulk of the fill finishes
+ * sooner the more SMs there are. So the tier pays at logI 16 on a wide card
+ * and not on a narrow one: -15% fill, -8.7% band on a 128-SM RTX 4090
+ * (2,1147+, 420 q, byte-identical; 2 / 4 / 8 / 16 rows measured 142.2 / 139.5
+ * / 140.5 / 143.2 ms/q), and -16.4% wall / -29.1% fill on a 132-SM H200.
+ *
+ * 100, RAISED FROM 64 ON 2026-12-22, and still a guess. 64 was interpolated
+ * between those wide cards and finding 107's 48-SM anchor, "neutral to +1-3%
+ * fill" at c194 I16. THAT ANCHOR NO LONGER REPRODUCES. Replayed on a 48-SM
+ * RTX 5070 against current HEAD, same job, bench's own geometry, three
+ * interleaved rounds:
+ *
+ *                     wall ms/q    fill ms/q
+ *   c194 logI 15        -5.24%      -19.20%     <- finding 107 said -5.5%
+ *   c194 logI 16       +17.30%     +165.77%     <- finding 107 said +1-3%
+ *
+ * The logI 15 arm reproduces finding 107 almost exactly, so the replay is
+ * sound and it is the I16 datapoint specifically that has moved -- two months
+ * of fill work (findings 129, 131, 145, 171) made the walk the tier replaces
+ * much cheaper, so the tier now loses to it by far more on a narrow card.
+ * nfs +19.5%, snfs301 +23.2% and AS276 +18.3% wall agree. --fill-merge is not
+ * the cause: with it off the cost is the same (+19.37% vs +19.23% on nfs).
+ *
+ * So the measured interval is not [-1%, -9%] across 48..128 SMs but
+ * [+17%, -9%], and a linear reading of it crosses zero near 100 rather than
+ * 64 -- hence this value. The mechanism is not linear in SMs and 100 is no
+ * better measured than 64 was; what has changed is the direction of the
+ * error. The cost of setting this too LOW is now known to be about a fifth
+ * of throughput (a 4080 at 76 SMs or a 5080 at 84 would have been switched
+ * on by 64), while setting it too HIGH only forfeits a gain. Until a card
+ * between 84 and 128 SMs is timed, prefer the side that cannot lose.
+ *
+ * tune.sh's R0/R4 arms measure this on whatever card it runs on; a 5080 (84
+ * SMs) is the next datapoint. The wide-card anchors above are from 2026-12-01
+ * and have NOT been replayed against current HEAD, so they may have moved
+ * too -- in which case this threshold moves again.
+ *
+ * An SM count rather than a tuned_card_defaults row, which is where this
+ * build's other card-dependent defaults live: the two measured cards differ
+ * in architecture AND in width, and the mechanism above is the width one.
+ * Keying it on compute capability would record the measurement as a fact
+ * about sm_89 against sm_120, which it is not.
+ *
+ * Overridable, like the tree's other measured-not-derived constants: a
+ * threshold whose own comment calls it a guess has to be movable from a -D
+ * for the sweep that moves it, and a bare #define would silently WIN against
+ * that -D rather than being overridden by it. */
+#ifndef FILL_ROWS_I16_MIN_SMS
+#define FILL_ROWS_I16_MIN_SMS   100
+#endif
+#define FILL_ROWS_CARD          (-2)
 #define BENCH_STR_(x) #x
 #define BENCH_STR(x)  BENCH_STR_(x)
 /* Concurrency test only (item 1). Each workspace is a full bucket array, so

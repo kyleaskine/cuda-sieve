@@ -327,7 +327,9 @@ static void usage(void)
 "                   array and is refused if it does not fit [off]\n"
 "  --fill-rows N    --pipeline only; fill bucketed q < N*I row by row in\n"
 "                   bands rather than one thread per q. 0 = off\n"
-"                   [4 at logI <= 15, else 0]\n"
+"                   [4 at logI <= 15; at logI 16 the card decides, 4 from\n"
+"                   " BENCH_STR(FILL_ROWS_I16_MIN_SMS) " SMs and 0 below;\n"
+"                   0 above logI 16]\n"
 "  --fill-row-bands N  row bands per slab for --fill-rows; 0 = auto  [0]\n"
 "  --fill-merge / --no-fill-merge  one slab per q: the row tier and the walk\n"
 "                   in one launch, blocks interleaved, for less wall. Takes\n"
@@ -1701,7 +1703,18 @@ static int auto_probe_candidate(const poly_t *POLY, const cudaDeviceProp *prop,
     if (!base_cfg->cof_limbs)  pcfg.cof_limbs  = 0;
 
     /* Resolve geometry-dependent pipeline defaults identically to main(). */
-    if (pcfg.fill_rows < 0)    pcfg.fill_rows    = (pcfg.logI <= 15) ? 4 : 0;
+    /* logI 16 is the card's call (FILL_ROWS_I16_MIN_SMS; bench.h). This path
+     * is NOT the argument block: prop is already in hand, so it resolves here
+     * and no FILL_ROWS_CARD sentinel ever exists in pcfg -- the readers just
+     * below, and slab_fill_ahead further down, see a settled value. Keeping
+     * the old logI-only rule here would have --auto calibrate its logI 16
+     * candidates against a row tier the real run switches ON, which is the
+     * one thing a calibration must not do. */
+    if (pcfg.fill_rows < 0)
+        pcfg.fill_rows = pcfg.logI <= 15 ? 4
+                       : (pcfg.logI == 16 &&
+                          prop->multiProcessorCount >= FILL_ROWS_I16_MIN_SMS)
+                         ? 4 : 0;
     if (pcfg.resieve_rows < 0) pcfg.resieve_rows = (pcfg.fill_rows && pcfg.logI <= RESIEVE_ROWS_LOGI_MAX) ? 1 : 0;
     if (pcfg.fill_merge < 0)   pcfg.fill_merge   = (pcfg.fill_rows && !pcfg.fill_concurrent) ? 1 : 0;
     if (pcfg.fill_gate < 0)    pcfg.fill_gate    = (!pcfg.fill_concurrent) ? 1 : 0;
@@ -2522,6 +2535,55 @@ static int auto_calibrate_gpu(const poly_t *POLY, const auto_pins_t *pins,
 done:
     auto_fb_cache_free(&fb_cache);
     return cal_rc;
+}
+
+/* The row tier's dependents: --fill-merge's default, and the sub-options that
+ * are refused rather than ignored when the tier is off -- a sub-option without
+ * its option is a run quoted as something it was not.
+ *
+ * ONE definition and two call sites, because --fill-rows' default at logI 16
+ * is the CARD's (FILL_ROWS_I16_MIN_SMS) and does not settle with the rest of
+ * the argument defaults: it settles at the device query, some six hundred
+ * lines later. Two copies of these five tests would be two copies that drift.
+ * Returns nonzero when the caller should return 1. */
+static int fill_rows_dependents(bench_cfg_t *cfg, int fill_row_bands_set)
+{
+    /* --fill-merge (finding 150): wherever the row tier is, but for
+     * --fill-concurrent, whose sides have streams of their own. Several slabs
+     * per q turn it off in run_pipeline_impl, which says so. */
+    if (cfg->fill_merge < 0)
+        cfg->fill_merge = (cfg->pipeline && cfg->fill_rows &&
+                           !cfg->fill_concurrent) ? 1 : 0;
+    /* Under --pipeline only: without it these all resolve off, and the
+     * pipeline_only check names the real cause. */
+    if (!cfg->pipeline) return 0;
+    if (!cfg->fill_rows) {
+        if (fill_row_bands_set) {
+            fprintf(stderr, "--fill-row-bands needs the row tier; it is off"
+                    " (--fill-rows 0, logI > 16, or logI 16 on a card with"
+                    " fewer than %d SMs)\n", FILL_ROWS_I16_MIN_SMS);
+            return 1;
+        }
+        if (cfg->resieve_rows) {
+            fprintf(stderr, "--resieve-rows uses the --fill-rows tier; give both\n");
+            return 1;
+        }
+        if (cfg->fill_merge) {
+            fprintf(stderr, "--fill-merge needs the row tier; it is off"
+                    " (--fill-rows 0, logI > 16, or logI 16 on a card with"
+                    " fewer than %d SMs)\n", FILL_ROWS_I16_MIN_SMS);
+            return 1;
+        }
+    }
+    if (cfg->fill_merge && cfg->fill_concurrent) {
+        fprintf(stderr, "--fill-merge and --fill-concurrent exclude each other\n");
+        return 1;
+    }
+    if (cfg->fill_merge_cut && !cfg->fill_merge) {
+        fprintf(stderr, "--fill-merge-cut needs --fill-merge; it is off\n");
+        return 1;
+    }
+    return 0;
 }
 
 /* `outcome` is an OUT-PARAMETER and not the return value, because the return
@@ -3909,16 +3971,16 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
      *   - the gate whenever the sides run back to back. --fill-concurrent
      *     overlaps them, so there the default is off and an explicit
      *     --fill-gate is refused below. */
+    /* logI 16 is the card's call and parks at FILL_ROWS_CARD; see bench.h and
+     * the device query below. Everything here that reads cfg.fill_rows must
+     * therefore test it as > 0 or defer, because the sentinel is truthy. */
     if (cfg.fill_rows < 0)
-        cfg.fill_rows = (cfg.pipeline && cfg.logI <= 15) ? 4 : 0;
+        cfg.fill_rows = !cfg.pipeline ? 0
+                      : cfg.logI <= 15 ? 4
+                      : cfg.logI == 16 ? FILL_ROWS_CARD : 0;
     if (cfg.resieve_rows < 0)
-        cfg.resieve_rows = (cfg.fill_rows &&
+        cfg.resieve_rows = (cfg.fill_rows > 0 &&
                             cfg.logI <= RESIEVE_ROWS_LOGI_MAX) ? 1 : 0;
-    /* --fill-merge (finding 150): wherever the row tier is, but for
-     * --fill-concurrent, whose sides have streams of their own. Several slabs
-     * per q turn it off in run_pipeline_impl, which says so. */
-    if (cfg.fill_merge < 0)
-        cfg.fill_merge = (cfg.pipeline && cfg.fill_rows && !cfg.fill_concurrent) ? 1 : 0;
     if (cfg.fill_gate < 0)
         cfg.fill_gate = (cfg.pipeline && !cfg.fill_concurrent) ? 1 : 0;
     /* --resieve-scan: wherever the gate is, since only gated side-0 records
@@ -3952,28 +4014,12 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
      * whose side 0 would be issued before side 1's bitmap exists, is a run
      * quoted as something it was not. Under --pipeline only: without it these
      * all resolve off, and the pipeline_only check below names the real cause. */
-    if (cfg.pipeline && fill_row_bands_set && !cfg.fill_rows) {
-        fprintf(stderr, "--fill-row-bands needs the row tier; it is off"
-                " (--fill-rows 0, or logI > 15)\n");
-        return 1;
-    }
-    if (cfg.pipeline && cfg.resieve_rows && !cfg.fill_rows) {
-        fprintf(stderr, "--resieve-rows uses the --fill-rows tier; give both\n");
-        return 1;
-    }
-    if (cfg.pipeline && cfg.fill_merge && !cfg.fill_rows) {
-        fprintf(stderr, "--fill-merge needs the row tier; it is off"
-                " (--fill-rows 0, or logI > 15)\n");
-        return 1;
-    }
-    if (cfg.pipeline && cfg.fill_merge && cfg.fill_concurrent) {
-        fprintf(stderr, "--fill-merge and --fill-concurrent exclude each other\n");
-        return 1;
-    }
-    if (cfg.pipeline && cfg.fill_merge_cut && !cfg.fill_merge) {
-        fprintf(stderr, "--fill-merge-cut needs --fill-merge; it is off\n");
-        return 1;
-    }
+    /* The row tier's own five go through fill_rows_dependents, and at logI 16
+     * they wait for the card: --fill-merge's default and every one of the five
+     * answers turns on whether the tier is on, which FILL_ROWS_CARD says is
+     * not yet known. */
+    if (cfg.fill_rows != FILL_ROWS_CARD &&
+        fill_rows_dependents(&cfg, fill_row_bands_set)) return 1;
     if (cfg.pipeline && cfg.fill_skip57 > 0 && cfg.sieve_skip != 2) {
         fprintf(stderr, "--fill-skip57 needs --sieve-skip 2\n");
         return 1;
@@ -4455,6 +4501,24 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
             cfg.fill_blocks_card = card_def.fill_blocks;
         }
 
+        /* --fill-rows at logI 16: the one row-tier default that is the
+         * card's rather than logI's (FILL_ROWS_I16_MIN_SMS; bench.h carries
+         * the measurement, and why it is an SM count and not a
+         * tuned_card_defaults row). Settled HERE, where the card is first
+         * known and BEFORE saved tuning, so tuned_step's claim to see a
+         * resolved configuration stays true and everything below it reads one
+         * answer. Its dependents -- --fill-merge's default and the five
+         * refusals -- could not be answered in the argument block, and follow
+         * it now. */
+        if (cfg.fill_rows == FILL_ROWS_CARD) {
+            cfg.fill_rows = prop.multiProcessorCount >= FILL_ROWS_I16_MIN_SMS
+                          ? 4 : 0;
+            printf("--fill-rows %d at logI 16 (%d SMs; on from %d)\n",
+                   cfg.fill_rows, prop.multiProcessorCount,
+                   FILL_ROWS_I16_MIN_SMS);
+            if (fill_rows_dependents(&cfg, fill_row_bands_set)) return 1;
+        }
+
         /* Saved tuning: the pipeline only. The harness reproduces RESULTS
          * numbers and must not pick up a machine's tuning. */
         if (cfg.pipeline)
@@ -4505,7 +4569,8 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
          * architecture where it won, sm_120 (tuned_card_defaults: the RTX
          * 5070 -7.2% on the I16 NFS@Home job, finding 160; the 5060 -4.44%,
          * STATUS row 44), under --q-pipeline, and with no row tier
-         * (--fill-rows; 0 at I16), whose kernels the ahead fill does not
+         * (--fill-rows; at I16 that is the card's call and 0 only below
+         * FILL_ROWS_I16_MIN_SMS SMs), whose kernels the ahead fill does not
          * confine. Its grid is a count of slots per SM (SLAB_FILL_BLOCKS_DEFAULT
          * per SLAB_FILL_DEFAULT_SMS, scaled), and at three times the right
          * grid it lost to off. Ada and the 3060 lost with it beside their best
