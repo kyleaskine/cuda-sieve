@@ -237,6 +237,55 @@ static inline int ss_one_step_fits(uint64_t m, uint32_t jmax, uint32_t logI)
         < (1ull << 31);
 }
 
+#ifdef __CUDACC__   /* uint4 is a CUDA vector type: slabtest.cpp compiles
+                     * this header with the HOST C++ compiler, which has no
+                     * cuda_runtime.h and so no uint4. Nothing outside an
+                     * nvcc translation unit packs or unpacks the table --
+                     * pipeline.cuh does the host-side packing and is itself
+                     * nvcc-only -- so guarding costs nothing. The file
+                     * already uses this guard at lines 97, 426 and 442. */
+/* ---- row 79: the packed small-sieve table (spk) ----------------------
+ *
+ * One 16-byte load per entry in place of several from separate arrays. Lives
+ * here for the same reason ss_magic_build does: the host packs and the device
+ * unpacks, and a duplicated layout can compile and test clean while silently
+ * assigning different meanings to the same word.
+ *
+ * TWO MEANINGS, BY INDEX RANGE -- exactly the convention sp/srt/smag already
+ * follow, not a new hazard. For an entry the thread tier handles with row 74's
+ * Q32 fixed point (index >= nwrp when ss_phase is set) the word triple is
+ * already packed by the host, and spk carries it verbatim with .w unused. For
+ * every other entry spk is {m, rt, reciprocal, g | lp << 24}: four loads plus
+ * the separate 16-bit log become one.
+ *
+ * Clamping g is exact while J <= SS_PK_GMAX: a g above J divides only row 0,
+ * and there j / g is 0 for the true g and the clamped one alike, so the hit
+ * set is unchanged. ss_pack_ok is the guard, checked where the table is built
+ * rather than trusted. Logs are the factor base's 8-bit logp. */
+#define SS_PK_GMAX 0xFFFFFFu
+static inline int ss_pack_ok(uint32_t J) { return J <= SS_PK_GMAX; }
+
+/* The ordinary entry: four fields plus the log. */
+static inline uint4 ss_pack(uint32_t m, uint32_t rt, uint32_t mag,
+                            uint32_t g, uint32_t lp)
+{
+    uint4 t;
+    t.x = m; t.y = rt; t.z = mag;
+    t.w = (g < SS_PK_GMAX ? g : SS_PK_GMAX) | ((lp & 0xFFu) << 24);
+    return t;
+}
+
+/* The row-74 phase entry: meta already holds (m-1) | ((g-1) << 16) |
+ * (lp << 24), so it is carried through untouched. .w is zero and unread --
+ * 16 bytes where 12 would do, traded for one load in place of three. */
+static inline uint4 ss_pack_phase(uint32_t meta, uint32_t root, uint32_t unit)
+{
+    uint4 t;
+    t.x = meta; t.y = root; t.z = unit; t.w = 0u;
+    return t;
+}
+#endif  /* __CUDACC__ */
+
 static inline void ss_magic_build(uint32_t m, uint32_t jmax, uint32_t logI,
                                   int two_step, uint32_t *magic)
 {

@@ -932,21 +932,25 @@ __device__ __forceinline__ uint32_t ss_first(uint32_t p, uint32_t rt,
  * modulus whose hits in an even row all fall on even i. */
 template <bool TWO = false>
 __device__ __forceinline__ uint32_t ss_setup(uint32_t e,
-                                             const uint32_t *__restrict sp,
-                                             const uint32_t *__restrict srt,
-                                             const uint32_t *__restrict sg,
-                                             const uint32_t *__restrict smag,
+                                             const uint4 *__restrict spk,
                                              uint32_t j, int32_t ilo,
                                              uint32_t kshift, int evenrow,
-                                             uint32_t *mm_out)
+                                             uint32_t *mm_out,
+                                             uint32_t *lp_out = nullptr)
 {
-    /* All four loads before the g test, so they go out together: an entry
-     * costs one L2 round trip, not two. The tables do not fit in the L1 left
-     * beside apply's shared memory, and the thread tier pays this once per
-     * entry per region (finding 110). An entry with g not dividing j loads
-     * two words it does not use; they share its lines anyway. */
-    const uint32_t m = sp[e], g = sg[e], rt = srt[e];
-    const uint32_t mg = smag ? smag[e] : 0u;
+    /* ROW 79: ONE 16-BYTE LOAD per entry (ss_pack in td.cuh), where this used
+     * to issue four from four arrays and the caller a fifth for the log. The
+     * four were already issued together, so an entry cost one L2 round trip
+     * either way; what the pack removes is four issue slots and three of the
+     * four cache lines it touched. The tables do not fit in the L1 left beside
+     * apply's shared memory and the thread tier pays this once per entry per
+     * region (finding 110), so apply is issue-bound here and that is the win.
+     * An entry with g not dividing j still loads words it does not use -- they
+     * are in the same 16 bytes now rather than merely the same lines. */
+    const uint4 t = spk[e];
+    const uint32_t m = t.x, rt = t.y, mg = t.z;
+    const uint32_t g = t.w & SS_PK_GMAX;
+    if (lp_out) *lp_out = t.w >> 24;
     *mm_out = 0;
     if (g > 1 && (j % g)) return 0;
     uint32_t c0 = ss_first<TWO>(m, rt, g > 1 ? j / g : j, ilo, mg, kshift);
@@ -1113,6 +1117,7 @@ __device__ __forceinline__ uint32_t ss_fold_word(const uint32_t *__restrict sp,
                                                  const uint32_t *__restrict sg,
                                                  const uint16_t *__restrict slp,
                                                  const uint32_t *__restrict smag,
+                                                 const uint4 *__restrict spk,
                                                  uint32_t nfold, uint32_t j,
                                                  int32_t ilo, int logI,
                                                  int evenrow, uint32_t tid)
@@ -1126,7 +1131,7 @@ __device__ __forceinline__ uint32_t ss_fold_word(const uint32_t *__restrict sp,
         uint32_t pk = 0;
         if (e < nfold) {
             uint32_t mm;
-            const uint32_t c0 = ss_setup(e, sp, srt, sg, smag, j, ilo, kshift,
+            const uint32_t c0 = ss_setup(e, spk, j, ilo, kshift,
                                          evenrow, &mm);
             if (mm) pk = c0 | (mm << 8) | ((uint32_t)slp[e] << 16);
         }
@@ -1165,6 +1170,7 @@ __device__ __forceinline__ void ss_table_build(uint32_t *T,
                                                const uint32_t *__restrict sg,
                                                const uint16_t *__restrict slp,
                                                const uint32_t *__restrict smag,
+                                               const uint4 *__restrict spk,
                                                uint32_t e0, uint32_t ntab,
                                                uint32_t j, int32_t ilo, int logI,
                                                int evenrow, uint32_t tid,
@@ -1178,10 +1184,10 @@ __device__ __forceinline__ void ss_table_build(uint32_t *T,
     for (uint32_t i = warp; i < ntab; i += nwarps) {
         const uint32_t e = e0 + i;
         uint32_t mm;
-        const uint32_t c0 = ss_setup(e, sp, srt, sg, smag, j, ilo, kshift,
+        const uint32_t c0 = ss_setup(e, spk, j, ilo, kshift,
                                      evenrow, &mm);
         if (!mm) continue;
-        const bool inB = ss_tab_of(sp[e]) == 1;
+        const bool inB = ss_tab_of(spk[e].x) == 1;   /* row 79: same word ss_setup read */
         const uint32_t ncell = CPW * (inB ? SS_TAB_B_WORDS : SS_TAB_A_WORDS);
         const uint32_t lp = slp[e];
         uint32_t *Tb = T + (inB ? SS_TAB_A_WORDS : 0u);
@@ -1197,6 +1203,7 @@ __device__ void sieve_small(uint32_t *S, uint32_t region, int logI, int log_regi
                             const uint32_t *__restrict sg,
                             const uint16_t *__restrict slp,
                             const uint32_t *__restrict smag,
+                            const uint4 *__restrict spk,
                             uint32_t nsmall, uint32_t nblk, uint32_t nwrp,
                             uint32_t nsplit, uint32_t nlead,
                             uint32_t tid, uint32_t nth, uint32_t j_base,
@@ -1232,7 +1239,7 @@ __device__ void sieve_small(uint32_t *S, uint32_t region, int logI, int log_regi
      * position in the row. See pl_transform_gen. ss_setup is that per-row
      * setup, shared by all three tiers so they cannot sieve different position
      * sets. */
-    #define SS_SETUP(e, MM) ss_setup((e), sp, srt, sg, smag, j, ilo, kshift, evenrow, &(MM))
+    #define SS_SETUP(e, MM) ss_setup((e), spk, j, ilo, kshift, evenrow, &(MM))
 
     /* WHOLE-BLOCK TIER (m < the block cut), setup shared by shuffle. An entry's
      * setup is the same for every thread in the block, and the per-warp form
@@ -1344,9 +1351,13 @@ __device__ void sieve_small(uint32_t *S, uint32_t region, int logI, int log_regi
          * (lp<<24), srt[e] = round(2^32 * rt / m), smag[e] = round(2^32 / m).
          * One loop, 3 coalesced loads instead of 5, no two-step tail. */
         for (uint32_t e = nwrp + tid; e < nsmall; e += nth) {
-            const uint32_t meta = sp[e];
-            const uint32_t root = srt[e];
-            const uint32_t unit = smag[e];
+            /* ROW 79: one 16-byte load where row 74 issued three 32-bit ones.
+             * ss_pack_phase carries the same triple with .w unused -- 16 bytes
+             * uploaded where 12 would do, for one load instead of three. */
+            const uint4 pk = spk[e];
+            const uint32_t meta = pk.x;
+            const uint32_t root = pk.y;
+            const uint32_t unit = pk.z;
             const uint32_t m  = (meta & 0xFFFFu) + 1u;
             const uint32_t g  = ((meta >> 16) & 0xFFu) + 1u;
             const uint32_t lp = meta >> 24;
@@ -1369,11 +1380,12 @@ __device__ void sieve_small(uint32_t *S, uint32_t region, int logI, int log_regi
             if (nsplit < nsmall) __trap();
         }
         for (uint32_t e = nwrp + tid; e < nsmall; e += nth) {
-            const uint32_t lp = slp[e];
-            uint32_t mm;
+            /* lp comes out of the same 16 bytes (ss_pack puts it in .w's top
+             * byte), so the separate 16-bit slp load is gone from this tier. */
+            uint32_t mm, lp = 0;
             const uint32_t c0 = (SSTAIL && e >= nsplit)
-                ? ss_setup<true>(e, sp, srt, sg, smag, j, ilo, kshift, evenrow, &mm)
-                : SS_SETUP(e, mm);
+                ? ss_setup<true>(e, spk, j, ilo, kshift, evenrow, &mm, &lp)
+                : ss_setup(e, spk, j, ilo, kshift, evenrow, &mm, &lp);
             if (!mm) continue;
             for (uint32_t c = c0; c < width; c += mm)
                 ss_add<CELLBITS,ATOMIC>(S, c, lp);
@@ -1590,6 +1602,7 @@ __device__ __forceinline__ void apply_region_dense(
                         const uint32_t *__restrict sp, const uint32_t *__restrict srt,
                         const uint32_t *__restrict sg, const uint16_t *__restrict slp,
                         const uint32_t *__restrict smag,
+                        const uint4 *__restrict spk,
                         uint32_t nsmall, uint32_t nblk, uint32_t nwrp,
                         uint32_t nsplit, uint32_t nfold, uint32_t ntab,
                         uint32_t probe_x, uint32_t *__restrict probe_out,
@@ -1617,7 +1630,7 @@ __device__ __forceinline__ void apply_region_dense(
      * this thread adds to every word it initialises (ss_fold_word). nfold is
      * 0 without small primes or under --no-tiny-fold. */
     const uint32_t fw = nfold
-        ? ss_fold_word<CELLBITS>(sp, srt, sg, slp, smag, nfold, jblk,
+        ? ss_fold_word<CELLBITS>(sp, srt, sg, slp, smag, spk, nfold, jblk,
                                  (int32_t)(xbase & Imask) - Ihalf, logI,
                                  sieve_skip && !(jblk & 1u), tid)
         : 0u;
@@ -1628,7 +1641,7 @@ __device__ __forceinline__ void apply_region_dense(
      * small primes, under --no-tiny-table, or when no tabled modulus hits. */
     const uint32_t *T = sm + nword;
     if (ntab) {
-        ss_table_build<CELLBITS>(sm + nword, sp, srt, sg, slp, smag, nfold, ntab,
+        ss_table_build<CELLBITS>(sm + nword, sp, srt, sg, slp, smag, spk, nfold, ntab,
                                  jblk, (int32_t)(xbase & Imask) - Ihalf, logI,
                                  sieve_skip && !(jblk & 1u), tid, nth);
         __syncthreads();
@@ -1913,7 +1926,7 @@ __device__ __forceinline__ void apply_region_dense(
     /* ---- small primes: line-sieved straight into the same shared region ---- */
     if (nsmall)
         sieve_small<CELLBITS, ATOMIC, SLABBED, SSTAIL, PHASE>(S, b, logI, log_region, sp, srt, sg, slp,
-                                               smag,
+                                               smag, spk,
                                                nsmall, nblk, nwrp, nsplit, nfold + ntab,
                                                tid, nth, j_base,
                                                sieve_skip);
@@ -2099,6 +2112,7 @@ void k_apply(const uint32_t *__restrict buckets,
              const uint32_t *__restrict sp, const uint32_t *__restrict srt,
              const uint32_t *__restrict sg, const uint16_t *__restrict slp,
              const uint32_t *__restrict smag,
+             const uint4 *__restrict spk,
              uint32_t nsmall, uint32_t nblk, uint32_t nwrp,
              uint32_t nsplit, uint32_t nfold, uint32_t ntab,
              uint32_t probe_x, uint32_t *__restrict probe_out,
@@ -2111,7 +2125,7 @@ void k_apply(const uint32_t *__restrict buckets,
     apply_region_dense<CELLBITS, ATOMIC, NORMMODE, SLABBED, SSTAIL, NGATE, PHASE>(
         sm, blockIdx.x, buckets, cnt, lay, logI, log_region,
         N, CINIT, THRESH, tconst, dump, nsurv, dbg_cells, dbg_region,
-        sp, srt, sg, slp, smag, nsmall, nblk, nwrp, nsplit, nfold, ntab,
+        sp, srt, sg, slp, smag, spk, nsmall, nblk, nwrp, nsplit, nfold, ntab,
         probe_x, probe_out, survbits, not_both_even, sieve_skip, j_base, ngate,
         rec_shift);
 }
@@ -2146,6 +2160,7 @@ void k_apply_ovf_dense(const uint32_t *__restrict d_novf,
                        const uint32_t *__restrict sp, const uint32_t *__restrict srt,
                        const uint32_t *__restrict sg, const uint16_t *__restrict slp,
                        const uint32_t *__restrict smag,
+                       const uint4 *__restrict spk,
                        uint32_t nsmall, uint32_t nblk, uint32_t nwrp,
                        uint32_t nsplit, uint32_t nfold, uint32_t ntab,
                        uint32_t *__restrict survbits, int not_both_even,
@@ -2165,7 +2180,7 @@ void k_apply_ovf_dense(const uint32_t *__restrict d_novf,
         apply_region_dense<16, 1, NORM_HORNER, SLABBED, SSTAIL, true>(
             sm, b, buckets, cnt, lay, logI, log_region,
             N, CINIT, THRESH, tconst, nullptr, nsurv, nullptr, 0xFFFFFFFFu,
-            sp, srt, sg, slp, smag, nsmall, nblk, nwrp, nsplit, nfold, ntab,
+            sp, srt, sg, slp, smag, spk, nsmall, nblk, nwrp, nsplit, nfold, ntab,
             0xFFFFFFFFu, nullptr, survbits, not_both_even, sieve_skip, j_base, ngate,
             rec_shift);
         __syncthreads();
@@ -2254,6 +2269,7 @@ void k_apply_sparse(const uint32_t *__restrict buckets,
                     const uint32_t *__restrict sp, const uint32_t *__restrict srt,
                     const uint32_t *__restrict sg, const uint16_t *__restrict slp,
                     const uint32_t *__restrict smag,
+                    const uint4 *__restrict spk,
                     uint32_t nsmall, uint32_t nblk, uint32_t nwrp,
                     uint32_t nsplit,
                     uint32_t *__restrict survbits, int not_both_even,
@@ -2419,7 +2435,7 @@ void k_apply_sparse(const uint32_t *__restrict buckets,
         const int evenrow_r = sieve_skip && !(jr & 1u);
         uint32_t c0 = 0u, mm = 0u, lp = 0u;
         if (nsmall && lane < ntiny_lim) {
-            c0 = ss_setup(lane, sp, srt, sg, smag, jr, -Ihalf, kshift, evenrow_r, &mm);
+            c0 = ss_setup(lane, spk, jr, -Ihalf, kshift, evenrow_r, &mm);
             if (mm) lp = slp[lane];
         }
         uint32_t badd = (mm == 1u) ? lp : 0u;
@@ -2495,7 +2511,7 @@ void k_apply_sparse(const uint32_t *__restrict buckets,
                     uint32_t pk = 0u, lp = 0u;
                     if (e < nwrp_sp) {
                         uint32_t mm;
-                        const uint32_t c0 = ss_setup(e, sp, srt, sg, smag, jr, -Ihalf,
+                        const uint32_t c0 = ss_setup(e, spk, jr, -Ihalf,
                                                      kshift, evenrow_r, &mm);
                         if (mm) { pk = c0 | (mm << 16); lp = slp[e]; }
                     }
@@ -2524,9 +2540,16 @@ void k_apply_sparse(const uint32_t *__restrict buckets,
         for (uint32_t base = nwrp_sp; base < nsmall; base += nth) {
             const uint32_t e = base + ((base == nwrp_sp) ? tid_rev : tid);
             if (e >= nsmall) continue;
-            const uint32_t lp = slp[e];
-            const uint32_t m = sp[e], g = sg[e], rt = srt[e];
-            const uint32_t mg = smag ? smag[e] : 0u;
+            /* ROW 79: one 16-byte load for all five fields. This tier does
+             * its own two-row setup rather than calling ss_setup, so the pack
+             * is unpacked by hand here -- the field positions are ss_pack's
+             * and must not drift from it. --sparse-apply is a side-0 path and
+             * row 74's phase tier is side 1 only, so an entry here always
+             * carries the ordinary meaning, never ss_pack_phase's. */
+            const uint4 pk_e = spk[e];
+            const uint32_t m = pk_e.x, rt = pk_e.y, mg = pk_e.z;
+            const uint32_t g = pk_e.w & SS_PK_GMAX;
+            const uint32_t lp = pk_e.w >> 24;
             uint32_t c0_0 = 0u, mm_0 = 0u, c0_1 = 0u, mm_1 = 0u;
             if (g == 1u) {
                 uint32_t raw = (SSTAIL && e >= nsplit)
@@ -2855,6 +2878,7 @@ struct dev_bufs {
     uint16_t *dbg;
     uint32_t *sp, *srt, *sg;
     uint32_t *smag;
+    uint4    *spk;              /* row 79: ss_pack of the above */
     uint16_t *slp;
     uint8_t  *dumpbuf;
     uint32_t *survbits;
@@ -4587,6 +4611,7 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
                            cfg->logI, i >= nsplit, &hsmag[i]);
 
         CK(cudaMalloc(&D.smag, (size_t)nsmall * 4));
+        CK(cudaMalloc(&D.spk,  (size_t)nsmall * 16));
         CK(cudaMalloc(&D.sp,  (size_t)nsmall * 4));
         CK(cudaMalloc(&D.srt, (size_t)nsmall * 4));
         CK(cudaMalloc(&D.sg,  (size_t)nsmall * 4));
@@ -4602,6 +4627,22 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
         CK(cudaMemcpy(D.sg,  hsg,  (size_t)nsmall * 4, cudaMemcpyHostToDevice));
         CK(cudaMemcpy(D.slp, hslp, (size_t)nsmall * 2, cudaMemcpyHostToDevice));
         CK(cudaMemcpy(D.smag, hsmag, (size_t)nsmall * 4, cudaMemcpyHostToDevice));
+        /* Packed from the SAME host arrays the unpacked uploads use, so the
+         * two cannot describe different tables. run_bench has no row-74
+         * phase tier, so every entry takes the ordinary meaning. */
+        if (!ss_pack_ok(cfg->J)) {
+            fprintf(stderr, "small sieve: J %u exceeds the packed table's %u\n",
+                    cfg->J, SS_PK_GMAX);
+            return -1;   /* CK's convention in run_bench; there is no done: */
+        }
+        {
+            uint4 *hpk = (uint4 *)malloc((size_t)nsmall * 16);
+            if (!hpk) { fprintf(stderr, "small sieve: out of memory for the packed table\n"); return -1; }
+            for (uint32_t i = 0; i < nsmall; i++)
+                hpk[i] = ss_pack(hsp[i], hsrt[i], hsmag[i], hsg[i], hslp[i]);
+            CK(cudaMemcpy(D.spk, hpk, (size_t)nsmall * 16, cudaMemcpyHostToDevice));
+            free(hpk);
+        }
         CK(cudaDeviceSynchronize());
         h_ms_xfer = host_ms() - h_ms_xfer;
         {   double upd = 0; uint32_t xm = (1u << cfg->logI) * cfg->J;
@@ -5093,7 +5134,7 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
                         N, CINIT, CINIT - BOUND, tconst, D.dumpbuf,            \
                         D.nsurv,                                               \
                         D.dbg, dbgreg, D.sp, D.srt, D.sg, D.slp,             \
-                        D.smag,                                               \
+                        D.smag, D.spk,                                        \
                         nsmall, nblk, nwrp, nsplit, nfold, ntab, probe_x,      \
                         D.probe,                                               \
                         D.survbits, cfg->not_both_even, 0, 0u, NULL);             \
@@ -5648,7 +5689,7 @@ after_apply:
     cudaFree(D.out); cudaFree(D.overflow); cudaFree(D.nproj); cudaFree(D.nlost);
     cudaFree(D.l1); cudaFree(D.l1cnt); cudaFree(D.logp);
     cudaFree(D.nsurv); cudaFree(D.dbg); cudaFree(D.probe);
-    cudaFree(D.smag);
+    cudaFree(D.smag); cudaFree(D.spk);
     cudaFree(D.sp); cudaFree(D.srt); cudaFree(D.sg); cudaFree(D.slp); cudaFree(D.dumpbuf); cudaFree(D.survbits);
     return td_failed ? -1 : 0;
 }

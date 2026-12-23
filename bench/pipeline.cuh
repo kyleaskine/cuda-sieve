@@ -222,6 +222,7 @@ struct pside_t {
     uint32_t *sp, *srt, *sg;
     uint32_t *smag;             /* ss_first reciprocals; see ss_magic_build */
     uint16_t *slp;
+    uint4    *spk;              /* row 79: ss_pack of the above -- what apply reads */
     uint32_t  nsmall, nblk, nwrp, nsplit, nfold, ntab, nfb;
     int       ss_phase;         /* row 74: Q32 fixed-point thread tier packed in sp/srt/smag */
     unsigned long long phase_q; /* row 74: q prepared with Q32 thread tier */
@@ -241,6 +242,7 @@ struct pside_t {
     size_t    ss_bytes;
     uint32_t *hsp, *hsrt, *hsg; uint16_t *hslp;
     uint32_t *hsmag;
+    uint4    *hspk;             /* row 79: packed last, from the five above */
     /* 2-slot (q, rho)-keyed raw transform cache so td_fill_small reuses
      * pipe_side_prepare_q's transforms across single-queued, --q-pipeline,
      * across-q --slab-fill-ahead, and 2-ahead --fill-ahead (where q+2's sieve
@@ -607,7 +609,11 @@ static int pipe_side_init(const fb_t *fb, const fb_t *fbs,
     if (cfg->small_sieve && fbs && fbs->n) {
         const size_t n = (size_t)fbs->n;
         auto align256 = [](size_t x) -> size_t { return (x + 255u) & ~(size_t)255u; };
-        const size_t off_sp   = 0u;
+        /* spk first: a 16-byte load must be 16-byte aligned, and align256 on
+         * the leading offset gives that for every entry without depending on
+         * what precedes it. */
+        const size_t off_spk  = 0u;
+        const size_t off_sp   = off_spk  + align256(n * 16u);
         const size_t off_srt  = off_sp   + align256(n * 4u);
         const size_t off_sg   = off_srt  + align256(n * 4u);
         const size_t off_smag = off_sg   + align256(n * 4u);
@@ -622,11 +628,24 @@ static int pipe_side_init(const fb_t *fb, const fb_t *fbs,
         S->hsg   = (uint32_t *)(S->hss_buf + off_sg);
         S->hsmag = (uint32_t *)(S->hss_buf + off_smag);
         S->hslp  = (uint16_t *)(S->hss_buf + off_slp);
+        S->hspk  = (uint4 *)(S->hss_buf + off_spk);
         S->sp    = (uint32_t *)(S->dss_buf + off_sp);
         S->srt   = (uint32_t *)(S->dss_buf + off_srt);
         S->sg    = (uint32_t *)(S->dss_buf + off_sg);
         S->smag  = (uint32_t *)(S->dss_buf + off_smag);
         S->slp   = (uint16_t *)(S->dss_buf + off_slp);
+        S->spk   = (uint4 *)(S->dss_buf + off_spk);
+        /* REFUSE rather than fall back. apply reads spk unconditionally, so a
+         * table left unpacked is read as zeros -- every entry m = 0, sieving
+         * nothing, with no error anywhere. ss_pack's g clamp is exact only
+         * while J fits (td.cuh), and J is bounded far below that, so this
+         * cannot fire; it is here because the failure it prevents is silent. */
+        if (!ss_pack_ok(cfg->J)) {
+            fprintf(stderr, "small sieve: J %u exceeds the packed table's %u\n",
+                    cfg->J, SS_PK_GMAX);
+            rc = -1;
+            goto done;   /* not `return`: the allocations above are live */
+        }
         for (int sl = 0; sl < 2; sl++) {
             S->xf_m[sl]  = (uint32_t *)malloc(n * 4u);
             S->xf_rt[sl] = (uint32_t *)malloc(n * 4u);
@@ -985,6 +1004,20 @@ static int pipe_side_prepare_q(const fb_t *fb, const fb_t *fbs,
                     if (hsg[i] == 1u) hsm[i] = pm1[ord_idx[i]];
                     else ss_magic_build(hsp[i], cfg->J / hsg[i], cfg->logI, 1, &hsm[i]);
                 }
+            }
+
+            /* ROW 79: pack LAST, reading back whatever the branches above
+             * left, so the packed table cannot drift from the unpacked one.
+             * Both meanings are produced here, keyed on exactly the condition
+             * that produced them -- a phase entry is one the branch above
+             * rewrote, i.e. ss_phase and i >= nw. */
+            {
+                uint4 *const hspk = S->hspk;
+                const uint32_t phase_from = S->ss_phase ? nw : k;
+                for (uint32_t i = 0; i < k; i++)
+                    hspk[i] = (i >= phase_from)
+                        ? ss_pack_phase(hsp[i], hsrt[i], hsm[i])
+                        : ss_pack(hsp[i], hsrt[i], hsm[i], hsg[i], hslp[i]);
             }
         }
         /* ASYNC on purpose. A synchronous cudaMemcpy on the legacy default
@@ -1550,7 +1583,7 @@ apply:
                 app_bkt, bk->cursor, lay, cfg->logI, log_region,
                 S->N, S->CINIT, S->CINIT - S->BOUND,
                 S->d_nsurv,
-                S->sp, S->srt, S->sg, S->slp, S->smag,
+                S->sp, S->srt, S->sg, S->slp, S->smag, S->spk,
                 S->nsmall, S->nblk, S->nwrp, S->nsplit,
                 S->survbits, cfg->not_both_even, cfg->sieve_skip,
                 j_base, ngate, S->d_novf, S->d_ovf_rows, rec_shift);
@@ -1561,7 +1594,7 @@ apply:
                 app_bkt, bk->cursor, lay, cfg->logI, log_region,
                 S->N, S->CINIT, S->CINIT - S->BOUND, S->tconst,
                 S->d_nsurv,
-                S->sp, S->srt, S->sg, S->slp, S->smag,
+                S->sp, S->srt, S->sg, S->slp, S->smag, S->spk,
                 S->nsmall, S->nblk, S->nwrp, S->nsplit, S->nfold, S->ntab,
                 S->survbits, cfg->not_both_even, cfg->sieve_skip,
                 j_base, ngate, rec_shift);
@@ -1577,7 +1610,7 @@ apply:
                 app_bkt, bk->cursor, lay, cfg->logI, log_region,
                 S->N, S->CINIT, S->CINIT - S->BOUND,
                 S->tconst, NULL, S->d_nsurv, NULL, 0xFFFFFFFFu,
-                S->sp, S->srt, S->sg, S->slp, S->smag,
+                S->sp, S->srt, S->sg, S->slp, S->smag, S->spk,
                 S->nsmall, S->nblk, S->nwrp, S->nsplit, S->nfold, S->ntab,
                 0xFFFFFFFFu, NULL, S->survbits, cfg->not_both_even, cfg->sieve_skip,
                 j_base, ngate, rec_shift);

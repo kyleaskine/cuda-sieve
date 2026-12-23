@@ -22,7 +22,7 @@ barren degenerate special-q — is already merged via PR #10 / `2a0709a`):
 Every item below is tracked in `bench/STATUS.md` (rows 77–84), which is the
 authoritative record of what is true today; this file is the survey.
 
-**Progress, 2026-12-22 (uncommitted, in the working tree):**
+**Progress, 2026-12-22 (rows 77 and 80 closed and committed):**
 
 - **Row 77 — GATED CLEAN, MEASURED, REFUTED on this card, and REVERTED out of
   the tree.** Every GPU gate passed (`abcheck` 36/36 identical, racecheck 0
@@ -35,11 +35,11 @@ authoritative record of what is true today; this file is the survey.
   proved equivalent over **2,162,235,895** cases (0 differ). Preserved as
   `work/port-r77/row77.patch` (applies cleanly) plus `bench.r77.fat`,
   `ab_r77.py`, `gate_r77.sh`, `sassconv.py`. Revisit on a small-L2 card, and
-  consider splitting `pl_reduce` out as its own row.
+  `pl_reduce` was measured alone and PARKED: real on `k_transform` (-4.9% to -7.6%) but provably 0% on wall,
+  since transform is only 1.3-4.8% of wall on the big jobs. See STATUS row 77.
 - **Row 80 — items 1, 2, 3 and 6 DONE on CPU** (MSVC chains, negative leading
   coefficient, common-root validation, `rfb.c` `MAXLIMB`); item 5 was already
-  in or is a prerequisite of row 82, not a fix now; item 4 (ECM low-`B1` fold)
-  is still to port.
+  item 4 (ECM low-`B1` fold) is DONE: gated and committed as `6fa56f8`.
 - Rows 78, 79, 81–84: not started.
 
 ---
@@ -50,7 +50,7 @@ authoritative record of what is true today; this file is the survey.
 |---|---|---|---|---|---|---|
 | **77** | PR #13 (`d94c70fa`, `861d21f6`) | Warp meeting points (`__syncwarp`), converged `pl_reduce`, warp-ballot `k_build_summary_g` | −7% to −30% (AS276 `I17` biggest; `k_transform` ~−14%; summary ~−2 ms/slab) | **All GPUs** | ~90 lines | Byte-identical, zero new flags. Apply `__syncwarp` to both `PHASE=true` (`467a380`) and `PHASE=false` in `sieve_small`, plus `k_apply_sparse`, `k_fill_s0_dyn` (`COMPACT` `3dde6f1`), and `k_resieve_scatter*`. Recheck SASS `YIELD`/`BSSY`. |
 | **78** | Greg (`a781231`) | `--fill-rows 4` at `logI 16` on wide GPUs (`>= 64` SMs) | **−9.1% wall** on RTX 4090 (`2,1147+`), **−16.4% wall / −29.1% fill** on H200 (`c194 I16`) | Wide GPUs (`>= 64` SMs: 4080/4090/5080/5090/A100/H100/H200) | ~120 lines | Byte-identical; keeps `0` on narrower cards like 48-SM RTX 5070 where it was neutral. Needs deferred `fill_rows_dependents()` so `--fill-merge` and option refusals wait for device query. |
-| **79** | PR #13 (`861d21f6`) | Packed `uint4` small-sieve table (`spk`) | Additional **−1% to −5.7%** on top of row 77 | **All GPUs** | ~100 lines | Collapses 5 array loads to 1 `LDG.E.128` everywhere non-`PHASE` runs (side 0 dense/sparse, `I17`, `J > 32768`, warp/block/fold tiers). Can also pack `467a380`'s 3-array `PHASE` table (`meta, root, unit`) into 1 `uint4`. |
+| **79** | PR #13 (`861d21f6`) | Packed `uint4` small-sieve table (`spk`) | **DONE 2026-12-22: −5.90% AS276-I17, −2.15% AS276, −2.13% nfs, −0.98% snfs301** (PR #13 predicted −1% to −5.7%) | **All GPUs** | ~100 lines | Collapses 5 array loads to 1 `LDG.E.128` everywhere non-`PHASE` runs (side 0 dense/sparse, `I17`, `J > 32768`, warp/block/fold tiers). Can also pack `467a380`'s 3-array `PHASE` table (`meta, root, unit`) into 1 `uint4`. |
 | **80** | Greg (`a8a8597`, `fe69c2e`, `170303e`, `673efa7`, `a5e27c9`) + PR #13 (`caeb63ba`) | Correctness, safety & Windows MSVC fixes bundle | Prevents broken Windows builds, silent `msieve -nc3` failures, and wrong-poly wasted runs | All platforms | ~380 lines | See Phase 0 details below. Zero GPU changes except low-B1 ECM (`170303e`). |
 | **81** | Greg (`42d7a52`, `027c7fe`, `5ef3d4c`, `3dba293`, `d51f7a6`) | `--sym`: algebraic orbit reuse for symmetric SNFS polynomials | **~−25% wall** at orbit size 2, **~−37%** at orbit size 4 (T4/A100/H200) | **All GPUs** (symmetric SNFS on `--sq-side 1`) | ~2,000 lines | Reuses leader's entire side-1 prep + fill + apply across Klein-four orbits (`rho -> -rho`, `rho -> rho^-1`). Source-level grouping keeps checkpoints/resume exact; untouched on GNFS. |
 | **82** | Greg (`e8480db`, `c053175`, `cdaac97`, `d292da4`, `ac176c7`) | `--cof-async`: off-loop cofactor flush & checkpoint | **−2.1% to −2.9% wall** on H200 (`c194 I16`); more on slow/network filesystems | **All GPUs** | ~400 lines | Double-buffers `CQ_FLUSH` (~0.15 GB extra VRAM, auto-degrades when tight). Byte-identical; crash/SIGINT-safe. |
@@ -93,9 +93,12 @@ authoritative record of what is true today; this file is the survey.
 2. **Row 78 (Greg `logI 16` `--fill-rows 4` on `>= 64` SMs):**
    - Port `FILL_ROWS_CARD` / `FILL_ROWS_I16_MIN_SMS` (64) and `fill_rows_dependents()` from `a781231`.
    - **Gate:** verify `sm_120` 5070 (48 SMs) stays `0`, test forced `FILL_ROWS_I16_MIN_SMS=32` or a `>= 64`-SM card (4080/4090/5080/H200) for `-9%` to `-16%` byte-identical gain.
-3. **Row 79 (PR #13 packed `uint4` small-sieve table `spk`):**
-   - Port `ss_pack` / `spk` (`{m, rt, magic, min(g, 0xFFFFFF) | (lp << 24)}`), and evaluate also packing `PHASE=true`'s `{meta, root, unit, 0}` into `spk` so both paths issue a single `LDG.E.128`.
-   - **Gate:** separate 4-round A/B on top of Row 77 across small + large + `I17` jobs.
+3. **Row 79 (PR #13 packed `uint4` small-sieve table `spk`): DONE 2026-12-22, uncommitted.**
+   - Ported `ss_pack` / `spk` (`{m, rt, magic, min(g, 0xFFFFFF) | (lp << 24)}`) **and** `PHASE=true`'s `{meta, root, unit, 0}`, so both paths issue a single `LDG.E.128`. Four read sites converted, not PR #13's one (see STATUS row 79).
+   - **Measured:** AS276-I17 **−5.90%** wall (6/6 rounds, [−6.19..−5.70%]), AS276 −2.15%, nfs −2.13%, snfs301 −0.98%, c183 −0.68%, AS1560 −0.48%. Byte-identical in **72 of 72** runs; `abcheck` 36/36.
+   - **Gated:** `work/port-r79/gate_r79.sh` — `abcheck`, `fillcheck`, `tunedgate` (48/48), `qhcheck`, `cofcheck`, `make check`, and `compute-sanitizer` memcheck over **both** packings plus racecheck, all clean. Host proof `work/port-r79/packproof.cpp`: 513,500 cases, 0 bad, with 4 mutants all caught.
+   - **Trap found, worth remembering:** `slabtest.cpp` compiles `td.cuh` with the **host C++ compiler**, where `uint4` does not exist, so the block needs `#ifdef __CUDACC__`. `make all` does not build `slabtest.o` but `make check` does — an identity-only view of this change would have shipped a tree that does not build.
+   - **Still open (deliberately not folded in):** the five original arrays are still uploaded alongside `spk`. Two are genuinely still read on the device — `sp` for `k_apply_sparse`'s binary search over moduli, which wants the 4-byte stride, and `slp` at several non-`ss_setup` sites — so "drop them all" is not available as stated; trimming the dead ones is a separate measurable change.
 
 ### Phase 2 — Larger pipeline & algorithmic wins (STATUS rows 81, 82, 83, 84)
 
