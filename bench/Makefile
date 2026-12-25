@@ -584,14 +584,14 @@ mkcofbatch: mkcofbatch.c $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE
 -include $(OBJS:.o=.d) $(TEST_OBJS:.o=.d) fbgen_gpu.d
 
 clean:
-	rm -f bench fbtest fbgen fbgen_gpu sqgentest normscan dumpcmp mkcofbatch ckpttest stoptest runlogtest tunedtest autoparamtest slabtest multest xftest *.o *.d $(ARCH_STAMP) $(BOINC_STAMP) $(LINK_STAMP) $(GIT_STAMP) $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE_K_STAMP)
+	rm -f bench fbtest fbgen fbgen_gpu sqgentest normscan dumpcmp mkcofbatch ckpttest stoptest runlogtest tunedtest autoparamtest slabtest fillruletest multest xftest *.o *.d $(ARCH_STAMP) $(BOINC_STAMP) $(LINK_STAMP) $(GIT_STAMP) $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE_K_STAMP)
 
-.PHONY: all clean check ckptcheck stopcheck runlogcheck tunedcheck tunecheck autoparamcheck mulcheck xfcheck cofcheck chunkcheck chunksimcheck fbgencheck fbgpucheck sqgencheck walkcheck slabcheck skipcheck degradecheck jobcheck
+.PHONY: all clean check ckptcheck stopcheck runlogcheck tunedcheck tunecheck autoparamcheck mulcheck xfcheck cofcheck chunkcheck chunksimcheck fbgencheck fbgpucheck sqgencheck walkcheck slabcheck fillrulecheck skipcheck degradecheck jobcheck
 
 # `check` depended on fbtest alone, so the whole CUDA path -- kernels, the
 # cofactoriser, the pipeline -- could fail to compile while the gates reported
 # "all gates passed". Depend on `all`.
-check: all ckptcheck stopcheck runlogcheck tunedcheck tunecheck autoparamcheck mulcheck xfcheck cofcheck chunksimcheck fbgencheck sqgencheck walkcheck slabcheck jobcheck
+check: all ckptcheck stopcheck runlogcheck tunedcheck tunecheck autoparamcheck mulcheck xfcheck cofcheck chunksimcheck fbgencheck sqgencheck walkcheck slabcheck fillrulecheck jobcheck
 	./fbtest --fb1 ../oracle/c183.fb1
 
 # The cofactor products' gate (finding 153): cofac_arith.cuh's PTX mz_mul<3>
@@ -674,6 +674,26 @@ slabtest: slabtest.o $(C_OBJS)
 # reciprocal in the hot direct-TD loop.
 slabcheck: slabtest
 	./slabtest
+
+# The L2 fill rules (fillrules.cuh), on the host. In `check` and not behind a
+# card on purpose: at the DEFAULT region target both --fill-gate-coarse and
+# --fill-passes switch themselves off from 16 MB of L2 up, so on the 48 MB card
+# this tree is developed on the ordinary local run never exercises the auto
+# path. Note the qualifier -- the trigger is the gate's size against L2, NOT
+# L2 alone, so a larger jmax does reach it even here: at logI 16 with
+# jmax 32768 (--region 16) the shift-3 gate is 32 MB against an L2/2 of 24 MB
+# and the rule sets coarse = 2. Group 2 below checks both, so the exemption
+# this comment claims is measured rather than asserted. The rule is pure host
+# arithmetic
+# and is checked here against the numbers PR #13's own commit message states
+# for its 4 MB-L2 RTX 3070, plus the 2 MB 3060 we measured on. fillcheck.sh
+# proves the kernels are output-identical with the flags forced; this proves
+# the rule that decides when to set them.
+fillruletest: fillrulecheck.c fillrules.cuh
+	$(CC) -I. -O1 -Wall -Wextra -o $@ fillrulecheck.c
+
+fillrulecheck: fillruletest
+	./fillruletest
 
 fbgencheck: fbgen
 	./fbgencheck.sh

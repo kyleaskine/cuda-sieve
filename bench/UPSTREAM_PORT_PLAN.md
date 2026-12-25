@@ -22,7 +22,7 @@ barren degenerate special-q — is already merged via PR #10 / `2a0709a`):
 Every item below is tracked in `bench/STATUS.md` (rows 77–84), which is the
 authoritative record of what is true today; this file is the survey.
 
-**Progress, 2026-12-22 (rows 77 and 80 closed and committed):**
+**Progress, 2026-12-25 (rows 77–80 and 83 closed; 81–82 and 84 open):**
 
 - **Row 77 — GATED CLEAN, MEASURED, REFUTED on this card, and REVERTED out of
   the tree.** Every GPU gate passed (`abcheck` 36/36 identical, racecheck 0
@@ -38,9 +38,29 @@ authoritative record of what is true today; this file is the survey.
   `pl_reduce` was measured alone and PARKED: real on `k_transform` (-4.9% to -7.6%) but provably 0% on wall,
   since transform is only 1.3-4.8% of wall on the big jobs. See STATUS row 77.
 - **Row 80 — items 1, 2, 3 and 6 DONE on CPU** (MSVC chains, negative leading
-  coefficient, common-root validation, `rfb.c` `MAXLIMB`); item 5 was already
+  coefficient, common-root validation, `rfb.c` `MAXLIMB`); item 5 was already in the tree;
   item 4 (ECM low-`B1` fold) is DONE: gated and committed as `6fa56f8`.
-- Rows 78, 79, 81–84: not started.
+- **Row 78 (`>= 64`-SM fill threshold) — DONE, committed as `1d9fa30`.** The
+  replay of c194 I16 on the 5070 caught finding 107's "+1–3%" having drifted to
+  **+17.3% wall / +165.8% fill** (I15 still reproduced −5.24%), so the threshold
+  went 64 → 100, protecting every 76–84 SM card (4080/5080) from a silent
+  regression. Greg is still owed a `>= 64`-SM card for the win itself, and
+  should be told his `FILL_ROWS_I16_MIN_SMS` anchor is stale.
+- **Row 79 (pack all 4 read sites, incl. `PHASE=true`) — DONE, committed as
+  `d280c9f`.** −5.90% AS276-I17, −2.15% AS276, −2.13% nfs, 72/72
+  byte-identical, under the 40-register cliff, −583 load instructions. The
+  dead-array trim stays separate: `sp` and `slp` are still needed on device.
+- **Row 83 (startup slab calibration) — DONE, committed as `8b06f79`, DEFAULT
+  ON.** Greg's `slabcal.cuh` landed with 6 muted-probe state leaks fixed. On a
+  rented 3060 it picks the sweep optimum at both geometries (−17.9% at logI 15,
+  −5.1% at logI 16, `calibcheck` 24/24) and declines to act 48/48 on the 5070.
+  **The other half of that row is now measured too: PR #13's `a63ed082` is worth
+  −20.4% at logI 16 and −5.5% at logI 15 on the same 2 MB card.** See
+  `work/port-pr13/NOTES.md` for the triage, the two porting traps, and the
+  region arithmetic that says the two changes are complementary rather than
+  redundant.
+- Rows 81, 82 and 84: not started. **Row 82 (`--cof-async`) is the cleanest
+  untouched speedup left**, and unlike most of this list it is card-agnostic.
 
 ---
 

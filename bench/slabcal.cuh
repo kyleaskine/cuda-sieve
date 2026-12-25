@@ -304,6 +304,35 @@ static double slabcal_probe(const fb_t *fb1, const fb_t *fbs1,
     ccfg.slab_j    = cplan.jmax;
     ccfg.calib_pass = 1;
 
+    /* THE FILL RULES FOR THIS RUNG, NOT FOR THE DEFAULT PLAN.
+     *
+     * --fill-gate-coarse, --fill-passes and --fill-gate-shift's card default
+     * are all functions of the slab's region count and gate size, i.e. of
+     * jmax. Probing rung A with rung B's fill rules does not merely add
+     * noise -- it times a configuration that will never run, and since the
+     * rules change WHICH KERNEL SHAPE the fill takes, a rung can be ranked
+     * on a fill it would not use. That is how a calibration picks the wrong
+     * plan and reports a confident percentage for it.
+     *
+     * This is the probe half of the fix; run_pipeline does the same from the
+     * final plan once a rung has won. A flag the user named is untouched. */
+    {
+        fill_rules_t in, out;
+        in.gate_coarse = cfg->fill_gate_coarse;
+        in.passes      = cfg->fill_passes;
+        in.gate_shift  = cfg->fill_gate_shift;
+        in.gate_shift_from_card = cfg->fill_gate_shift_default;
+        fill_rules_for_plan(cfg->logI, cfg->log_region, cplan.jmax,
+                            cfg->l2_bytes, cplan.enabled, cfg->pipeline,
+                            cfg->fill_gate, cfg->fill_gate_coarse_auto,
+                            cfg->fill_passes_auto, cfg->fill_gate_shift_card,
+                            FILL_GATE_SHIFT_DEFAULT, &in, &out);
+        ccfg.fill_gate_coarse = out.gate_coarse;
+        ccfg.fill_passes      = out.passes;
+        ccfg.fill_gate_shift  = out.gate_shift;
+        ccfg.fill_gate_shift_default = out.gate_shift_from_card;
+    }
+
     /* Dispatched through pipe_impl_any exactly as the real band is, NOT
      * forced to <true>: near a clamp a rung can resolve to an unslabbed plan,
      * and the run that used it would take the <false> specialisation. Timing

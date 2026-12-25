@@ -76,6 +76,24 @@ gate3-spauto|--fill-rows 0 --no-fill-skip57 --fill-gate --sparse-apply
 gate3-sp1|--fill-rows 0 --no-fill-skip57 --fill-gate --sparse-apply --sparse-apply-rows 1
 gate3-sp2|--fill-rows 0 --no-fill-skip57 --fill-gate --sparse-apply --sparse-apply-rows 2
 gate0|--fill-rows 0 --no-fill-skip57 --fill-gate --fill-gate-shift 0
+coarse1|--fill-rows 0 --no-fill-skip57 --fill-gate --fill-gate-coarse 1
+coarse3|--fill-rows 0 --no-fill-skip57 --fill-gate --fill-gate-coarse 3
+coarse5|--fill-rows 0 --no-fill-skip57 --fill-gate --fill-gate-coarse 5
+coarse3-shift0|--fill-rows 0 --no-fill-skip57 --fill-gate --fill-gate-shift 0 --fill-gate-coarse 3
+coarse3-rows16|--fill-rows 16 --no-fill-merge --no-fill-skip57 --no-resieve-rows --fill-gate --fill-gate-coarse 3
+coarse2-s0dyn|--fill-rows 0 --no-fill-skip57 --fill-gate --fill-gate-coarse 2 --fill-s0-dyn
+coarse2-nos0dyn|--fill-rows 0 --no-fill-skip57 --fill-gate --fill-gate-coarse 2 --no-fill-s0-dyn
+pass2|--fill-rows 0 --no-fill-skip57 --no-fill-gate --fill-passes 2
+pass3|--fill-rows 0 --no-fill-skip57 --no-fill-gate --fill-passes 3
+pass4|--fill-rows 0 --no-fill-skip57 --no-fill-gate --fill-passes 4
+pass7|--fill-rows 0 --no-fill-skip57 --no-fill-gate --fill-passes 7
+pass2-gate|--fill-rows 0 --no-fill-skip57 --fill-gate --fill-passes 2
+pass3-rows16|--fill-rows 16 --no-fill-merge --no-fill-skip57 --no-resieve-rows --no-fill-gate --fill-passes 3
+pass2-nos0dyn|--fill-rows 0 --no-fill-skip57 --no-fill-gate --fill-passes 2 --no-fill-s0-dyn
+pass2-merge|--fill-rows 4 --fill-merge --no-fill-skip57 --no-fill-gate --fill-passes 2
+pass3-merge|--fill-rows 4 --fill-merge --no-fill-skip57 --no-fill-gate --fill-passes 3
+pass2-coarse3|--fill-rows 0 --no-fill-skip57 --fill-gate --fill-passes 2 --fill-gate-coarse 3
+pass4-skip1|--sieve-skip 1 --fill-rows 0 --no-fill-skip57 --no-fill-gate --fill-passes 4
 rows16-gate3|--fill-rows 16 --no-fill-merge --no-fill-skip57 --no-resieve-rows --fill-gate
 rows4-rs|--fill-rows 4 --no-fill-merge --no-fill-skip57 --resieve-rows --no-fill-gate
 rows16-rs-gate3|--fill-rows 16 --no-fill-merge --no-fill-skip57 --resieve-rows --fill-gate
@@ -112,6 +130,52 @@ echo "$JOBS" | while IFS='|' read -r job jargs; do
         case " $aargs " in
             *" --fill-gate "*|*" --sieve-skip "*|*" --fill-skip57 "*) counts=1 ;;
             *) [ "$arm" = default ] && counts=1 || counts=0 ;;
+        esac
+        # An arm that asks for --fill-passes must PROVE the fill was banded,
+        # and one that asks for --fill-gate-coarse that the coarse gate was
+        # folded. Both are reported by run_pipeline's banner. Without this an
+        # arm whose banding silently did not apply -- too few regions, a gated
+        # side, an unslabbed plan -- is byte-identical for the trivial reason
+        # that it ran the base configuration, and the gate passes having
+        # tested nothing. (PR #13's 81cc11d returned a tidy 0% exactly this
+        # way, from its own rmin guard switching it off.)
+        #
+        # EXEMPTION, stated rather than hidden: banding needs a SLABBED plan
+        # (or --fill-merge on a one-slab plan) and at least as many regions as
+        # passes, so a one-slab non-merge job legitimately runs one pass. Such
+        # an arm is skipped, not failed -- but it is skipped LOUDLY, so a run
+        # where every arm was exempt cannot be mistaken for a run where every
+        # arm passed.
+        #
+        # The pattern below matches ONLY the line the launch path prints when
+        # it really bands ("--fill-passes: side N ..."). It must never be
+        # loosened to the banner's "--fill-passes requested: ..." line: the
+        # banner is printed from cfg->fill_passes alone, so it also appears
+        # when the launch loops clamp np to 1 for want of regions, and when a
+        # gated side-0 fill runs unbanded in k_fill_s0_dyn. Grepping the banner
+        # is how this check was briefly able to certify an arm that banded
+        # nothing at all.
+        case " $aargs " in
+            *" --fill-passes "*)
+                if grep -q -- "--fill-passes: side " "$TMP/$job.$arm.out"; then
+                    :
+                elif grep -q "j-slabbing: [0-9]* slabs" "$TMP/$job.$arm.out"; then
+                    # A slabbed plan whose every side ran one launch. Either
+                    # too few regions for the pass count, or every side took
+                    # the unbanded k_fill_s0_dyn path -- both mean this arm
+                    # measured the base configuration.
+                    echo "  FAIL $arm: asked for --fill-passes on a SLABBED plan and no side banded"
+                    exit 1
+                else
+                    echo "  exempt $arm: one-slab non-merge plan cannot band; not a test of --fill-passes"
+                fi ;;
+        esac
+        case " $aargs " in
+            *" --fill-gate-coarse "*)
+                if ! grep -q -- "--fill-gate-coarse: probed first" "$TMP/$job.$arm.out"; then
+                    echo "  FAIL $arm: asked for --fill-gate-coarse and no coarse gate was folded"
+                    exit 1
+                fi ;;
         esac
         # An arm that asks for the merge on a one-slab job must have had it:
         # a fall back to two launches would pass without testing k_fill_merged.

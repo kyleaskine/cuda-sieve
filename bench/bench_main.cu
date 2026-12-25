@@ -6,6 +6,7 @@
 #include "watchdog.h"
 #include "tuned.h"
 #include "autoparam.h"
+#include "fillrules.cuh"   /* the L2 fill rules, shared with slabcal and run_pipeline */
 /* for BN_LIMBS: single canonical definition shared with kernels & normscan */
 #include "bigint.cuh"
 #include <stdio.h>
@@ -360,6 +361,15 @@ static void usage(void)
 "                   [on, off under --fill-concurrent, which refuses it]\n"
 "  --fill-gate-shift N  positions per gate bit = 2^N, 0..5\n"
 "                   [2 at logI <= 16 on >= 48 MB L2 when gate <= L2/3, else 3]\n"
+"  --fill-gate-coarse D  probe a coarse gate of 2^(shift+D) positions per bit\n"
+"                   before the gate, so only positions under a coarse\n"
+"                   survivor read the fine gate. Same records. 0 = off, 0..5\n"
+"                   [auto: the least D that fits the coarse gate in L2/4,\n"
+"                   when the slab's own gate is over L2/2; else off]\n"
+"  --fill-passes P  slabbed fills (k_fill_atomic) in P region bands, one\n"
+"                   launch each, so one band's append frontier stays in L2.\n"
+"                   Same records. 0 = auto: a band's 128 B/region frontier\n"
+"                   at most L2/2 (2 on a 4 MB-L2 card at 32,768 regions) [0]\n"
 "  --fill-s0-dyn / --no-fill-s0-dyn  --pipeline only; on slabbed gated runs,\n"
 "                   run side 0's fill in k_fill_s0_dyn on its own confined\n"
 "                   1-wave grid (ignoring --fill-blocks/--fill-threads) so\n"
@@ -1755,19 +1765,41 @@ static int auto_probe_candidate(const poly_t *POLY, const cudaDeviceProp *prop,
                    tuned_line, sizeof(tuned_line));
         bench_stdout_restore(saved_fd);
 
-        if (pcfg.fill_gate && !fill_gate_shift_set &&
-            !(tuned_applied & TUNED_F_GATE_SHIFT) &&
-            card_def.fill_gate_shift >= 0 && prop->l2CacheSize > 0) {
-            slab_plan_t gplan;
-            if (slab_make_plan(pcfg.logI, pcfg.log_region, pcfg.J, 0u,
-                               pcfg.slab_j, &gplan) == 0) {
-                const uint64_t xmax_b = ((uint64_t)1u << pcfg.logI) * (uint64_t)gplan.jmax;
-                const uint64_t g2_bytes = (xmax_b + 31u) >> 5;
-                if (g2_bytes * 3u <= (uint64_t)prop->l2CacheSize) {
-                    pcfg.fill_gate_shift = card_def.fill_gate_shift;
-                    pcfg.fill_gate_shift_default = 1;
-                }
-            }
+        /* The same L2 fill rules as the real run, through the same helper.
+         *
+         * An --auto probe that resolved these differently from the band it is
+         * predicting would be measuring a configuration nothing will run --
+         * the identical mismatch the three-pass design exists to prevent, one
+         * level up. In particular l2_bytes MUST be set here: run_pipeline
+         * re-derives the rules from the probe's own plan and reads it from
+         * cfg, so leaving it 0 would silently probe with both rules off while
+         * the real run has them on. */
+        pcfg.l2_bytes = (size_t)(prop->l2CacheSize > 0 ? prop->l2CacheSize : 0);
+        pcfg.fill_gate_shift_card =
+            (!fill_gate_shift_set && !(tuned_applied & TUNED_F_GATE_SHIFT))
+            ? card_def.fill_gate_shift : -1;
+        {
+            slab_plan_t fplan;
+            const int have = slab_make_plan(pcfg.logI, pcfg.log_region, pcfg.J, 0u,
+                                            pcfg.slab_j, &fplan) == 0;
+            fill_rules_t in, out;
+            in.gate_coarse = pcfg.fill_gate_coarse;
+            in.passes      = pcfg.fill_passes;
+            in.gate_shift  = pcfg.fill_gate_shift;
+            in.gate_shift_from_card = pcfg.fill_gate_shift_default;
+            pcfg.fill_gate_coarse_auto = (pcfg.fill_gate_coarse < 0);
+            pcfg.fill_passes_auto      = (pcfg.fill_passes <= 0);
+            fill_rules_for_plan(pcfg.logI, pcfg.log_region,
+                                have ? (fplan.enabled ? fplan.jmax : (uint32_t)pcfg.J)
+                                     : (uint32_t)pcfg.J,
+                                pcfg.l2_bytes, have && fplan.enabled, pcfg.pipeline,
+                                pcfg.fill_gate, pcfg.fill_gate_coarse_auto,
+                                pcfg.fill_passes_auto, pcfg.fill_gate_shift_card,
+                                FILL_GATE_SHIFT_DEFAULT, &in, &out);
+            pcfg.fill_gate_coarse = out.gate_coarse;
+            pcfg.fill_passes      = out.passes;
+            pcfg.fill_gate_shift  = out.gate_shift;
+            pcfg.fill_gate_shift_default = out.gate_shift_from_card;
         }
         if (pcfg.fill_s0_dyn < 0) {
             const int s0_grid_timed =
@@ -2701,6 +2733,9 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
     cfg.fill_merge = -1; cfg.fill_merge_cut = 0; cfg.fill_skip57 = -1;
     cfg.fill_gate = -1; cfg.fill_gate_shift = FILL_GATE_SHIFT_DEFAULT;
     cfg.fill_gate_shift_default = 0; cfg.fill_s0_dyn = -1; cfg.fill_s0_dyn_default = 0;
+    cfg.fill_gate_coarse = -1; cfg.fill_gate_coarse_auto = 0;
+    cfg.fill_passes = 0;       cfg.fill_passes_auto = 0;
+    cfg.l2_bytes = 0;          cfg.fill_gate_shift_card = -1;
     cfg.fill_u2 = 1;
     cfg.resieve_scan = -1; cfg.resieve_scan_cap = 0; cfg.resieve_scan_pairs = 0;
     cfg.norm_gate = -1;
@@ -2947,6 +2982,14 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
             if (parse_int_range_arg("--fill-gate-shift", argv[++i], 0, 5,
                                     &cfg.fill_gate_shift)) return 1;
             fill_gate_shift_set = 1;
+        }
+        else if (!strcmp(argv[i], "--fill-gate-coarse") && i + 1 < argc) {
+            if (parse_int_range_arg("--fill-gate-coarse", argv[++i], 0, 5,
+                                    &cfg.fill_gate_coarse)) return 1;
+        }
+        else if (!strcmp(argv[i], "--fill-passes") && i + 1 < argc) {
+            if (parse_int_range_arg("--fill-passes", argv[++i], 0, 16,
+                                    &cfg.fill_passes)) return 1;
         }
         else if (!strcmp(argv[i], "--fill-s0-dyn")) { cfg.fill_s0_dyn = 1; }
         else if (!strcmp(argv[i], "--no-fill-s0-dyn")) { cfg.fill_s0_dyn = 0; }
@@ -4075,6 +4118,14 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
                 " (--no-fill-gate, or --fill-concurrent)\n");
         return 1;
     }
+    /* Same trap, same refusal: the coarse gate is a fold OF the fine gate and
+     * is only ever probed under cfg->fill_gate, so with the gate off it is a
+     * silent no-op. Timing it that way yields a clean 0% and no diagnostic. */
+    if (cfg.pipeline && cfg.fill_gate_coarse >= 0 && !cfg.fill_gate) {
+        fprintf(stderr, "--fill-gate-coarse folds the fill gate, which is off"
+                " (--no-fill-gate, or --fill-concurrent)\n");
+        return 1;
+    }
     if (cfg.pipeline && cfg.fill_ahead && !cfg.q_pipeline) {
         fprintf(stderr, "--fill-ahead fills the next special-q under this one;"
                 " the pipeline is off (--no-q-pipeline, --fill-concurrent or"
@@ -4543,23 +4594,51 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
             tuned_step(&cfg, &prop, argc, argv, tuned_path_arg, no_tuned,
                        alim, rlim, &tuned_applied, tuned_line, sizeof tuned_line);
 
-        /* --fill-gate-shift card default: 2 at logI <= 16 on cards with
-         * >= 48 MB L2 when the slab's shift-2 gate fits inside 1/3 of L2
-         * (16 MiB at I16 auto-slabbed <= 48 MiB / 3), unless set on the
-         * command line or by a saved entry. */
-        if (cfg.pipeline && cfg.fill_gate && !fill_gate_shift_set &&
-            !(tuned_applied & TUNED_F_GATE_SHIFT) &&
-            card_def.fill_gate_shift >= 0 && prop.l2CacheSize > 0) {
-            slab_plan_t gplan;
-            if (slab_make_plan(cfg.logI, cfg.log_region, cfg.J, 0u,
-                               cfg.slab_j, &gplan) == 0) {
-                const uint64_t xmax_b = ((uint64_t)1u << cfg.logI) * (uint64_t)gplan.jmax;
-                const uint64_t g2_bytes = (xmax_b + 31u) >> 5;
-                if (g2_bytes * 3u <= (uint64_t)prop.l2CacheSize) {
-                    cfg.fill_gate_shift = card_def.fill_gate_shift;
-                    cfg.fill_gate_shift_default = 1;
-                }
-            }
+        /* ---- the L2-keyed fill rules, FIRST PASS ------------------------
+         *
+         * --fill-gate-shift's card default (2 at logI <= 16 on >= 48 MB L2
+         * when the slab's shift-2 gate fits inside L2/3), plus PR #13's
+         * --fill-gate-coarse and --fill-passes. All three are functions of
+         * the slab plan, so they are derived by the shared helper in
+         * fillrules.cuh rather than written out here.
+         *
+         * THIS PASS USES THE PRE-CALIBRATION PLAN and so is not the last
+         * word: run_pipeline re-derives all three from the plan slabcal
+         * actually chose, and slabcal_probe derives them per candidate rung.
+         * This pass is what every path that never calibrates runs with
+         * (--slab-j, --no-slab-calib, a saved entry) and what the banner
+         * prints, so it still has to be right.
+         *
+         * The device facts both later passes need go on cfg here, so they do
+         * not have to query the device again. */
+        cfg.l2_bytes = (size_t)(prop.l2CacheSize > 0 ? prop.l2CacheSize : 0);
+        cfg.fill_gate_shift_card =
+            (!fill_gate_shift_set && !(tuned_applied & TUNED_F_GATE_SHIFT))
+            ? card_def.fill_gate_shift : -1;
+        {
+            slab_plan_t fplan;
+            const int have = slab_make_plan(cfg.logI, cfg.log_region, cfg.J, 0u,
+                                            cfg.slab_j, &fplan) == 0;
+            fill_rules_t in, out;
+            in.gate_coarse = cfg.fill_gate_coarse;
+            in.passes      = cfg.fill_passes;
+            in.gate_shift  = cfg.fill_gate_shift;
+            in.gate_shift_from_card = cfg.fill_gate_shift_default;
+            /* A value the user named stays; only auto is derived, and the
+             * *_auto marks are what the later passes test. */
+            cfg.fill_gate_coarse_auto = (cfg.fill_gate_coarse < 0);
+            cfg.fill_passes_auto      = (cfg.fill_passes <= 0);
+            fill_rules_for_plan(cfg.logI, cfg.log_region,
+                                have ? (fplan.enabled ? fplan.jmax : (uint32_t)cfg.J)
+                                     : (uint32_t)cfg.J,
+                                cfg.l2_bytes, have && fplan.enabled, cfg.pipeline,
+                                cfg.fill_gate, cfg.fill_gate_coarse_auto,
+                                cfg.fill_passes_auto, cfg.fill_gate_shift_card,
+                                FILL_GATE_SHIFT_DEFAULT, &in, &out);
+            cfg.fill_gate_coarse = out.gate_coarse;
+            cfg.fill_passes      = out.passes;
+            cfg.fill_gate_shift = out.gate_shift;
+            cfg.fill_gate_shift_default = out.gate_shift_from_card;
         }
 
         /* --fill-s0-dyn's default, which needs the card and the fill grid
@@ -4818,7 +4897,8 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
             "--no-q-pipeline", "--q-prep", "--fill-ahead", "--no-fill-ahead",
             "--slab-fill-ahead", "--no-slab-fill-ahead", "--slab-fill-blocks",
             "--td-ahead", "--no-td-ahead",
-            "--fill-gate-shift", "--fill-s0-dyn", "--no-fill-s0-dyn",
+            "--fill-gate-shift", "--fill-gate-coarse", "--fill-passes",
+            "--fill-s0-dyn", "--no-fill-s0-dyn",
             "--fill-u2", "--no-fill-u2",
             "--resieve-scan", "--no-resieve-scan",
             "--resieve-scan-cap", "--resieve-scan-pairs", "--no-row-cap",

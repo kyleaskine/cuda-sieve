@@ -22,6 +22,7 @@
 #include "ckpt.h"
 #include "runlog.h"
 #include "watchdog.h"
+#include "fillrules.cuh"  /* the L2 fill rules, derived per slab plan */
 #include <signal.h>
 #include <type_traits>  /* std::remove_pointer, for the h_rb layout check */
 
@@ -209,6 +210,14 @@ struct pside_t {
      * the two pointers after the slab; under --q-pipeline the three buffers
      * (with walk_spare) turn at the issue point instead (pside_rotate_walk). */
     walk_type *walk_cur, *walk_next;
+    /* One-slab --fill-passes (--fill-merge): the walk's position between
+     * bands, for the entries past the row tier. NULL unless used -- a slabbed
+     * plan bands through walk_cur/walk_next instead and needs no third
+     * buffer. */
+    walk_type *walk_pass;
+    /* Set once this side has actually banded, so the proof of banding comes
+     * from the launch path instead of the banner. See the report below. */
+    uint8_t pass_said;
     /* --fill-rows: the first nrow bucketed entries (q < fill_rows * I) are
      * filled by k_fill_rows from their transformed roots, written here by
      * k_transform; k_fill_atomic walks the rest. nrow == 0 is the old fill.
@@ -338,7 +347,7 @@ template <bool COMPACT>
 static void pside_free(pside_t<COMPACT> *S)
 {
     cudaFree(S->primes); cudaFree(S->roots); cudaFree(S->plat);
-    cudaFree(S->walk_cur); cudaFree(S->walk_next);
+    cudaFree(S->walk_cur); cudaFree(S->walk_next); cudaFree(S->walk_pass);
     cudaFree(S->rowrt);
     cudaFree(S->plat_alt); cudaFree(S->rowrt_alt); cudaFree(S->walk_spare);
     cudaFree(S->walk_x);
@@ -540,7 +549,7 @@ template <bool SLABBED, bool COMPACT>
 static int pipe_side_init(const fb_t *fb, const fb_t *fbs,
                           const bench_cfg_t *cfg, uint32_t bound,
                           uint32_t xmax_alloc, size_t optin_smem_limit,
-                          pside_t<COMPACT> *S)
+                          pside_t<COMPACT> *S, int side)
 {
     const uint32_t nbitword = xmax_alloc >> 5;
     int rc = -1;
@@ -567,6 +576,21 @@ static int pipe_side_init(const fb_t *fb, const fb_t *fbs,
     if constexpr (SLABBED) {
         SIDE_INIT_CK(cudaMalloc(&S->walk_cur,  (size_t)fb->n * sizeof(typename pl_traits<COMPACT>::walk_t)));
         SIDE_INIT_CK(cudaMalloc(&S->walk_next, (size_t)fb->n * sizeof(typename pl_traits<COMPACT>::walk_t)));
+    } else if (cfg->fill_passes > 1 && cfg->fill_merge &&
+               !(side == 0 && cfg->fill_gate)) {
+        /* One-slab --fill-passes: k_fill_merged's walk has no slab
+         * continuation to borrow, so it gets its own. cfg->fill_passes is
+         * already resolved against the FINAL plan here (run_pipeline applies
+         * the rules before dispatching), so this allocation and the launch
+         * loop cannot disagree about whether banding happens.
+         *
+         * The side test is not cosmetic. The launch loop bands the UNGATED
+         * side only (`!gate_bits`), and side 0 is the gated one exactly when
+         * cfg->fill_gate is set -- so on the default gated configuration this
+         * buffer was a full fb->n * sizeof(walk_t) that the `!gate_bits` guard
+         * guarantees is never read. On a job near the 9 GB queue ceiling that
+         * is dead VRAM whose OOM points at nothing the user set. */
+        SIDE_INIT_CK(cudaMalloc(&S->walk_pass, (size_t)fb->n * sizeof(typename pl_traits<COMPACT>::walk_t)));
     }
     SIDE_INIT_CK(cudaMalloc(&S->survbits, (size_t)nbitword * 4));
     if (cfg->fill_rows) {
@@ -1363,7 +1387,8 @@ static int pipe_side_sieve_issue(const fb_t *fb, const bench_cfg_t *cfg,
                                  pside_t<COMPACT> *S, const uint32_t *gate_bits = NULL,
                                  uint32_t *gate_fold = NULL,
                                  const pipe_part_t *part = NULL,
-                                 int sp_auto_mode = 1)
+                                 int sp_auto_mode = 1,
+                                 uint32_t *gate_coarse = NULL)
 {
     const int log_region = cfg->log_region;
     const uint32_t nregion = xmax >> log_region;
@@ -1435,6 +1460,22 @@ static int pipe_side_sieve_issue(const fb_t *fb, const bench_cfg_t *cfg,
                                                              gshift, ngword, nbw);
             gate = gate_fold;
         }
+        /* --fill-gate-coarse (PR #13 a63ed082): the gate folded once more,
+         * 2^D gate bits to a coarse bit, probed first by fill_gate_drops.
+         * Folded from `gate`, which is already gate_fold when gshift > 0, so
+         * one expression covers both. The fold is inside the fill window, so
+         * its cost is billed to fill like the fine fold's. */
+        const uint32_t *cgate = NULL;
+        int cshift = 0;
+        if (gate_bits && gate_coarse && cfg->fill_gate_coarse > 0) {
+            const int d = cfg->fill_gate_coarse;
+            const uint32_t nbw = xmax >> 5;
+            const uint32_t nfw = (nbw + (1u << gshift) - 1) >> gshift;
+            const uint32_t ncw = (nfw + (1u << d) - 1) >> d;
+            k_gate_fold<<<(ncw + 255) / 256, 256, 0, st>>>(gate, gate_coarse, d, ncw, nfw);
+            cgate = gate_coarse;
+            cshift = gshift + d;
+        }
         const uint32_t nrow = S->nrow_fill;
         const int skip57 = pipe_fill_skip57<SLABBED>(cfg);
         const uint32_t rows = xmax >> cfg->logI;
@@ -1442,11 +1483,40 @@ static int pipe_side_sieve_issue(const fb_t *fb, const bench_cfg_t *cfg,
         if (pipe_fill_one_launch<SLABBED>(cfg, nrow, fb->n)) {
             const fill_merge_grid_t g = pipe_fill_merge_grid(cfg, nrow, nband, fblocks, fthreads);
             auto *const merged = bk->index ? k_fill_merged<true, COMPACT> : k_fill_merged<false, COMPACT>;
-            merged<<<g.rblocks + g.fwalk, g.bt, 0, st>>>(
-                S->primes, S->rowrt, S->logp, S->plat, nrow, fb->n - nrow, nband, rows,
-                xmax, cfg->logI, log_region, bk->cursor, bk->bucket, lay, bk->overflow,
-                cfg->sieve_skip, gate, gshift, bk->index, bk->icap, bk->index_ovf,
-                g.rblocks, g.fwalk, skip57);
+            /* --fill-passes on a one-slab plan: row bands, one launch each, so
+             * only a band's append frontier is open in L2. Banding here is for
+             * the UNGATED side only, and it needs walk_pass, which
+             * pipe_side_init allocates iff this same rule asked for it.
+             *
+             * The reason is provenance, NOT that a gated fill's frontier is
+             * small: the slabbed path below deliberately bands the GATED
+             * side-0 fill, and that is where the -20.4% was measured, so any
+             * claim here that gated frontiers do not matter would contradict
+             * it. Upstream's one-slab path excluded gated sides and we have
+             * not measured it either way, so the exclusion stands as
+             * inherited, not as justified. Worth revisiting on a small-L2
+             * card; if it pays, this is a one-condition change. */
+            const uint32_t np = (!gate_bits && S->walk_pass && cfg->fill_passes > 1 &&
+                                 rows >= (uint32_t)cfg->fill_passes)
+                                ? (uint32_t)cfg->fill_passes : 1u;
+            if (np > 1 && !S->pass_said) {
+                S->pass_said = 1;
+                printf("  --fill-passes: side %d one-slab merged fill in %u row"
+                       " bands\n", side, np);
+                fflush(stdout);
+            }
+            for (uint32_t p = 0; p < np; p++) {
+                const uint32_t r0 = (uint32_t)((uint64_t)rows * p / np);
+                const uint32_t r1 = (uint32_t)((uint64_t)rows * (p + 1) / np);
+                merged<<<g.rblocks + g.fwalk, g.bt, 0, st>>>(
+                    S->primes, S->rowrt, S->logp, S->plat, nrow, fb->n - nrow, nband, r1 - r0,
+                    /* likewise: the last band ends at xmax exactly */
+                    (p + 1 < np) ? (uint32_t)((uint64_t)r1 << cfg->logI) : xmax,
+                    cfg->logI, log_region, bk->cursor, bk->bucket, lay, bk->overflow,
+                    cfg->sieve_skip, gate, gshift, bk->index, bk->icap, bk->index_ovf,
+                    g.rblocks, g.fwalk, skip57, cgate, cshift,
+                    r0, p ? S->walk_pass : NULL, p + 1 < np ? S->walk_pass : NULL);
+            }
         } else {
             if (nrow) {
                 const uint64_t nthr = (uint64_t)((nrow + 31u) >> 5) * nband * 32u;
@@ -1456,7 +1526,7 @@ static int pipe_side_sieve_issue(const fb_t *fb, const bench_cfg_t *cfg,
                     S->primes, S->rowrt, S->logp, nrow, nband, rows, cfg->logI,
                     log_region, bk->cursor, bk->bucket, lay, bk->overflow,
                     cfg->sieve_skip, j_base, gate, gshift,
-                    bk->index, bk->icap, bk->index_ovf, skip57);
+                    bk->index, bk->icap, bk->index_ovf, skip57, cgate, cshift);
                 /* Only k_resieve_scatter reads the row tier's walk state, and only
                  * when --resieve-rows is off; nothing else needs it. */
                 if constexpr (SLABBED) {
@@ -1481,7 +1551,7 @@ static int pipe_side_sieve_issue(const fb_t *fb, const bench_cfg_t *cfg,
                                 log_region, bk->cursor, bk->bucket, (uint2 *)bk->index, lay,
                                 bk->overflow, S->walk_cur + nrow, S->walk_next + nrow,
                                 cfg->sieve_skip, j_base, gate, gshift, NULL, nrow,
-                                skip57, bk->s0_next);
+                                skip57, bk->s0_next, cgate, cshift);
                         } else {
                             auto *const s0_kern = bk->index ? k_fill_s0_dyn<true, false, COMPACT>
                                                             : k_fill_s0_dyn<false, false, COMPACT>;
@@ -1490,27 +1560,89 @@ static int pipe_side_sieve_issue(const fb_t *fb, const bench_cfg_t *cfg,
                                 log_region, bk->cursor, bk->bucket, NULL, lay,
                                 bk->overflow, S->walk_cur + nrow, S->walk_next + nrow,
                                 cfg->sieve_skip, j_base, gate, gshift, bk->index, nrow,
-                                skip57, bk->s0_next);
+                                skip57, bk->s0_next, cgate, cshift);
                         }
                     } else if (use_u2) {
                         /* --no-fill-s0-dyn with --fill-u2: the card's grid
-                         * and one 8-byte store per hit (finding 179 section 8) */
-                        k_fill_atomic<4, true, true, true, COMPACT><<<fblocks, fthreads, 0, st>>>(
-                            S->plat + nrow, S->logp + nrow, fb->n - nrow, xmax, cfg->logI,
-                            log_region, bk->cursor, bk->bucket, lay, bk->overflow,
-                            S->walk_cur + nrow, S->walk_next + nrow,
-                            cfg->sieve_skip, j_base, gate, gshift,
-                            NULL, bk->icap, nrow, bk->index_ovf, skip57,
-                            (uint2 *)bk->index);
+                         * and one 8-byte store per hit (finding 179 section 8).
+                         * THIS is the branch an sm_86 card takes at logI 16 --
+                         * row 71 (88467db) turns fill_s0_dyn off there -- so
+                         * --fill-passes has to band it, not only the plain
+                         * k_fill_atomic below. Banding just the other branch
+                         * would measure ~0% on the one card the rule exists
+                         * for and read as "row 83 already took it". */
+                        /* --fill-passes P (PR #13 a63ed082): the slab's
+                         * regions in P consecutive bands, one launch each, so
+                         * only a band's append frontier is open in L2 at a
+                         * time. Pass p resumes the walk where p-1 left it --
+                         * in walk_next, ABSOLUTE, which is why walk_cur and
+                         * walk_next alias here and why fill_walk_thread may
+                         * not mark them __restrict. The last band subtracts
+                         * xmax and so stores exactly the continuation a single
+                         * pass would. */
+                        const uint32_t np = (cfg->fill_passes > 1 &&
+                                             nregion >= (uint32_t)cfg->fill_passes)
+                                            ? (uint32_t)cfg->fill_passes : 1u;
+                        if (np > 1 && !S->pass_said) {
+                            S->pass_said = 1;
+                            printf("  --fill-passes: side %d fill in %u region"
+                                   " bands per slab\n", side, np);
+                            fflush(stdout);
+                        }
+                        for (uint32_t p = 0; p < np; p++) {
+                            /* The last band ends at xmax EXACTLY. xmax need
+                             * not be a whole number of regions (this file
+                             * tests that invariant twice), and a last band
+                             * stopping at the region boundary below xmax
+                             * would drop every record above it. */
+                            const uint32_t xend = (p + 1 == np) ? xmax
+                                : (uint32_t)(((uint64_t)nregion * (p + 1) / np) << log_region);
+                            k_fill_atomic<4, true, true, true, COMPACT><<<fblocks, fthreads, 0, st>>>(
+                                S->plat + nrow, S->logp + nrow, fb->n - nrow, xend, cfg->logI,
+                                log_region, bk->cursor, bk->bucket, lay, bk->overflow,
+                                (p ? S->walk_next : S->walk_cur) + nrow, S->walk_next + nrow,
+                                cfg->sieve_skip, j_base, gate, gshift,
+                                NULL, bk->icap, nrow, bk->index_ovf, skip57,
+                                (uint2 *)bk->index, cgate, cshift,
+                                p + 1 == np ? xmax : 0u);
+                        }
                     } else {
                         auto *const fill_kern = bk->index ? k_fill_atomic<4, true, true, false, COMPACT>
                                                           : k_fill_atomic<4, true, false, false, COMPACT>;
-                        fill_kern<<<fblocks, fthreads, 0, st>>>(
-                            S->plat + nrow, S->logp + nrow, fb->n - nrow, xmax, cfg->logI,
-                            log_region, bk->cursor, bk->bucket, lay, bk->overflow,
-                            S->walk_cur + nrow, S->walk_next + nrow,
-                            cfg->sieve_skip, j_base, gate, gshift,
-                            bk->index, bk->icap, nrow, bk->index_ovf, skip57, nullptr);
+                        /* --fill-passes P (PR #13 a63ed082): the slab's
+                         * regions in P consecutive bands, one launch each, so
+                         * only a band's append frontier is open in L2 at a
+                         * time. Pass p resumes the walk where p-1 left it --
+                         * in walk_next, ABSOLUTE, which is why walk_cur and
+                         * walk_next alias here and why fill_walk_thread may
+                         * not mark them __restrict. The last band subtracts
+                         * xmax and so stores exactly the continuation a single
+                         * pass would. */
+                        const uint32_t np = (cfg->fill_passes > 1 &&
+                                             nregion >= (uint32_t)cfg->fill_passes)
+                                            ? (uint32_t)cfg->fill_passes : 1u;
+                        if (np > 1 && !S->pass_said) {
+                            S->pass_said = 1;
+                            printf("  --fill-passes: side %d fill in %u region"
+                                   " bands per slab\n", side, np);
+                            fflush(stdout);
+                        }
+                        for (uint32_t p = 0; p < np; p++) {
+                            /* The last band ends at xmax EXACTLY. xmax need
+                             * not be a whole number of regions (this file
+                             * tests that invariant twice), and a last band
+                             * stopping at the region boundary below xmax
+                             * would drop every record above it. */
+                            const uint32_t xend = (p + 1 == np) ? xmax
+                                : (uint32_t)(((uint64_t)nregion * (p + 1) / np) << log_region);
+                            fill_kern<<<fblocks, fthreads, 0, st>>>(
+                                S->plat + nrow, S->logp + nrow, fb->n - nrow, xend, cfg->logI,
+                                log_region, bk->cursor, bk->bucket, lay, bk->overflow,
+                                (p ? S->walk_next : S->walk_cur) + nrow, S->walk_next + nrow,
+                                cfg->sieve_skip, j_base, gate, gshift,
+                                bk->index, bk->icap, nrow, bk->index_ovf, skip57, nullptr,
+                                cgate, cshift, p + 1 == np ? xmax : 0u);
+                        }
                     }
                 } else {
                     auto *const fill_kern = bk->index ? k_fill_atomic<4, false, true, false, COMPACT>
@@ -1520,7 +1652,11 @@ static int pipe_side_sieve_issue(const fb_t *fb, const bench_cfg_t *cfg,
                         log_region, bk->cursor, bk->bucket, lay, bk->overflow,
                         NULL, NULL,
                         cfg->sieve_skip, j_base, gate, gshift,
-                        bk->index, bk->icap, nrow, bk->index_ovf, skip57, nullptr);
+                        bk->index, bk->icap, nrow, bk->index_ovf, skip57, nullptr,
+                        /* An unslabbed k_fill_atomic has no walk continuation
+                         * to resume from, so it is never banded; UINT32_MAX is
+                         * the "one pass over the whole range" sentinel. */
+                        cgate, cshift, UINT32_MAX);
                 }
             }
         }
@@ -3280,6 +3416,8 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
     uint32_t *d_cursor = NULL, *d_overflow = NULL, *d_two = NULL;
     /* --fill-gate with --fill-gate-shift > 0: side 1's folded bitmap */
     uint32_t *d_gate = NULL;
+    /* --fill-gate-coarse > 0: that bitmap folded once more (PR #13 a63ed082) */
+    uint32_t *d_gate_c = NULL;
     /* --resieve-scan as GRANTED (finding 118): side 0's record index, the
      * scan's pair list and its two counters {pairs, index overflow}. rs_on
      * can turn off mid-band (a pair list that could not grow); rs_granted
@@ -3667,9 +3805,9 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
     if (cuda_optin_smem_limit(&optin_smem_limit))
         { rc = -1; goto done; }
     if (pipe_side_init<SLABBED>(fb1, fbs1, cfg, bound1, xmax_alloc,
-                                optin_smem_limit, &S1) ||
+                                optin_smem_limit, &S1, 1) ||
         pipe_side_init<SLABBED>(fb0, fbs0, cfg, bound0, xmax_alloc,
-                                optin_smem_limit, &S0))
+                                optin_smem_limit, &S0, 0))
         { rc = -1; goto done; }
     {
         const size_t apply_smem =
@@ -3806,6 +3944,17 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         PIPE_CK(cudaMalloc(&d_gate, (size_t)((nbitword_alloc +
                            (1u << cfg->fill_gate_shift) - 1) >>
                            cfg->fill_gate_shift) * 4));
+    if (cfg->fill_gate && cfg->fill_gate_coarse > 0) {
+        /* Sized for the resolved D. cfg->fill_gate_coarse is already the
+         * FINAL plan's value here (run_pipeline derives the rules from the
+         * calibrated plan before dispatch), so this buffer and the fold in
+         * pipe_side_sieve_issue cannot disagree about its length. */
+        const uint32_t nfw = (nbitword_alloc + (1u << cfg->fill_gate_shift) - 1) >>
+                             cfg->fill_gate_shift;
+        PIPE_CK(cudaMalloc(&d_gate_c,
+                           (size_t)(((nfw + (1u << cfg->fill_gate_coarse) - 1) >>
+                                     cfg->fill_gate_coarse) * 4)));
+    }
     PIPE_CK(cudaMalloc(&d_n, 8));   /* {survivors, row-0 points dropped} */
     PIPE_CK(cudaMalloc(&d_pre, 8));
     /* Untimed warm-up, n = 0 so it touches nothing. Everything above this line
@@ -4375,6 +4524,25 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                " survivors, 1 gate bit per %u positions%s\n",
                1u << cfg->fill_gate_shift,
                cfg->fill_gate_shift_default ? ", this card's default" : "");
+    if (cfg->fill_gate && cfg->fill_gate_coarse > 0)
+        printf("  --fill-gate-coarse: probed first, 1 coarse bit per %u"
+               " positions%s\n",
+               1u << (cfg->fill_gate_shift + cfg->fill_gate_coarse),
+               cfg->fill_gate_coarse_auto ? " (auto, by this card's L2)" : "");
+    /* This states the RESOLVED SETTING, and deliberately does not claim that
+     * anything was banded: it cannot know. The launch loops additionally
+     * require nregion (or rows) >= fill_passes, and a gated side-0 fill that
+     * runs in k_fill_s0_dyn is not banded at all. Announcing banding from
+     * cfg->fill_passes alone would print "7 region bands" for a run that made
+     * a single launch -- and since fillcheck.sh greps this line, that made
+     * every new --fill-passes arm able to pass VACUOUSLY, which is the one
+     * failure those arms exist to catch. The proof now comes from
+     * pipe_side_sieve_issue, which prints only when it really bands. */
+    if (cfg->fill_passes > 1 && (SLABBED || cfg->fill_merge))
+        printf("  --fill-passes requested: up to %d %s bands%s;"
+               " each side reports below what it actually bands\n",
+               cfg->fill_passes, SLABBED ? "region" : "row",
+               cfg->fill_passes_auto ? " (auto, by this card's L2)" : "");
     s0_dyn = SLABBED && cfg->fill_s0_dyn && cfg->fill_gate && !concurrent &&
              s0_grid != 0 && d_s0_next != NULL &&
              (!rs_on || rs_icap == UINT32_MAX);
@@ -4714,7 +4882,8 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                                              cfg->fill_gate ? S1.survbits : NULL,
                                              d_gate, NULL,
                                              sp_auto_hist_choose(&sp_hist, slab_idx,
-                                                                 xmax >> cfg->logI));
+                                                                 xmax >> cfg->logI),
+                                             d_gate_c);
     };
     /* --slab-fill-ahead: slab sl's side-1 fill, on st_sfa into the workspace
      * the slab just issued on st_sv is not using, released by S1.ev[2]. The
@@ -7729,6 +7898,7 @@ done:
     if (st_side[0]) cudaStreamDestroy(st_side[0]);
     if (st_side[1]) cudaStreamDestroy(st_side[1]);
     cudaFree(d_two); cudaFree(d_n); cudaFree(d_pre); cudaFree(d_gate);
+    cudaFree(d_gate_c);
     cudaFree(d_ridx); cudaFree(rp_x); cudaFree(rp_p); cudaFree(d_rsc);
     cudaFree(d_s0_next);
     if (escan) cudaEventDestroy(escan);
@@ -7888,6 +8058,54 @@ extern "C" int run_pipeline(const fb_t *fb1, const fb_t *fbs1,
         if (slab_make_plan(cfg->logI, cfg->log_region, cfg->J, pmax,
                            cfg->slab_j, &plan)) return -1;
     }
+    /* ---- the L2 fill rules, from THE PLAN THE BAND WILL RUN -------------
+     *
+     * PR #13 resolves --fill-gate-coarse and --fill-passes once in
+     * bench_main, from cfg.slab_j. On this tree that is the PRE-calibration
+     * request -- usually 0 for auto -- so on any card where slabcal moves the
+     * plan (which is every small-L2 card, the ones these rules exist for) the
+     * band would run fill rules computed for a geometry it is not using. The
+     * same applies to --fill-gate-shift's card default, which row 83 lists as
+     * open. All three are re-derived here, from `plan`, which is final: the
+     * calibration above has already chosen and rebuilt it.
+     *
+     * fcfg is what gets dispatched. A flag the user set by name is copied
+     * through untouched -- fill_rules_for_plan only revisits values its
+     * *_auto marks say were derived. */
+    bench_cfg_t fcfg = *cfg;
+    {
+        fill_rules_t in, out;
+        in.gate_coarse = cfg->fill_gate_coarse;
+        in.passes      = cfg->fill_passes;
+        in.gate_shift  = cfg->fill_gate_shift;
+        in.gate_shift_from_card = cfg->fill_gate_shift_default;
+        fill_rules_for_plan(cfg->logI, cfg->log_region,
+                            plan.enabled ? plan.jmax : cfg->J,
+                            (size_t)cfg->l2_bytes, plan.enabled, cfg->pipeline,
+                            cfg->fill_gate, cfg->fill_gate_coarse_auto,
+                            cfg->fill_passes_auto, cfg->fill_gate_shift_card,
+                            FILL_GATE_SHIFT_DEFAULT, &in, &out);
+        fcfg.fill_gate_coarse = out.gate_coarse;
+        fcfg.fill_passes      = out.passes;
+        fcfg.fill_gate_shift  = out.gate_shift;
+        fcfg.fill_gate_shift_default = out.gate_shift_from_card;
+        /* AUTHORITATIVE, and it has to be recorded here. bench_main emits its
+         * "fill" note (with gate shift=N) before calling run_pipeline, i.e.
+         * before calibration has chosen the plan these three values depend on,
+         * so that note can name a gate shift this band never ran -- the one
+         * where the card default applied to the pre-calibration jmax and not
+         * to the calibrated one. A sweep that reads the logs would then credit
+         * the result to the wrong configuration, which is the mixup finding
+         * 78's method note exists to prevent. This note wins over that one. */
+        runlog_note("fill-plan", "gate-shift=%d%s coarse=%d%s passes=%d%s",
+                    fcfg.fill_gate ? fcfg.fill_gate_shift : 0,
+                    fcfg.fill_gate_shift_default ? " (card)" : "",
+                    fcfg.fill_gate ? fcfg.fill_gate_coarse : 0,
+                    cfg->fill_gate_coarse_auto ? " (auto)" : "",
+                    fcfg.fill_passes,
+                    cfg->fill_passes_auto ? " (auto)" : "");
+    }
+    cfg = &fcfg;
     /* Saved tuning's slab check, here because this is the first point the
      * real plan exists (it depends on the largest small-factor-base prime),
      * and against the plan the run executes with, so the two cannot

@@ -730,6 +730,26 @@ typedef struct {
     int      fill_gate;
     int      fill_gate_shift;
     int      fill_gate_shift_default;  /* 1 = card L2 default (2 on >= 48 MB L2) */
+    /* --fill-gate-coarse D (PR #13 a63ed082): a second, coarser gate at
+     * 2^(fill_gate_shift + D) positions per bit -- the OR of 2^D gate bits --
+     * folded per slab and probed BEFORE the gate itself, so only positions
+     * under a coarse survivor touch the (L2-missing) fine gate. Exactly the
+     * fine gate's records are stored, so output is unchanged. 0 = off.
+     * Resolved from the slab plan in fillrules.cuh, not from cfg.slab_j. */
+    int      fill_gate_coarse;
+    int      fill_gate_coarse_auto;  /* 1 = derived, so re-derivable per plan */
+    /* --fill-passes P (PR #13 a63ed082): the slabbed side-0 fill runs in P
+     * region bands, one launch each, so only one band's open 128 B append
+     * lines are live in L2; the walk resumes from the previous band's
+     * position. Same records. 1 = one pass. Resolved per slab plan. */
+    int      fill_passes;
+    int      fill_passes_auto;       /* 1 = derived, so re-derivable per plan */
+    /* The two device facts the fill rules need, carried on cfg so that
+     * run_pipeline and slabcal_probe can re-derive them per slab plan without
+     * querying the device again (bench_main fills both from cudaDeviceProp
+     * and tuned_card_defaults). 0 L2 = no card queried, rules off. */
+    size_t   l2_bytes;
+    int      fill_gate_shift_card;   /* card default, -1 = none for this card */
     /* --fill-s0-dyn / --no-fill-s0-dyn: on slabbed gated runs, use the
      * dedicated confined 1-wave dynamic side-0 fill kernel (k_fill_s0_dyn) on
      * its own grid instead of k_fill_atomic. -1 until the card and saved

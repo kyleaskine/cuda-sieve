@@ -39,6 +39,7 @@ bench/ckpttest
 bench/stoptest
 bench/runlogtest
 bench/slabtest
+bench/fillruletest
 bench/tunedtest
 bench/autoparamtest
 bench/multest
