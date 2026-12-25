@@ -107,8 +107,13 @@ done
 pair() {
     name=$1; B=$QHDIR/$2/bench/bench; ma=$3; dr=$4; shift 4
     ncase=$((ncase+1))
-    "$B" --pipeline --cofactor "$@" > "$O/$name.pl.out" 2>&1 || fail "$name: the pipelined run exited $?"
-    "$B" --pipeline --cofactor --no-q-pipeline "$@" > "$O/$name.sq.out" 2>&1 ||
+    # --no-slab-calib: bench measures its slab plan on the card at startup
+    # (slabcal.cuh), so without it the plan -- and every line this gate reads that
+    # depends on the plan -- would vary with the card. Probed from --help so a
+    # build that predates the flag still runs this gate unchanged.
+    NOCAL=$("$B" --help 2>/dev/null | grep -q -- '--no-slab-calib' && echo --no-slab-calib || true)
+    "$B" --pipeline --cofactor $NOCAL "$@" > "$O/$name.pl.out" 2>&1 || fail "$name: the pipelined run exited $?"
+    "$B" --pipeline --cofactor --no-q-pipeline $NOCAL "$@" > "$O/$name.sq.out" 2>&1 ||
         fail "$name: the --no-q-pipeline run exited $?"
     grep 'tb_qh: flush' "$O/$name.pl.out" > "$O/$name.pl.qh"
     grep 'tb_qh: flush' "$O/$name.sq.out" > "$O/$name.sq.qh"

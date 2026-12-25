@@ -455,6 +455,7 @@ NOOP=; S1SKIP=
 #   tuned-run: card|cc|SMs|logI|J|region|side|alim|rlim|policy|maxgrid|
 #              maxblocks|status|would|overrides|path
 TR=; TR_STATUS=; SAVED=; TR_OVER=; TR_NSLAB=; TR_MAXGRID=; TR_MAXBLK=; NOSAVE=${NOSAVE-}
+SLABJ=   # the calibrated slab plan, read from the defaults' first run
 tuned_first() {
   [ -n "$NOTUNED" ] || return 0
   TR=$(sed -n 's/^tuned-run: //p' "$1" | head -1)
@@ -504,7 +505,7 @@ run_stage() {
       # make bench resume it and time only the rest of the band.
       rm -f "$o".*
       t0=$(now)
-      "$BIN" "$@" $(flags_of $arm) ${TPATH:+--tuned "$TPATH"} $NOTUNED --relations "$o.rel" --log "$o.log" > "$o.out" 2>&1 &
+      "$BIN" "$@" ${SLABJ:+--slab-j $SLABJ} $(flags_of $arm) ${TPATH:+--tuned "$TPATH"} $NOTUNED --relations "$o.rel" --log "$o.log" > "$o.out" 2>&1 &
       pid=$!; i=0
       while kill -0 $pid 2>/dev/null; do
         sleep "$POLL"; i=$((i + 1))
@@ -542,6 +543,18 @@ run_stage() {
           fi
         fi
         tuned_first "$o.out"
+        # Slab calibration (slabcal.cuh): bench measures this card's slab
+        # plan at startup, and a run that did prints "slab-calib: N
+        # rows/slab". Every later run is pinned to that plan with --slab-j,
+        # so (a) the knobs are all timed on ONE plan rather than on whatever
+        # each run's few-second probe happened to pick, and (b) that plan is
+        # the one production lands on, since bench calibrates again under an
+        # applied entry. This first run is not pinned, but its band ran the
+        # same plan, and its wall (the band summary's) excludes the probes.
+        # No line -- an older bench, --no-slab-calib, or --slab-j in the job
+        # line -- leaves every run exactly as it was.
+        SLABJ=$(sed -n 's/^slab-calib: \([0-9][0-9]*\) rows\/slab$/\1/p' "$o.out" | head -1)
+        [ -n "$SLABJ" ] && say "   slab plan: $SLABJ rows/slab, as calibrated on this card; every later run pinned to it"
         # --no-fill-merge on a plan with no merge would time the defaults
         # against themselves, and noise could adopt a flag that does nothing.
         if ! grep -q -- '--fill-merge: .*one launch' "$o.out"; then

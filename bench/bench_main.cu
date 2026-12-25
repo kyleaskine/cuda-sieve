@@ -167,6 +167,18 @@ static void usage(void)
 "                   trigger 2^30, at --region 12 they are 2^27 and 2^28. An\n"
 "                   area below TWICE the target is not split for performance\n"
 "                   alone (deliberate hysteresis)\n"
+"  --no-slab-calib  pipeline: skip the startup slab measurement and use the\n"
+"                   built-in auto target above. Calibration is ON by default:\n"
+"                   it times the run's own first special-q at each rung of\n"
+"                   the slab ladder and keeps the fastest, because one\n"
+"                   constant cannot serve every card. Over twelve GPUs the\n"
+"                   built-in target was right on four and cost the other\n"
+"                   eight 3%% to 61%% of wall (GTX 1080 Ti 60.7%%, TITAN Xp\n"
+"                   46.9%%, Tesla T4 44.6%%), while pinning 4 slabs instead\n"
+"                   costs an A100 40%% and a 4090 52%%. Relations are\n"
+"                   identical at every rung; this is a speed knob only.\n"
+"                   Costs a few special-q at startup. --slab-j forces a plan\n"
+"                   and declines calibration outright\n"
 "  --qspan          pipeline: report each q's GPU-timeline span, which\n"
 "                   splits `unaccounted` into host-with-no-GPU-work-in-\n"
 "                   flight and idle between stages (STATUS item 19)\n"
@@ -2669,6 +2681,11 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
      * (finding 8); leaving those as defaults meant the commands in RESULTS
      * reproduced a path nobody would ship. */
     cfg.logI = 15; cfg.J = 16384; cfg.slab_j = 0; cfg.log_region = 14;
+    cfg.slab_calib = 1;   /* --no-slab-calib turns it off; see slabcal.cuh */
+    /* Not inherited from the zero-init: the rule below says every field gets
+     * its default here, and a nonzero byte in this slot makes the REAL band
+     * suppress its own summary and its "band end" record (bench.h). */
+    cfg.calib_pass = 0;
     cfg.record_bytes = 4; cfg.fill_mode = FILL_ATOMIC; cfg.fill_streams = 0;
     /* Every field gets its default HERE; the zero-init above is only a floor.
      * This one was omitted when the flag landed, and before the zero-init that
@@ -2871,6 +2888,7 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
             fill_row_bands_set = 1;
         }
         else if (!strcmp(argv[i], "--fill-merge")) { cfg.fill_merge = 1; }
+        else if (!strcmp(argv[i], "--no-slab-calib")) { cfg.slab_calib = 0; }
         else if (!strcmp(argv[i], "--no-fill-merge")) { cfg.fill_merge = 0; }
         else if (!strcmp(argv[i], "--fill-merge-cut") && i + 1 < argc) {
             if (parse_int_range_arg("--fill-merge-cut", argv[++i], 0, 256,
@@ -4792,7 +4810,7 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
              * still freeze forever. --watchdog itself is NOT here; its
              * reporting works in any mode. */
             "--watchdog-kill",
-            "--slab-j", "--qspan", "--fill-concurrent",
+            "--slab-j", "--no-slab-calib", "--qspan", "--fill-concurrent",
             "--fill-rows", "--fill-row-bands", "--fill-gate", "--resieve-rows",
             "--fill-merge", "--no-fill-merge", "--fill-merge-cut",
             "--fill-skip57", "--no-fill-skip57",

@@ -751,12 +751,22 @@ jobcheck:
 chunkcheck: bench
 	@./chunkcheck.sh ./bench ../oracle/c183.poly $(CHUNKCHECK_NQ) $(CHUNKCHECK_CURVES)
 
+# The startup slab calibration (slabcal.cuh): what must hold on every card --
+# it reports once, the band runs what it reported, its probes print nothing on
+# stdout, --no-slab-calib and --slab-j turn it off, and the plan never changes
+# a relation. Needs a card and ../oracle/c183.fb1. NOT in `check`, like
+# chunkcheck: the plan it picks is the card's, and it costs a few minutes of
+# GPU. The plan is deliberately never asserted -- which plan is right is the
+# question calibration exists to answer, and it differs per card.
+calibcheck: bench
+	@./calibcheck.sh
+
 # The same controller with NO GPU AT ALL. gen_chunksim.py lifts it verbatim out
 # of cofq_flush and compiles it for the host, so it cannot drift from the code
 # it reports on, and it drives every device response on purpose instead of
 # whichever one a particular card happens to produce. Seconds, not minutes, and
 # it needs no nvcc -- which is the point: chunkcheck above needs an NVIDIA card,
 # and the branches that matter never fire on healthy hardware.
-.PHONY: chunksimcheck
+.PHONY: chunksimcheck calibcheck
 chunksimcheck:
 	@./chunksimcheck.sh

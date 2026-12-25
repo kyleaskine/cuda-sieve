@@ -44,6 +44,7 @@ static struct {
     double t_next;
     double t_open;              /* monotonic, for the elapsed column       */
     int    failed;              /* a write failed; warned once, log closed  */
+    int    quiet;               /* runlog_quiet: drop records (slabcal)     */
     void  *lib;                 /* libnvidia-ml handle, or NULL             */
     void  *dev;                 /* nvmlDevice_t for this process's card     */
     int  (*nvml_shutdown)(void);
@@ -52,6 +53,17 @@ static struct {
 } L;
 
 int runlog_active(void) { return L.f != NULL; }
+
+/* Drop every record and warning until turned back off.
+ *
+ * For slab calibration's throwaway probe bands and nothing else. Their
+ * conditions are real but describe a special-q that was sieved and discarded,
+ * and this file is the artifact that outlives the run -- a reader cannot tell
+ * a probe's "slab skipped" from the task's. Both halves of runlog_warn go,
+ * stderr included, because five probe bands' warnings at startup would bury
+ * the ones that mean something. A probe that FAILS is reported by the
+ * calibrator itself, by name and rung, outside this. */
+void runlog_quiet(int on) { L.quiet = on ? 1 : 0; }
 
 const char *runlog_build_desc(void) { return BENCH_GIT_DESC; }
 
@@ -163,6 +175,7 @@ static void runlog_fail(const char *what)
 
 static void runlog_vwrite(const char *prefix, const char *fmt, va_list ap)
 {
+    if (L.quiet) return;
     if (!L.f) return;
     if (fprintf(L.f, "%s", prefix) < 0 ||
         vfprintf(L.f, fmt, ap) < 0 ||
@@ -218,9 +231,20 @@ void runlog_note(const char *key, const char *fmt, ...)
 {
     va_list ap, ap2;
     char stack_val[4600];
+    /* runlog_quiet applies HERE TOO, not only to records and warnings. A
+     * calibration probe band runs the whole configuration-note path
+     * (bucket, q-pipeline, fill-ahead, resieve-scan, slab-fill-ahead,
+     * fill-merge, fill-s0: ~8-10 notes), each describing a slab plan that
+     * band alone uses. Left live they land in the run log beside the real
+     * band's and nothing distinguishes them, so a reader a week later cannot
+     * tell which `bucket` line belongs to the run that produced the
+     * relations. calibcheck.sh asserts stdout silence only, so this escaped
+     * both the gate and the first review. */
     char *buf = stack_val;
     char *heap_val = NULL;
     int need, truncated = 0;
+
+    if (L.quiet) return;
     if (!L.f) return;
     /* Formatted first, then flattened. Stack buffer handles normal notes with
      * zero allocations; longer notes allocate exact space rather than silently
@@ -364,11 +388,13 @@ size_t runlog_format_argv(char *dst, size_t cap, int argc, char *const *argv)
 
 void runlog_note_argv(const char *key, int argc, char *const *argv)
 {
-    char stack_val[4600];
+    char stack_val[4600];   /* quiet applies here too: see runlog_note */
     char *buf = stack_val;
     char *heap_val = NULL;
     size_t total;
     int truncated = 0;
+
+    if (L.quiet) return;
     if (!L.f) return;
     total = runlog_format_argv(stack_val, sizeof stack_val, argc, argv);
     if (total >= sizeof stack_val) {
@@ -414,6 +440,7 @@ void runlog_record(const char *fmt, ...)
 void runlog_warn(const char *fmt, ...)
 {
     va_list ap;
+    if (L.quiet) return;
     va_start(ap, fmt);
     vfprintf(stderr, fmt, ap);
     va_end(ap);

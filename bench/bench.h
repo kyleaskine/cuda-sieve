@@ -479,6 +479,9 @@ int  bench_boinc_gpu_device(void);
 int  bench_boinc_resolve_path(const char *option, const char *logical_name,
                               const char **resolved_name);
 void bench_boinc_fraction_done(double fraction_done);
+/* Suspend progress reporting (slab calibration's probe bands): a 1-q probe
+ * reporting 1/1 would pin the work unit's bar through the monotonic clamp. */
+void bench_boinc_progress_suspend(int on);
 /* `status` is the process exit status; `outcome` is what the run actually did,
  * and it is the one that decides how BOINC is told. They are separate because
  * a clean stop exits 0 for the shell -- unattended scripts have always read it
@@ -638,6 +641,17 @@ typedef struct {
     int      logI;          /* 15 for I15e */
     uint32_t J;             /* 16384 for I15e */
     uint32_t slab_j;        /* 0 = auto; otherwise force rows/slab (pipeline) */
+    /* --no-slab-calib clears this. Startup slab calibration (slabcal.cuh)
+     * times probe bands on the run's own first special-q and forces the plan
+     * the card measures fastest. ON by default: the built-in auto target was
+     * measured on two large-L2 cards and resolves to one slab everywhere,
+     * which Greg's 12-card sweep found costs 3-61% on eight of twelve. */
+    int      slab_calib;
+    /* Set ONLY by slabcal_probe, on its private copy of the cfg. Marks a
+     * throwaway probe band: no summary, no `band end` record. Never set from
+     * the command line -- a real band with this on would silently stop
+     * reporting. */
+    int      calib_pass;
     int      log_region;    /* bucket region = 2^log_region positions */
     int      record_bytes;  /* 2, 4 or 8 */
     int      fill_mode;     /* see FILL_* below */

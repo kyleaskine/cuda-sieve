@@ -91,6 +91,12 @@ void runlog_record(const char *fmt, ...);
  * needs no trailing newline. */
 void runlog_warn(const char *fmt, ...);
 
+/* Drop every record, warning AND configuration note until turned back off.
+ * Slab calibration's probe bands only -- see runlog.c for why both halves of
+ * runlog_warn go, and why the notes go too (a probe band emits its own full
+ * set, describing a plan only that band runs). */
+void runlog_quiet(int on);
+
 /* Bind the telemetry to the card THIS process selected, by PCI bus ID in
  * NVML's "domain:bus:device.function" form -- from cudaDeviceProp, never from
  * a CUDA ordinal. NVML enumerates by PCI order while CUDA can be reordered by

@@ -85,6 +85,14 @@ QUICK=${QUICK:-0}
 NFS_JOB=${NFS_JOB:-../work/applyprof/nfs.job}
 NFS_FB1=${NFS_FB1:-../work/applyprof/nfs.roots1.m16}
 
+# --no-slab-calib: bench measures its slab plan on the card at startup
+# (slabcal.cuh), so without it the plan -- and every line this gate reads that
+# depends on the plan -- would vary with the card, and two arms could even be
+# compared across DIFFERENT plans. Probed from --help so a build that predates
+# the flag still runs this gate unchanged.
+# Probed from the NEW binary; the base may predate the flag, so each arm is
+# probed against the binary it will run (see the per-bin probe in run()).
+nocal_for() { "$1" --help 2>/dev/null | grep -q -- '--no-slab-calib' && echo --no-slab-calib; }
 BSHA=$(sha256sum "$BASE" | cut -c1-16)
 NSHA=$(sha256sum "$NEW" | cut -c1-16)
 CACHE=$ABDIR/cache/$BSHA
@@ -114,8 +122,8 @@ run_one() {
     # shellcheck disable=SC2086
     case $kind in
         sb)   "$bin" "$@" --reps 1 --survbits "$dir/sb.bin" > "$dir/out" 2>&1 ;;
-        cand) "$bin" --pipeline "$@" $extra --candidates "$dir/cand" --relations "$dir/rel" > "$dir/out" 2>&1 ;;
-        cof|stop) "$bin" --pipeline --cofactor "$@" $extra --relations "$dir/rel" > "$dir/out" 2>&1 ;;
+        cand) "$bin" --pipeline $(nocal_for "$bin") "$@" $extra --candidates "$dir/cand" --relations "$dir/rel" > "$dir/out" 2>&1 ;;
+        cof|stop) "$bin" --pipeline --cofactor $(nocal_for "$bin") "$@" $extra --relations "$dir/rel" > "$dir/out" 2>&1 ;;
     esac
     echo $? > "$dir/rc"
     if [ "$kind" = sb ]; then

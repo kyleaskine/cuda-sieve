@@ -26,6 +26,11 @@
 set -u
 BENCH=${BENCH:-./bench}
 [ -x "$BENCH" ] || { echo "tunedgate: no $BENCH -- run make first"; exit 2; }
+# --no-slab-calib: bench measures its slab plan on the card at startup
+# (slabcal.cuh), so without it the plan -- and every line this gate reads that
+# depends on the plan -- would vary with the card. Probed from --help so a
+# build that predates the flag still runs this gate unchanged.
+NOCAL=$("$BENCH" --help 2>/dev/null | grep -q -- '--no-slab-calib' && echo --no-slab-calib || true)
 if ps -eo args | grep -v grep | grep -E 'ggnfs-sieve-client' | grep -qE 'engine=cuda|cuda-bench'; then
   echo "tunedgate: the NFS@Home CUDA client is running"; exit 2
 fi
@@ -43,7 +48,7 @@ hasnt() { if grep -qE -- "$2" "$O/$1.out"; then bad "$1: $3 (/$2/ in $O/$1.out)"
 # run NAME REF ARGS...: one run; exit 0 and relations identical to REF's
 run() {
   nm=$1; ref=$2; shift 2
-  "$BENCH" "$@" --relations "$O/$nm.rel" --log "$O/$nm.log" > "$O/$nm.out" 2>&1; rc=$?
+  "$BENCH" $NOCAL "$@" --relations "$O/$nm.rel" --log "$O/$nm.log" > "$O/$nm.out" 2>&1; rc=$?
   if [ $rc -ne 0 ]; then bad "$nm: bench exited $rc (see $O/$nm.out)"; return; fi
   if [ "$ref" = - ]; then
     [ -s "$O/$nm.rel" ] && ok "$nm: ran, $(wc -l < "$O/$nm.rel") relations" || bad "$nm: no relations"

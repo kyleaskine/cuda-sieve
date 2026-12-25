@@ -37,6 +37,12 @@ set -e
 
 BENCH=./bench
 [ -x "$BENCH" ] || { echo "fillcheck: no $BENCH -- run make first"; exit 1; }
+# --no-slab-calib: bench measures its slab plan on the card at startup
+# (slabcal.cuh), so without it the plan -- and every line this gate reads that
+# depends on the plan -- would vary with the card, and two arms could even be
+# compared across DIFFERENT plans. Probed from --help so a build that predates
+# the flag still runs this gate unchanged.
+NOCAL=$("$BENCH" --help 2>/dev/null | grep -q -- '--no-slab-calib' && echo --no-slab-calib || true)
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
@@ -88,13 +94,13 @@ default|'
 
 echo "$JOBS" | while IFS='|' read -r job jargs; do
     # shellcheck disable=SC2086
-    $BENCH --pipeline --cofactor $jargs $OFF --relations "$TMP/$job.base.rel" \
+    $BENCH --pipeline --cofactor $NOCAL $jargs $OFF --relations "$TMP/$job.base.rel" \
         > "$TMP/$job.base.out" 2>&1 || { echo "FAIL $job base: exit $?"; tail -5 "$TMP/$job.base.out"; exit 1; }
     nbase=$(wc -l < "$TMP/$job.base.rel")
     echo "$job: base $nbase relations"
     echo "$ARMS" | while IFS='|' read -r arm aargs; do
         # shellcheck disable=SC2086
-        if ! $BENCH --pipeline --cofactor $jargs $aargs --relations "$TMP/$job.$arm.rel" \
+        if ! $BENCH --pipeline --cofactor $NOCAL $jargs $aargs --relations "$TMP/$job.$arm.rel" \
             > "$TMP/$job.$arm.out" 2>&1; then
             if grep -q "needs a second bucket array" "$TMP/$job.$arm.out"; then
                 echo "  skip $arm: the second bucket array does not fit"

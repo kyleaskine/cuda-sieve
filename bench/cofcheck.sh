@@ -29,7 +29,12 @@ fail=0
 #
 # The policy itself is pinned separately, in its own case below.
 PIN="--allowance 101.6 --allowance0 68.1"
-run() { ./bench --pipeline --cadofb $FB --poly $POLY --qrange 120000053:120000053 $PIN "$@" 2>&1; }
+# --no-slab-calib: bench measures its slab plan on the card at startup
+# (slabcal.cuh), so without it the plan -- and every line this gate reads that
+# depends on the plan -- would vary with the card. Probed from --help so a
+# build that predates the flag still runs this gate unchanged.
+NOCAL=$(./bench --help 2>/dev/null | grep -q -- '--no-slab-calib' && echo --no-slab-calib || true)
+run() { ./bench --pipeline $NOCAL --cadofb $FB --poly $POLY --qrange 120000053:120000053 $PIN "$@" 2>&1; }
 
 expect_rel() {   # name expected <bench args...>
     name=$1; want=$2; shift 2
@@ -44,7 +49,7 @@ expect_rel() {   # name expected <bench args...>
 
 expect_refused() {  # name <bench args...>
     name=$1; shift
-    if ./bench --pipeline --cadofb $FB --poly $POLY --qrange 120000053:120000053 \
+    if ./bench --pipeline $NOCAL --cadofb $FB --poly $POLY --qrange 120000053:120000053 \
                "$@" --relations $TMP/r.txt >$TMP/o 2>&1; then
         printf 'FAIL   %-34s accepted, should have been refused\n' "$name"; fail=1
     else
@@ -125,7 +130,7 @@ JOB=../oracle/input.job
 # `|| true` on every grep -c: it exits 1 when the count is 0, and `set -e` at
 # the top of this script turns that into an abort partway through the suite
 # rather than a FAIL line. That cost a confusing debugging round once.
-got=$(./bench --pipeline --cadofb $FB --poly $JOB $Q --relations $TMP/j.txt 2>&1 \
+got=$(./bench --pipeline $NOCAL --cadofb $FB --poly $JOB $Q --relations $TMP/j.txt 2>&1 \
       | grep -c 'job file: rlim 67100000, alim 134200000, lpbr 31, lpba 32, mfbr 60, mfba 92' || true)
 if [ "$got" = "1" ]; then
     printf 'PASS   %-34s all six keys\n' "job file parsed"
@@ -141,7 +146,7 @@ fi
 # `|| true` for the same reason as the greps: a bare command substitution under
 # `set -e` takes bench's exit status, so a failing case would abort the suite
 # instead of printing FAIL and continuing.
-out=$(./bench --pipeline --cadofb $FB --poly $JOB $Q --relations $TMP/j.txt 2>&1 || true)
+out=$(./bench --pipeline $NOCAL --cadofb $FB --poly $JOB $Q --relations $TMP/j.txt 2>&1 || true)
 got=$(printf '%s' "$out" | grep -c 'alambda 3.5 -> 94.5[0-9]* bits (side 1), reported only' || true)
 if [ "$got" = "1" ]; then
     printf 'PASS   %-34s 3.5 -> 94.5 bits, reported not applied\n' "GGNFS lambda conversion"

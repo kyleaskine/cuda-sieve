@@ -39,6 +39,12 @@ enum boinc_runtime_state {
 };
 static enum boinc_runtime_state boinc_state;
 static double last_fraction_done;
+/* Set by bench_boinc_progress_suspend, read by bench_boinc_fraction_done.
+ * Inside the HAVE_BOINC region with the rest of the runtime's state, and the
+ * wrapper below takes this file's usual shape -- body under the #ifdef, the
+ * argument voided otherwise -- so an ordinary build neither keeps the flag
+ * nor warns about one it would never read. */
+static int progress_suspended;
 static int fraction_warning_printed;
 
 static void free_resolved_paths(void)
@@ -279,6 +285,10 @@ extern "C" void bench_boinc_fraction_done(double fraction_done)
     int rc;
 
     if (boinc_state != BOINC_READY || !std::isfinite(fraction_done)) return;
+    /* Dropped, and last_fraction_done deliberately NOT advanced: a suspended
+     * report must leave no trace, or the monotonic clamp below would make a
+     * probe band's 1/1 the floor for the whole work unit. */
+    if (progress_suspended) return;
     if (fraction_done < 0.0) fraction_done = 0.0;
     if (fraction_done > 1.0) fraction_done = 1.0;
     /* BOINC requires successive values to be nondecreasing. Keep that
@@ -301,6 +311,20 @@ extern "C" void bench_boinc_fraction_done(double fraction_done)
     }
 #else
     (void)fraction_done;
+#endif
+}
+
+/* Suspend progress reporting across slab calibration's probe bands.
+ *
+ * A probe is a one-q band: unsuspended it would report 1/1 done, and the
+ * monotonic clamp in bench_boinc_fraction_done would then hold the whole work
+ * unit's bar at 100% for the rest of its hours. */
+extern "C" void bench_boinc_progress_suspend(int on)
+{
+#ifdef HAVE_BOINC
+    progress_suspended = on ? 1 : 0;
+#else
+    (void)on;
 #endif
 }
 

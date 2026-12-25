@@ -68,6 +68,25 @@ static void pipe_request_stop(void)
  * only the cap ever reads. Reset at the top of every band. */
 static int g_pipe_need_limbs = 0;
 
+/* The band's wall clock per q -- the summary's "wall clock per q", acc_wall
+ * over nqdone -- or -1 where the band retired no q. Published for
+ * slabcal.cuh, whose probe bands print no summary.
+ *
+ * WALL, not the sieve stage, and the difference decides answers. The slab
+ * plan's cost does not stop at the sieve: trial division, resieve and
+ * classify run once per slab, so more slabs cost more there, and the sieve
+ * figure also credits a multi-slab probe with slab-under-TD overlap that a
+ * one-slab probe cannot earn. Ranked on the sieve alone, rungs near a tie
+ * lean toward more slabs. The usual objection to wall -- it carries the
+ * cofactoriser, the noisiest stage in a band -- does not apply to a probe,
+ * which runs with the cofactoriser off.
+ *
+ * Plain `static`, not thread_local: this tree has no --instances, so one
+ * band runs at a time and calibration finishes before anything else starts.
+ * If --instances is ever ported (row 84) this must become thread_local with
+ * g_pipe_need_limbs. */
+static double g_pipe_band_wall_ms = -1.0;
+
 /* Record a resume point.
  *
  * THE PRECONDITION IS THE WHOLE DESIGN: the caller must guarantee that the
@@ -3472,6 +3491,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
      * one's answer. Nothing does that today; the reset costs nothing and the
      * bug it prevents is a wrong width in a failure report. */
     g_pipe_need_limbs = 0;
+    g_pipe_band_wall_ms = -1.0;
 
     /* This must precede pipe_est_records(): that helper divides by every
      * modulus, so a zero modulus in an unvalidated object is already too late
@@ -7141,7 +7161,19 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
      * goto done's with rc = -1 rather than continuing with fr null). The
      * in-loop `if (fr)` guards are a different question and stay as they are
      * -- fr is live there. */
-    if (stopped && ckpt_written && capped)
+    /* A CALIBRATION PROBE SAYS NONE OF THIS. Every arm below is operator
+     * advice about a band's resumable output ("rerun to resume at q=...",
+     * "NO checkpoint could be written ... Fix what prevented it"), and a probe
+     * band has no output to resume: slabcal clears cfg->relations, so a stop
+     * during calibration falls to the bare `else if (stopped)` arm and prints
+     * a resumability error for a band that was never meant to write anything.
+     * A SIGTERM from BOINC landing during calibration would show that before
+     * the real band had started. The calibrator reports its own probe
+     * outcomes (slabcal_why), so nothing is lost by staying quiet here.
+     * stderr is otherwise deliberately left live for probes -- this is the
+     * one class of message that is purely about a real band's artefacts. */
+    if (cfg->calib_pass) { /* nothing: a probe reports through slabcal_why */ }
+    else if (stopped && ckpt_written && capped)
         /* runlog_warn, NOT printf: this is the operator-facing half of an
          * exit-3 result, and under BOINC stdout is not uploaded -- stderr.txt
          * is all a project gets back. The width already went to stderr at the
@@ -7243,7 +7275,13 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                     " %d bits this build carries, and no supported BN_LIMBS is"
                     " wide enough for every one of them. Run ./normscan over the"
                     " band. **", nqskip, BN_LIMBS * 32);
-    if (nqdone) {
+    /* Published for slabcal.cuh: the summary's own "wall clock per q". */
+    if (nqdone) g_pipe_band_wall_ms = acc_wall / nqdone;
+    /* A calibration probe prints no summary and writes no `band end` record.
+     * Its numbers describe a q that was sieved and thrown away, and in a log
+     * or on a console nothing would distinguish them from the real band's.
+     * slabcal.cuh reports the probes itself, labelled, one line per rung. */
+    if (nqdone && !cfg->calib_pass) {
         const double N = nqdone;
         const double dev = (tm.rank + tm.emit + tm.summary + tm.resieve + tm.td
                             + tm.classify + tm.compact + tm.record) / N;
@@ -7761,6 +7799,53 @@ done:
     return rc;
 }
 
+/* Dispatch a band to the right run_pipeline_impl specialisation.
+ *
+ * Factored out of run_pipeline for slabcal.cuh, which runs probe bands and
+ * must choose the SAME specialisation the real band would: near a clamp a
+ * rung can resolve to an unslabbed plan, and timing that as <true> would
+ * charge it slab overhead the real run never pays, biasing the rung it is
+ * compared against.
+ *
+ * TWO parameters where the upstream this came from has one. SLABBED is the
+ * plan's own `enabled`; COMPACT is the walk-state rule, which depends on the
+ * whole region and not on the plan, so it is computed here from cfg exactly
+ * as run_pipeline's own prints describe it.
+ *
+ * The prints and runlog_note calls deliberately STAY in run_pipeline: a probe
+ * announcing "walk state: compact" would defeat the muting that is the point
+ * of calibration, and tune.sh greps that output. */
+static int pipe_impl_compact_walk(const bench_cfg_t *cfg)
+{
+    const uint64_t whole_area = ((uint64_t)1 << cfg->logI) * (uint64_t)cfg->J;
+    const int force_wide = (getenv("PIPE_TEST_WIDE_WALK") != NULL &&
+                            atoi(getenv("PIPE_TEST_WIDE_WALK")) != 0);
+    return (cfg->logI <= 30 && whole_area <= (uint64_t)PL_COMPACT_END &&
+            !force_wide);
+}
+
+static int pipe_impl_any(const slab_plan_t *P, const fb_t *fb1,
+                         const fb_t *fbs1, const fb_t *fb0, const fb_t *fbs0,
+                         const qsel_t *qlist, uint32_t nq, sqgen_t *qgen,
+                         const poly_t *POLY, const bench_cfg_t *cfg)
+{
+    if (!P->enabled)
+        /* One-slab plans always satisfy I * J <= 2^31 (slab_area_jmax), so
+         * the unslabbed path is only ever instantiated compact -- matching
+         * run_pipeline's own third branch. */
+        return run_pipeline_impl<false, true>(fb1, fbs1, fb0, fbs0, qlist, nq,
+                                              qgen, POLY, cfg, P);
+    if (pipe_impl_compact_walk(cfg))
+        return run_pipeline_impl<true, true>(fb1, fbs1, fb0, fbs0, qlist, nq,
+                                             qgen, POLY, cfg, P);
+    return run_pipeline_impl<true, false>(fb1, fbs1, fb0, fbs0, qlist, nq,
+                                          qgen, POLY, cfg, P);
+}
+
+/* Startup slab-size calibration. After pipe_impl_any because it runs probe
+ * bands through it, before run_pipeline because that is its only caller. */
+#include "slabcal.cuh"
+
 extern "C" int run_pipeline(const fb_t *fb1, const fb_t *fbs1,
                             const fb_t *fb0, const fb_t *fbs0,
                             const qsel_t *qlist, uint32_t nq, sqgen_t *qgen,
@@ -7781,6 +7866,27 @@ extern "C" int run_pipeline(const fb_t *fb1, const fb_t *fbs1,
                 " (largest direct-test prime %u, requested --slab-j %u)\n",
                 cfg->logI, cfg->J, pmax, cfg->slab_j);
         return -1;
+    }
+    /* ---- the slab target from the card --------------------------------- *
+     *
+     * Before the saved-tuning note below, so that note sees the plan the band
+     * will really run -- tune.sh reads its slab count from that line.
+     * slabcal.cuh has the measurements; it returns 0 to keep the built-in
+     * default and declines outright under --slab-j or --no-slab-calib. */
+    const uint32_t calib_rows =
+        slabcal_rows(fb1, fbs1, fb0, fbs0, qlist, nq, qgen != NULL, POLY, cfg,
+                     pmax, &plan);
+    if (calib_rows && slab_make_plan(cfg->logI, cfg->log_region, cfg->J, pmax,
+                                     calib_rows, &plan)) {
+        /* It planned once already, inside the probe that chose it, so this
+         * cannot fail -- but a plan is what the whole band is built on and a
+         * silent fallthrough with a half-built one is not a risk worth taking
+         * for a line of code. */
+        fprintf(stderr, "  pipeline: the calibrated slab plan (%u rows/slab)"
+                " could not be rebuilt; using the built-in default\n",
+                calib_rows);
+        if (slab_make_plan(cfg->logI, cfg->log_region, cfg->J, pmax,
+                           cfg->slab_j, &plan)) return -1;
     }
     /* Saved tuning's slab check, here because this is the first point the
      * real plan exists (it depends on the largest small-factor-base prime),
@@ -7816,7 +7922,12 @@ extern "C" int run_pipeline(const fb_t *fb1, const fb_t *fbs1,
         const int compact_walk = (cfg->logI <= 30 &&
                                   whole_area <= (uint64_t)PL_COMPACT_END &&
                                   !force_wide);
-        if (!cfg->slab_j && perf_jmax != 0xffffffffu)
+        if (calib_rows)
+            printf("  j-slabbing: %u slab%s, up to %u rows/slab"
+                   " (measured on this card at startup; --no-slab-calib"
+                   " keeps the built-in default)\n",
+                   plan.nslab, plan.nslab == 1 ? "" : "s", plan.jmax);
+        else if (!cfg->slab_j && perf_jmax != 0xffffffffu)
             printf("  j-slabbing: %u slab%s, up to %u rows/slab"
                    " (auto target %u bucket regions at --region %d;"
                    " safety bounds may reduce it further)\n",
@@ -7826,23 +7937,31 @@ extern "C" int run_pipeline(const fb_t *fb1, const fb_t *fbs1,
             printf("  j-slabbing: %u slab%s, up to %u rows/slab"
                    " (<=2^31 local-position safety bound)\n",
                    plan.nslab, plan.nslab == 1 ? "" : "s", plan.jmax);
+        /* The prints stay here and the dispatch goes through pipe_impl_any,
+         * which recomputes this same rule. Asserted rather than assumed: the
+         * two must not be able to drift, because a probe timed as the wrong
+         * specialisation is a silently wrong calibration, not a crash. */
+        if (compact_walk != pipe_impl_compact_walk(cfg)) {
+            fprintf(stderr, "  pipeline: internal error -- the walk-state rule"
+                    " disagrees with pipe_impl_any's copy of it\n");
+            return -1;
+        }
         if (compact_walk) {
             printf("  walk state: compact (8 B/ideal, 4 B cursor)\n");
             runlog_note("walk-state", "compact (8 B/ideal, 4 B cursor)");
-            return run_pipeline_impl<true, true>(fb1, fbs1, fb0, fbs0, qlist, nq, qgen,
-                                                 POLY, cfg, &plan);
+        } else {
+            const char *why = force_wide ? "PIPE_TEST_WIDE_WALK" : "I*J > 2^31";
+            printf("  walk state: wide (24 B/ideal, 8 B cursor; %s)\n", why);
+            runlog_note("walk-state", "wide (24 B/ideal, 8 B cursor; %s)", why);
         }
-        const char *why = force_wide ? "PIPE_TEST_WIDE_WALK" : "I*J > 2^31";
-        printf("  walk state: wide (24 B/ideal, 8 B cursor; %s)\n", why);
-        runlog_note("walk-state", "wide (24 B/ideal, 8 B cursor; %s)", why);
-        return run_pipeline_impl<true, false>(fb1, fbs1, fb0, fbs0, qlist, nq, qgen,
-                                              POLY, cfg, &plan);
+        return pipe_impl_any(&plan, fb1, fbs1, fb0, fbs0, qlist, nq, qgen,
+                             POLY, cfg);
     }
     /* One-slab plans always satisfy I * J <= 2^31 (slab_area_jmax). */
     printf("  walk state: compact (8 B/ideal)\n");
     runlog_note("walk-state", "compact (8 B/ideal)");
-    return run_pipeline_impl<false, true>(fb1, fbs1, fb0, fbs0, qlist, nq, qgen,
-                                          POLY, cfg, &plan);
+    return pipe_impl_any(&plan, fb1, fbs1, fb0, fbs0, qlist, nq, qgen,
+                         POLY, cfg);
 }
 
 #endif  /* CUDA_SIEVE_PIPELINE_CUH */

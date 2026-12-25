@@ -52,6 +52,17 @@ static const char *const TUNED_BASE_OK[] = {
     "--relations", "--log", "--log-every", "--restart", "--stop-file",
     "--watchdog", "--watchdog-kill", "--watchdog-log", "--verbose-q",
     "--device", "--tuned", "--no-tuned", "--auto-params",
+    /* --no-slab-calib restores the slab plan that logI/J/region/pmax derive
+     * (slab.h), which is the plan every saved entry in existence was tuned
+     * under -- startup calibration is new, so no tuned.txt line anywhere was
+     * produced with it on. Reporting it as something "saved entries are not
+     * tuned with" would therefore be backwards. --slab-j stays OUT of this
+     * list for the opposite reason: it IMPOSES a plan of the caller's
+     * choosing rather than restoring the derived one. Where calibration does
+     * move the plan, the mismatch is caught where it matters -- the
+     * slab-class note in pipeline.cuh, which compares the entry's nslab
+     * against the plan that actually runs, after calibration. */
+    "--no-slab-calib",
     NULL
 };
 
