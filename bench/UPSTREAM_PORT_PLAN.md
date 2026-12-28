@@ -22,7 +22,7 @@ barren degenerate special-q — is already merged via PR #10 / `2a0709a`):
 Every item below is tracked in `bench/STATUS.md` (rows 77–84), which is the
 authoritative record of what is true today; this file is the survey.
 
-**Progress, 2026-12-25 (rows 77–80 and 83 closed; 81–82 and 84 open):**
+**Progress, 2026-12-27 (rows 77–80 and both halves of 83 closed; 81 parked; 82 and 84 open):**
 
 - **Row 77 — GATED CLEAN, MEASURED, REFUTED on this card, and REVERTED out of
   the tree.** Every GPU gate passed (`abcheck` 36/36 identical, racecheck 0
@@ -50,17 +50,27 @@ authoritative record of what is true today; this file is the survey.
   `d280c9f`.** −5.90% AS276-I17, −2.15% AS276, −2.13% nfs, 72/72
   byte-identical, under the 40-register cliff, −583 load instructions. The
   dead-array trim stays separate: `sp` and `slp` are still needed on device.
-- **Row 83 (startup slab calibration) — DONE, committed as `8b06f79`, DEFAULT
-  ON.** Greg's `slabcal.cuh` landed with 6 muted-probe state leaks fixed. On a
-  rented 3060 it picks the sweep optimum at both geometries (−17.9% at logI 15,
-  −5.1% at logI 16, `calibcheck` 24/24) and declines to act 48/48 on the 5070.
-  **The other half of that row is now measured too: PR #13's `a63ed082` is worth
-  −20.4% at logI 16 and −5.5% at logI 15 on the same 2 MB card.** See
-  `work/port-pr13/NOTES.md` for the triage, the two porting traps, and the
-  region arithmetic that says the two changes are complementary rather than
-  redundant.
-- Rows 81, 82 and 84: not started. **Row 82 (`--cof-async`) is the cleanest
-  untouched speedup left**, and unlike most of this list it is card-agnostic.
+  `work/port-861d21f/NOTES.md` (2026-12-27) confirmed **nothing remains** in
+  PR #13's `861d21f` (Part A is `d280c9f`, Part C `k_build_summary_g` is moot
+  under row 68's `fuse_prep`, and Part B `k_fill_s0_dyn` `__syncwarp` is inert
+  at `logI 16` on `sm_86` and noise on `sm_120`).
+- **Row 83 (startup slab calibration + L2-aware fill banding) — BOTH HALVES
+  DONE (`8b06f79` + `4164dfc`), DEFAULT ON, GATED ON BOTH 2 MB AND 48 MB L2.**
+  Greg's `slabcal.cuh` (`8b06f79`) landed with 6 muted-probe state leaks fixed
+  (−17.9% at logI 15, −5.1% at logI 16 on 2 MB RTX 3060; declines 48/48 on
+  5070). PR #13's `a63ed08` (`4164dfc`, `bench/fillrules.cuh`) landed on top
+  with per-rung rule derivation inside `slabcal`, `__restrict` UB removed, and
+  non-aligned `xmax` band tail fixed: **−8.4% at logI 16 / −1.1% at logI 15**
+  on top of calibration on the 3060 (4/4 rounds, byte-identical), gated with
+  `compute-sanitizer` memcheck×4 + racecheck (0 hazards) on 2 MB L2 and forced
+  `abcheck` on the NFS@Home I16 job. Follow-ups (`work/port-a63ed08/PORT_NOTES.md`)
+  show the pass cap of 4 is right and the 2 MB logI 16 optimum moved up to
+  16384 rows/slab (−3.86% more, reachable via `--slab-j 16384` but above
+  `SLAB_PERF_REGIONS = 32768`).
+- Rows 82 and 84: not started (**row 81 `--sym` is parked** — 0 of 32 jobs in
+  the tree have orbit > 1). **Row 82 (`--cof-async`) is the cleanest
+  untouched upstream speedup left**, and unlike most of this list it is
+  card-agnostic.
 
 ---
 

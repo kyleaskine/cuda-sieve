@@ -1978,12 +1978,14 @@ typedef struct {
 } td_ctr_t;
 
 /* k_resieve_scatter's coarse filter (td.cuh), measured 2026-10-16 with
- * relations byte-identical throughout. Pipelined wall against the same build
- * without it: NFS@Home I16 -8.3%, C194 -6.7%, c183 -7.3% (all 2^29-position
- * slabs); C143's 2^26 single slab +0.6%. At 2^27 and 2^28 (C143 at I14) the
- * pipelined wall still gained 1-6%, but single-queued the resieve ran 45-50%
- * SLOWER, so it switches on only at PIPE_RS_COARSE_MIN positions per slab,
- * where every arm measured faster. Shared memory: PIPE_RS_COARSE words, 32 KB,
+ * relations byte-identical throughout and re-swept 2026-12-27 (row 70) after
+ * rows 63 (dynamic warp work-stealing + lazy primes[k]), 68 (fused d_sum and
+ * 2 blk/SM --q-pipeline cap) and 73 (compact 8-byte walks). At 2^28 positions
+ * per slab (c183 I15 J8192, c183 --slab-j 8192, nfs --slab-j 4096) the coarse
+ * kernel now beats plain k_resieve_scatter both pipelined (-4.0% to -8.8%,
+ * 4/4) and single-queued (-3.6%, resieve -15.1%); below 2^28 (2^25..2^27)
+ * single-queued still loses (+1.8% to +8.0%), so PIPE_RS_COARSE_MIN sits at
+ * 2^28. Shared memory: at most PIPE_RS_COARSE words (32 KB; 16 KB at 2^28),
  * one bit per summary word (2048 positions) up to 2^29-position slabs and
  * coarser beyond. 512 threads keep 48 warps per SM at three such blocks; 256
  * left 24 and gave back two thirds of the gain. */
@@ -1993,7 +1995,7 @@ typedef struct {
 #define PIPE_RS_PAIRS_INIT  (1u << 20)
 #define PIPE_SCAN_THREADS   256
 #define PIPE_RS_COARSE      8192u
-#define PIPE_RS_COARSE_MIN  (1u << 29)
+#define PIPE_RS_COARSE_MIN  (1u << 28)
 #define PIPE_RS_THREADS     512
 #define PIPE_RS_CHUNK       4u
 static_assert(PIPE_RS_THREADS == 512, "k_resieve_scatter_coarse launch_bounds");
@@ -2257,16 +2259,17 @@ static int pipe_td_init(pipe_td_t *C, const fb_t *fbs1, const fb_t *fbs0,
         int dev = 0, nsm = 0, nbk = 0;
         while (pipe_rs_ncoarse(C->nsumword, C->rs_cshift) > PIPE_RS_COARSE)
             C->rs_cshift++;
+        const size_t coarse_smem = (size_t)pipe_rs_ncoarse(C->nsumword, C->rs_cshift) * 4;
         CK(cudaMalloc(&C->d_coarse, (size_t)PIPE_RS_COARSE * 4));
         CK(cudaMalloc(&C->d_rs_next, 4));
         CK(cudaGetDevice(&dev));
         CK(cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, dev));
         C->rs_nsm = nsm;
         CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nbk,
-               k_resieve_scatter_coarse<4, false>, PIPE_RS_THREADS, PIPE_RS_COARSE * 4));
+               k_resieve_scatter_coarse<4, false>, PIPE_RS_THREADS, coarse_smem));
         C->rs_blocks[0] = nbk > 0 ? nsm * nbk : 0;
         CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nbk,
-               k_resieve_scatter_coarse<4, true>, PIPE_RS_THREADS, PIPE_RS_COARSE * 4));
+               k_resieve_scatter_coarse<4, true>, PIPE_RS_THREADS, coarse_smem));
         C->rs_blocks[1] = nbk > 0 ? nsm * nbk : 0;
     }
     CK(cudaMalloc(&C->d_ctr, sizeof(td_ctr_t)));
@@ -2846,8 +2849,9 @@ static int pipe_td_perq(pipe_td_t *C, const qlat_t *L, const bench_cfg_t *cfg,
      * under --q-pipeline, where the host went on to this slab's intersection
      * instead. Paid before ev[12]/ev[13] are recorded again, or that slab's
      * tm->record would be lost. Its k_cof_enqueue, which reads the candidate
-     * arrays, is drained by phase 1's wait below, ahead of
-     * pipe_td_grow_cand, the one call here that frees them. */
+     * arrays, is drained by phase 1's wait below -- or, under skip_sync
+     * (row 70, 1-slab --fill-ahead), by the E[14] sync at phase 2's end --
+     * always ahead of pipe_td_grow_cand, the one call here that frees them. */
     if (pipe_td_record_join(C, tm)) return -1;
 
     if (!ngroup || nbitword % TD_GROUP_W) {
@@ -2861,8 +2865,10 @@ static int pipe_td_perq(pipe_td_t *C, const qlat_t *L, const bench_cfg_t *cfg,
     /* ---- phase 1: rank over the two-sided bitmap (shared) ----
      * Under preranked (row 76, 1-slab --fill-ahead), k_scan_pass1..3_v4,
      * E[0..1] and the base/cnt copies already ran on st_rs behind eb and were
-     * joined at eisect. Keep the legacy-stream sync below to drain any prior
-     * q's k_cof_enqueue before pipe_td_grow / phase 2. */
+     * joined at eisect. On the inline cofactor path (skip_sync below, row 70),
+     * the legacy-stream sync is skipped because phase 2 queues strictly behind
+     * any prior q's k_cof_enqueue on stream 0, pipe_td_grow drains if it must
+     * reallocate, and E[14] drains ahead of pipe_td_grow_cand. */
     if (!preranked) {
         CK(cudaEventRecord(E[0]));
         if (!prep_fused)
@@ -2883,13 +2889,23 @@ static int pipe_td_perq(pipe_td_t *C, const qlat_t *L, const bench_cfg_t *cfg,
     /* behind phase 1's last reader of d_two/d_cnt (including the cnt readback
      * above); recorded again behind phase 2's resieves if there are survivors */
     if (two_free) CK(cudaEventRecord(two_free));
-    CK(cudaStreamSynchronize(0)); CK(cudaGetLastError());
+    /* Under preranked (row 76, 1-slab --fill-ahead), h_rb->{base,cnt} were
+     * copied on st_rs and already joined at eisect, and phase 2 queues on the
+     * legacy stream strictly behind any prior q's k_cand_stats / k_cof_enqueue.
+     * Skipping the unconditional stream sync here avoids a 2-3 ms host freeze
+     * when a prior q's k_cof_enqueue is starved behind st_sv's early k_apply;
+     * drain only if pipe_td_grow must reallocate device buffers (row 70). */
+    const int skip_sync = preranked && !verify && !want_host;
+    if (!skip_sync) CK(cudaStreamSynchronize(0));
+    CK(cudaGetLastError());
     n = C->h_rb->base + C->h_rb->cnt;
     *n_out = n; *nacc_out = 0;
     /* A slab can legitimately contain no survivors, especially a short tail.
      * Preserve the original q-level invariant after all slabs have run rather
      * than turning an empty individual slab into a failed q. */
     if (!n) return 0;
+    if (skip_sync && (n > C->smcap || n > C->scap))
+        CK(cudaStreamSynchronize(0));
     if (pipe_td_grow(C, n)) return -1;
 
     /* ---- phase 2: emit, summary, then both sides ---- */
@@ -4114,9 +4130,10 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         } else {
             qpipe = 1;
             /* Under --q-pipeline, cap k_resieve_scatter_coarse to 2 blocks/SM
-             * (64 KB SMEM) so k_apply_sparse (~32 KB SMEM, 512 threads) can
-             * co-reside on every SM instead of stalling behind 3-block resieve
-             * waves (row 68). Single-queued keeps full occupancy. */
+             * (1024 threads/SM, 32-64 KB SMEM) so k_apply_sparse (512 threads,
+             * ~32 KB SMEM) can co-reside on every 1536-thread SM instead of
+             * stalling behind 3-block resieve waves (row 68; thread-slot bound
+             * even at 2^28's 16 KB SMEM). Single-queued keeps full occupancy. */
             if (C.rs_nsm > 0) {
                 const int cap2 = C.rs_nsm * 2;
                 if (C.rs_blocks[0] > cap2) C.rs_blocks[0] = cap2;
@@ -6582,9 +6599,12 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                  * loop top and the intersection's launches (k_cof_enqueue ->
                  * k_intersect_compact, 2.0% of c135's wall, finding 135).
                  * The next pipe_td_perq pays the record wait first and drains
-                 * the enqueue at its phase 1 wait, ahead of anything that
-                 * could free what either reads; a flush, here or at the loop
-                 * top, runs behind both on the legacy stream. A fault in
+                 * the enqueue at its phase 1 wait (or, under 1-slab
+                 * --fill-ahead skip_sync, orders phase 2 behind it on the
+                 * legacy stream and drains before pipe_td_grow reallocation
+                 * and at E[14] ahead of pipe_td_grow_cand), ahead of anything
+                 * that could free what either reads; a flush, here or at the
+                 * loop top, runs behind both on the legacy stream. A fault in
                  * either now surfaces in a later call, and still ends the
                  * band. */
                 if (!qpipe) {

@@ -42,13 +42,16 @@
 # or truncation BASE did not. Overflow in both is printed as a warning: the
 # outputs can match while both lose records. The script exits 1 if any case
 # failed, or if no case ran at all (every one skipped, or SETS/ONLY matched
-# nothing), 0 otherwise. Cases whose inputs are absent (the NFS@Home job lives
-# in the git-ignored work/) are SKIPPED and counted, never passed silently.
+# nothing), 0 otherwise. Cases whose optional or derived inputs are absent
+# (work/ jobs, or derived gitignored oracle/c194.roots1.m16) are SKIPPED and
+# counted, never passed silently.
 #
 # BASE's outputs are cached under $ABDIR/cache/<sha256 of BASE>/, keyed by
-# case and arguments, and reused only from a run that passed, so iterating on
-# NEW against one BASE costs NEW's runs alone. `./abcheck.sh X X` runs one
-# binary twice: a determinism check of the cases themselves.
+# case and arguments (not input file contents: clear $ABDIR/cache if a derived
+# oracle factor base is regenerated with different parameters), and reused only
+# from a run that passed, so iterating on NEW against one BASE costs NEW's runs
+# alone. `./abcheck.sh X X` runs one binary twice: a determinism check of the
+# cases themselves.
 #
 # Environment:
 #   SETS="sb cand cof stop"    which sets to run (default all four)
@@ -56,6 +59,8 @@
 #   EXCEPT='*.concurrent'      leave out the cases whose name matches it
 #   QUICK=1                    about a quarter of the special-q per case
 #   ABDIR=../work/abcheck      outputs and the BASE cache
+#   C194_JOB, C194_FB1         the c194 I16 job and derived factor base
+#                              (default ../oracle/c194.{job,roots1.m16})
 #   NFS_JOB, NFS_FB1           the NFS@Home I16 job (default ../work/applyprof)
 #   KEEP=1                     keep NEW's outputs of passing cases
 #   NEWARGS="--opt ..."        extra arguments for NEW's pipeline runs only
@@ -82,6 +87,8 @@ SETS=${SETS:-sb cand cof stop}
 ONLY=${ONLY:-*}
 EXCEPT=${EXCEPT:-}
 QUICK=${QUICK:-0}
+C194_JOB=${C194_JOB:-../oracle/c194.job}
+C194_FB1=${C194_FB1:-../oracle/c194.roots1.m16}
 NFS_JOB=${NFS_JOB:-../work/applyprof/nfs.job}
 NFS_FB1=${NFS_FB1:-../work/applyprof/nfs.roots1.m16}
 
@@ -232,8 +239,9 @@ skip() {  # name kind reason
 
 C183="--poly ../oracle/input.job --fb1 ../oracle/c183.fb1"
 C143="--poly ../oracle/c143.job --region 13 --maxbits 13 --sq-side 1 --lambda0 1.905 --lambda1 1.94 --qrange 2200000:"
-C194="--poly ../oracle/c194.job --fb1 ../oracle/c194.roots1.m16 --logI 16 --J 32768 --qrange 80000023:"
+C194="--poly $C194_JOB --fb1 $C194_FB1 --logI 16 --J 32768 --qrange 80000023:"
 NFS="--poly $NFS_JOB --fb1 $NFS_FB1 --sq-side 1 --logI 16 --J 32768 --qrange 296847000:"
+have_c194=1; [ -f "$C194_JOB" ] && [ -f "$C194_FB1" ] || have_c194=0
 have_nfs=1; [ -f "$NFS_JOB" ] && [ -f "$NFS_FB1" ] || have_nfs=0
 
 echo "survivor bitmaps (harness, c183)"
@@ -260,12 +268,18 @@ echo "candidates entering cofactorisation (pipeline, no --cofactor)"
 ab c143.i13        cand $C143 --logI 13 --J 8192 --nq "$(q 1000 300)"
 ab c143.i14        cand $C143 --logI 14 --J 4096 --nq "$(q 300 100)"
 ab c183            cand $C183 --logI 15 --qrange 130000000: --nq "$(q 100 30)"
+ab c183.j8192      cand $C183 --logI 15 --J 8192 --qrange 130000000: --nq "$(q 60 20)"
 ab c183.slab       cand $C183 --logI 15 --slab-j 4095 --qrange 130000000: --nq "$(q 30 10)"
+ab c183.slab28     cand $C183 --logI 15 --slab-j 8192 --qrange 130000000: --nq "$(q 30 10)"
 ab c183.sq0        cand $C183 --logI 15 --sq-side 0 --qrange 130000000: --nq "$(q 50 15)"
 ab c183.single     cand $C183 --logI 15 --no-q-pipeline --qrange 130000000: --nq "$(q 30 10)"
 ab c183.concurrent cand $C183 --logI 15 --fill-concurrent --qrange 130000000: --nq "$(q 30 10)"
 ab c183.norows     cand $C183 --logI 15 --fill-rows 0 --no-resieve-rows --qrange 130000000: --nq "$(q 30 10)"
-ab c194            cand $C194 --nq "$(q 20 6)"
+if [ $have_c194 = 1 ]; then
+    ab c194        cand $C194 --nq "$(q 20 6)"
+else
+    skip c194 cand "no $C194_JOB / $C194_FB1 (derived cache; rebuild with fbgen_gpu)"
+fi
 if [ $have_nfs = 1 ]; then
     ab nfs         cand $NFS --nq "$(q 40 10)"
     ab nfs.single  cand $NFS --no-q-pipeline --nq "$(q 10 4)"
@@ -277,7 +291,13 @@ echo "relations (pipeline --cofactor)"
 ab c143            cof $C143 --logI 13 --J 8192 --nq "$(q 1000 300)"
 ab c143.single     cof $C143 --logI 13 --J 8192 --no-q-pipeline --nq "$(q 1000 300)"
 ab c183            cof $C183 --logI 15 --qrange 130000000: --nq "$(q 200 50)"
-ab c194            cof $C194 --nq "$(q 20 6)"
+ab c183.j8192      cof $C183 --logI 15 --J 8192 --qrange 130000000: --nq "$(q 80 25)"
+ab c183.slab28     cof $C183 --logI 15 --slab-j 8192 --qrange 130000000: --nq "$(q 30 10)"
+if [ $have_c194 = 1 ]; then
+    ab c194        cof $C194 --nq "$(q 20 6)"
+else
+    skip c194 cof "no $C194_JOB / $C194_FB1 (derived cache; rebuild with fbgen_gpu)"
+fi
 if [ $have_nfs = 1 ]; then
     ab nfs         cof $NFS --nq "$(q 40 10)"
     ab nfs.single  cof $NFS --no-q-pipeline --nq "$(q 10 4)"

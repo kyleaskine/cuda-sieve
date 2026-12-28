@@ -52,6 +52,7 @@ fail=0
 JOBS='c143-i13|--poly ../oracle/c143.job --logI 13 --J 8192 --region 13 --maxbits 13 --sq-side 1 --lambda0 1.905 --lambda1 1.94 --qrange 2200000: --nq 300
 c143-i14|--poly ../oracle/c143.job --logI 14 --J 4096 --region 13 --maxbits 13 --sq-side 1 --lambda0 1.905 --lambda1 1.94 --qrange 2200000: --nq 300
 c183-i15|--poly ../oracle/input.job --fb1 ../oracle/c183.fb1 --logI 15 --qrange 130000000: --nq 30
+c183-i15-28|--poly ../oracle/input.job --fb1 ../oracle/c183.fb1 --logI 15 --J 8192 --qrange 130000000: --nq 30
 c183-i15-slab|--poly ../oracle/input.job --fb1 ../oracle/c183.fb1 --logI 15 --slab-j 4095 --qrange 130000000: --nq 30
 c194-i16|--poly ../oracle/c194.job --fb1 ../oracle/c194.roots1.m16 --logI 16 --J 32768 --qrange 80000023: --nq 10'
 
@@ -110,7 +111,26 @@ skip1|--sieve-skip 1 --fill-rows 4 --no-fill-merge --no-fill-skip57 --resieve-ro
 single|--no-q-pipeline
 default|'
 
+: > "$TMP/ran"
+: > "$TMP/skipped"
 echo "$JOBS" | while IFS='|' read -r job jargs; do
+    miss=""
+    prev=""
+    set -f
+    # shellcheck disable=SC2086
+    for tok in $jargs; do
+        case "$prev" in
+            --poly|--fb1|--fb0) [ -f "$tok" ] || miss="${miss:+$miss, }$tok" ;;
+        esac
+        prev=$tok
+    done
+    set +f
+    if [ -n "$miss" ]; then
+        echo "$job: SKIPPED (missing input: $miss)"
+        echo "$job" >> "$TMP/skipped"
+        continue
+    fi
+    echo "$job" >> "$TMP/ran"
     # shellcheck disable=SC2086
     $BENCH --pipeline --cofactor $NOCAL $jargs $OFF --relations "$TMP/$job.base.rel" \
         > "$TMP/$job.base.out" 2>&1 || { echo "FAIL $job base: exit $?"; tail -5 "$TMP/$job.base.out"; exit 1; }
@@ -222,5 +242,17 @@ echo "$JOBS" | while IFS='|' read -r job jargs; do
     done || exit 1
 done || fail=1
 
-[ $fail -eq 0 ] && echo "fillcheck: all arms byte-identical" || echo "fillcheck: FAILED"
+nran=$(wc -l < "$TMP/ran" | tr -d ' ')
+nskip=$(wc -l < "$TMP/skipped" | tr -d ' ')
+if [ "$fail" -ne 0 ]; then
+    echo "fillcheck: FAILED"
+elif [ "$nran" -eq 0 ]; then
+    echo "fillcheck: FAILED (no jobs ran; $nskip skipped)"
+    fail=1
+elif [ "$nskip" -gt 0 ]; then
+    sklist=$(tr '\n' ' ' < "$TMP/skipped" | sed 's/ $//')
+    echo "fillcheck: $nran jobs byte-identical, $nskip SKIPPED ($sklist)"
+else
+    echo "fillcheck: all arms byte-identical ($nran jobs)"
+fi
 exit $fail

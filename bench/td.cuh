@@ -1006,7 +1006,8 @@ __global__ void k_resieve_scatter(const typename pl_traits<COMPACT>::entry_t *__
 }
 
 /* Coarse-filtered persistent resieve (PIPE_RS_THREADS = 512, one wave of
- * resident blocks to amortise the 32 KB shared-memory coarse bitmap).
+ * resident blocks to amortise the up-to-32 KB shared-memory coarse bitmap:
+ * 16 KB at 2^28, 32 KB at >= 2^29).
  *
  * A static grid-stride loop on one wave piles all 512 smallest bucketed primes
  * (p ~ I, ~8,192 steps each at I16) plus 185 subsequent passes onto block 0,
