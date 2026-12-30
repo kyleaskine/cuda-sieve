@@ -297,6 +297,14 @@ static void usage(void)
 "                   launch. Results are identical whatever it is set to.\n"
 "                   Auto-steering is --pipeline only; under --cofac a value\n"
 "                   pins the slice and 0 means one launch per round\n"
+"  --cof-async / --no-cof-async  --pipeline --cofactor only; run the queue\n"
+"                   flush on a host thread so the next special-q sieves\n"
+"                   beside it, at the cost of a second set of queue device\n"
+"                   buffers (~0.09 GB). Flushes stay serialised, so the\n"
+"                   relation file is byte for byte what the inline flush\n"
+"                   writes. Falls back to the inline flush when that second\n"
+"                   set does not fit; an explicit --cof-async refuses\n"
+"                   instead                                             [on]\n"
 "  --cof-ecm / --cof-rho / --ecm-* / --cof-abort   as under PARAMETERS above;\n"
 "                   the same derivation applies to --cofac\n"
 "  --candidates F   write the cofactorisation batch here\n"
@@ -2742,6 +2750,7 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
     cfg.sparse_apply = -1; cfg.sparse_apply_default = 0; cfg.sparse_apply_rows = 0;
     cfg.row_cap = 1;
     cfg.q_pipeline = -1;   /* resolved with the fill defaults below */
+    cfg.cof_async = 1;
     cfg.fill_ahead = -1;   /* resolved with --q-pipeline */
     cfg.slab_fill_ahead = -1;   /* this card's default, resolved at the device query */
     cfg.slab_fill_default = 0; cfg.slab_fill_blocks = 0;
@@ -2935,6 +2944,8 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
         else if (!strcmp(argv[i], "--no-fill-gate")) { cfg.fill_gate = 0; }
         else if (!strcmp(argv[i], "--resieve-rows")) { cfg.resieve_rows = 1; }
         else if (!strcmp(argv[i], "--no-resieve-rows")) { cfg.resieve_rows = 0; }
+        else if (!strcmp(argv[i], "--cof-async")) { cfg.cof_async = 1; cfg.cof_async_set = 1; }
+        else if (!strcmp(argv[i], "--no-cof-async")) { cfg.cof_async = 0; cfg.cof_async_set = 1; }
         else if (!strcmp(argv[i], "--q-pipeline")) { cfg.q_pipeline = 1; }
         else if (!strcmp(argv[i], "--no-q-pipeline")) { cfg.q_pipeline = 0; }
         else if (!strcmp(argv[i], "--q-prep") && i + 1 < argc) {
@@ -4145,6 +4156,11 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
                 " add --slab-fill-ahead\n");
         return 1;
     }
+    if (cfg.pipeline && cfg.cof_async_set && cfg.cof_async && !cfg.cofactor) {
+        fprintf(stderr, "--cof-async overlaps the cofactor queue flush;"
+                " add --cofactor\n");
+        return 1;
+    }
     if (cfg.pipeline && cfg.td_ahead && !cfg.q_pipeline) {
         fprintf(stderr, "--td-ahead queues trial division's record pass under"
                 " --q-pipeline; the pipeline is off (--no-q-pipeline,"
@@ -4863,6 +4879,11 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
 
     /* ---- both sides in one process ---- */
     if (cofac_in) {
+        if (cfg.cof_async_set) {
+            fprintf(stderr, "bench: %s applies to --pipeline only\n",
+                    cfg.cof_async ? "--cof-async" : "--no-cof-async");
+            return 2;
+        }
         if (!cfg.lpb)  cfg.lpb  = 32;
         if (!cfg.lim)  cfg.lim  = alim;
         if (!cfg.lim0) cfg.lim0 = rlim;
@@ -4894,6 +4915,7 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
             "--fill-merge", "--no-fill-merge", "--fill-merge-cut",
             "--fill-skip57", "--no-fill-skip57",
             "--no-fill-gate", "--no-resieve-rows", "--q-pipeline",
+            "--cof-async", "--no-cof-async",
             "--no-q-pipeline", "--q-prep", "--fill-ahead", "--no-fill-ahead",
             "--slab-fill-ahead", "--no-slab-fill-ahead", "--slab-fill-blocks",
             "--td-ahead", "--no-td-ahead",

@@ -100,6 +100,7 @@ NFS_FB1=${NFS_FB1:-../work/applyprof/nfs.roots1.m16}
 # Probed from the NEW binary; the base may predate the flag, so each arm is
 # probed against the binary it will run (see the per-bin probe in run()).
 nocal_for() { "$1" --help 2>/dev/null | grep -q -- '--no-slab-calib' && echo --no-slab-calib; }
+noasync_for() { "$1" --help 2>/dev/null | grep -q -- '--no-cof-async' && echo --no-cof-async; }
 BSHA=$(sha256sum "$BASE" | cut -c1-16)
 NSHA=$(sha256sum "$NEW" | cut -c1-16)
 CACHE=$ABDIR/cache/$BSHA
@@ -174,13 +175,21 @@ ab() {
     key=$(echo "$kind $*" | sha256sum | cut -c1-12)
     bdir=$CACHE/$name.$key
     ndir=$RUN/$name.$kind
+    bextra=""; nextra="${NEWARGS:-}"
+    case $name in
+        *.inline)
+            bextra=$(noasync_for "$BASE")
+            na=$(noasync_for "$NEW")
+            [ -n "$na" ] && nextra="${nextra:+$nextra }$na"
+            ;;
+    esac
     cached=""
     if [ -f "$bdir/ok" ]; then cached=" (base cached)"
     else
-        run_one "$BASE" "$kind" "$bdir" "" "$@"
+        run_one "$BASE" "$kind" "$bdir" "$bextra" "$@"
         base_good "$bdir" "$kind" && touch "$bdir/ok"
     fi
-    run_one "$NEW" "$kind" "$ndir" "${NEWARGS:-}" "$@"
+    run_one "$NEW" "$kind" "$ndir" "$nextra" "$@"
 
     why=""
     rb=$(cat "$bdir/rc"); rn=$(cat "$ndir/rc")
@@ -195,8 +204,38 @@ ab() {
                 why="${why:+$why, }$w has no $f"
             fi
         done
-        if [ -f "$bdir/$f" ] && [ -f "$ndir/$f" ] && ! cmp -s "$bdir/$f" "$ndir/$f"; then
-            why="${why:+$why, }$f differs"
+        if [ -f "$bdir/$f" ] && [ -f "$ndir/$f" ]; then
+            if [ "$kind" = stop ]; then
+                case $name in
+                    *.inline)
+                        if ! cmp -s "$bdir/$f" "$ndir/$f"; then
+                            why="${why:+$why, }$f differs"
+                        fi
+                        ;;
+                    *)
+                        # Under --cof-async the stop q moves by the in-flight
+                        # flush. Against an inline BASE, NEW may only overshoot
+                        # (sn >= sb, BASE is an exact prefix of NEW); when both
+                        # binaries are async, the shorter must be an exact
+                        # prefix of the longer (and both reached --target-rels).
+                        sb=$(wc -c < "$bdir/$f" | tr -d ' ')
+                        sn=$(wc -c < "$ndir/$f" | tr -d ' ')
+                        if [ -z "$(noasync_for "$BASE")" ] && [ -n "$(noasync_for "$NEW")" ] && [ "$sn" -lt "$sb" ]; then
+                            why="${why:+$why, }$f shorter than inline base ($sn < $sb)"
+                        else
+                            min_s=$sb; [ "$sn" -lt "$min_s" ] && min_s=$sn
+                            head -c "$min_s" "$bdir/$f" > "$RUN/.p1"
+                            head -c "$min_s" "$ndir/$f" > "$RUN/.p2"
+                            if ! cmp -s "$RUN/.p1" "$RUN/.p2"; then
+                                why="${why:+$why, }$f prefix differs"
+                            fi
+                            rm -f "$RUN/.p1" "$RUN/.p2"
+                        fi
+                        ;;
+                esac
+            elif ! cmp -s "$bdir/$f" "$ndir/$f"; then
+                why="${why:+$why, }$f differs"
+            fi
         fi
         case $f in
             sb.bin) ;;
@@ -206,6 +245,18 @@ ab() {
     done
     if [ "$kind" = stop ]; then
         grep -q "target-rels .* reached" "$ndir/out" || why="${why:+$why, }new did not stop at --target-rels"
+    fi
+    if [ "$kind" = cof ] || [ "$kind" = stop ]; then
+        if [ -n "$(noasync_for "$NEW")" ]; then
+            case " $nextra " in
+                *" --no-cof-async "*)
+                    grep -q "cofactor queue: inline" "$ndir/out" || why="${why:+$why, }new did not run inline cofactor queue"
+                    ;;
+                *)
+                    grep -q "cofactor queue: async, double-buffered" "$ndir/out" || why="${why:+$why, }new did not engage --cof-async"
+                    ;;
+            esac
+        fi
     fi
     ob=$(ovf_count "$bdir/out"); on=$(ovf_count "$ndir/out")
     if [ "$on" -gt 0 ] && [ "$ob" -eq 0 ]; then
@@ -289,8 +340,10 @@ fi
 
 echo "relations (pipeline --cofactor)"
 ab c143            cof $C143 --logI 13 --J 8192 --nq "$(q 1000 300)"
+ab c143.inline     cof $C143 --logI 13 --J 8192 --nq "$(q 1000 300)"
 ab c143.single     cof $C143 --logI 13 --J 8192 --no-q-pipeline --nq "$(q 1000 300)"
 ab c183            cof $C183 --logI 15 --qrange 130000000: --nq "$(q 200 50)"
+ab c183.concurrent cof $C183 --logI 15 --fill-concurrent --qrange 130000000: --nq "$(q 30 10)"
 ab c183.j8192      cof $C183 --logI 15 --J 8192 --qrange 130000000: --nq "$(q 80 25)"
 ab c183.slab28     cof $C183 --logI 15 --slab-j 8192 --qrange 130000000: --nq "$(q 30 10)"
 if [ $have_c194 = 1 ]; then
@@ -304,7 +357,8 @@ if [ $have_nfs = 1 ]; then
 else
     skip nfs cof "no NFS job"; skip nfs.single cof "no NFS job"
 fi
-ab c143.target     stop $C143 --logI 13 --J 8192 --nq 3000 --target-rels "$(q 100000 40000)"
+ab c143.target        stop $C143 --logI 13 --J 8192 --nq 3000 --target-rels "$(q 100000 40000)"
+ab c143.target.inline stop $C143 --logI 13 --J 8192 --nq 3000 --target-rels "$(q 100000 40000)"
 
 echo "$ncase cases: $((ncase - nfail - nskip)) identical, $nfail failed, $nskip skipped, $nwarn with overflow warnings"
 [ $((ncase - nskip)) -gt 0 ] || { echo "abcheck: no case ran"; exit 1; }

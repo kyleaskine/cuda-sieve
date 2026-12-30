@@ -297,7 +297,7 @@ static double slabcal_probe(const fb_t *fb1, const fb_t *fbs1,
     ccfg.emit_cof  = NULL; ccfg.dump       = NULL; ccfg.survbits = NULL;
     ccfg.other_bits = NULL;
     ccfg.stopfile  = NULL; ccfg.logpath    = NULL;
-    ccfg.cofactor  = 0;    ccfg.td_verify  = 0;
+    ccfg.cofactor  = 0;    ccfg.cof_async = 0; ccfg.td_verify = 0;
     ccfg.target_rels = 0;  ccfg.nq_max     = nqprobe;
     ccfg.resume    = 0;    ccfg.restart    = 0;
     /* No inst/instances to clear: --instances is not in this tree. */

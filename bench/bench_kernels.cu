@@ -22,6 +22,7 @@
 #include <string.h>
 #include <math.h>
 #include <algorithm>
+#include <atomic>
 #include <time.h>
 #include <errno.h>
 
@@ -33,13 +34,13 @@ static double host_ms(void)
     return bench_monotonic_ms();
 }
 
-static cudaError_t g_last_cuda_err = cudaSuccess;
+static std::atomic<cudaError_t> g_last_cuda_err(cudaSuccess);
 
 static int cuda_check_impl(cudaError_t err, const char *expr,
                            const char *file, int line)
 {
     if (err == cudaSuccess) return 0;
-    g_last_cuda_err = err;
+    g_last_cuda_err.store(err, std::memory_order_relaxed);
     fprintf(stderr, "CUDA %s: %s at %s:%d\n",
             expr, cudaGetErrorString(err), file, line);
     return -1;

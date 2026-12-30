@@ -961,6 +961,13 @@ typedef struct {
      * is the setting, cof_abort_side[] what each side resolved to (0 on a 2LP
      * or rho side, where it does not apply). */
     int      cof_abort, cof_abort_set, cof_abort_side[2];
+    /* --cof-async: flush the cofactor queue from a host thread while the q
+     * loop sieves on. Identical output -- flushes stay serialised. _set
+     * distinguishes the default from an explicit flag, because the second
+     * set of queue buffers can fail to allocate and the two want opposite
+     * answers: a default degrades to the inline flush, an explicitly
+     * requested flag refuses rather than quietly running serial. */
+    int      cof_async, cof_async_set;
     uint32_t nq_max;        /* stop after this many q (0 = all)                 */
     int      td_verify;     /* run the factors x cofactor == norm reconstruction */
     double   scale0, allowance0;

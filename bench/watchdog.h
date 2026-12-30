@@ -114,6 +114,15 @@ void wd_q(unsigned long long q, unsigned long long rho,
           unsigned long long nqdone);
 void wd_slab(unsigned slab, unsigned nslab);
 
+/* Redirect phase setters on the calling thread into the watchdog's auxiliary
+ * phase slot (without touching W.phase or bumping the progress counter). Helper
+ * threads (such as --cof-async's flush thread, which calls cofq_writer_wait
+ * and pipe_try_checkpoint) never clobber the sieve thread's slot or inject
+ * false heartbeats, yet a stall in a background flush or fsync still names
+ * itself in wd_report's `aux` line. */
+void wd_mute_thread(int mute);
+void wd_aux_phase(const char *name);
+
 #ifdef __cplusplus
 }
 #endif

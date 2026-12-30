@@ -22,7 +22,7 @@ barren degenerate special-q — is already merged via PR #10 / `2a0709a`):
 Every item below is tracked in `bench/STATUS.md` (rows 77–84), which is the
 authoritative record of what is true today; this file is the survey.
 
-**Progress, 2026-12-27 (rows 77–80 and both halves of 83 closed; 81 parked; 82 and 84 open):**
+**Progress, 2026-12-30 (rows 77–80, 82, and both halves of 83 closed; 81 parked; 84 open):**
 
 - **Row 77 — GATED CLEAN, MEASURED, REFUTED on this card, and REVERTED out of
   the tree.** Every GPU gate passed (`abcheck` 36/36 identical, racecheck 0
@@ -67,10 +67,26 @@ authoritative record of what is true today; this file is the survey.
   show the pass cap of 4 is right and the 2 MB logI 16 optimum moved up to
   16384 rows/slab (−3.86% more, reachable via `--slab-j 16384` but above
   `SLAB_PERF_REGIONS = 32768`).
-- Rows 82 and 84: not started (**row 81 `--sym` is parked** — 0 of 32 jobs in
-  the tree have orbit > 1). **Row 82 (`--cof-async`) is the cleanest
-  untouched upstream speedup left**, and unlike most of this list it is
-  card-agnostic.
+- **Row 82 (`--cof-async`: off-loop cofactor flush & checkpoint) — DONE, GATED
+  CLEAN & INSTALLED, DEFAULT ON under `--pipeline --cofactor` (`bench/bench`
+  `9abc8f59`, archived `work/port-r82/build/bench_r82_fat`).** Double-buffers
+  only the 26 per-batch device buffers (`cofq_spare_bytes(Q)` = ~88 MB VRAM,
+  0 MB pinned host RAM) on a persistent worker thread (`mutex` + `condvar`) and
+  a low-priority non-blocking stream, placed after every sieve admission check
+  with silent non-latching OOM degrade, wired into both Row 65's `pay_e14`
+  deferred-`E[14]` growth site and the main flush site, and preserving Row 69's
+  mixed-width state + watchdog `W.aux_phase` `fsync` visibility. 6-arch fat
+  SASS is **153/153 byte-identical** (`600,466,332` B) vs Row 70; all CPU,
+  targeted (`gate_r82.sh`: `SIGINT`/`SIGKILL` resume, `memcheck` ×3,
+  `racecheck`, `PIPE_COF_ASYNC_NO_SPARE`, 5× repeat, `--target-rels` prefix),
+  and permanent GPU gates passed (`abcheck` 43/43, `cofcheck`, `fillcheck` 6/6,
+  `qhcheck` 16/16, `tunedgate` 48/48). 4-round interleaved A/B on RTX 5070
+  (48/48 `[IDENT]`) won 6/6 jobs with `0.0 ms` host wait per flush (`c135`
+  −1.00%, `c183` −1.02%, `c194` −0.89%, `c194 --no-q-pipeline` −0.60%, `nfs`
+  −0.19%, `AS276` 4L mixed −0.64% 4/4) while also taking slow-FS checkpoint
+  `fsync` off the q-loop.
+- Row 84 (`--instances`): not started (**row 81 `--sym` is parked** — 0 of 32
+  jobs in the tree have orbit > 1).
 
 ---
 
@@ -83,7 +99,7 @@ authoritative record of what is true today; this file is the survey.
 | **79** | PR #13 (`861d21f6`) | Packed `uint4` small-sieve table (`spk`) | **DONE 2026-12-22: −5.90% AS276-I17, −2.15% AS276, −2.13% nfs, −0.98% snfs301** (PR #13 predicted −1% to −5.7%) | **All GPUs** | ~100 lines | Collapses 5 array loads to 1 `LDG.E.128` everywhere non-`PHASE` runs (side 0 dense/sparse, `I17`, `J > 32768`, warp/block/fold tiers). Can also pack `467a380`'s 3-array `PHASE` table (`meta, root, unit`) into 1 `uint4`. |
 | **80** | Greg (`a8a8597`, `fe69c2e`, `170303e`, `673efa7`, `a5e27c9`) + PR #13 (`caeb63ba`) | Correctness, safety & Windows MSVC fixes bundle | Prevents broken Windows builds, silent `msieve -nc3` failures, and wrong-poly wasted runs | All platforms | ~380 lines | See Phase 0 details below. Zero GPU changes except low-B1 ECM (`170303e`). |
 | **81** | Greg (`42d7a52`, `027c7fe`, `5ef3d4c`, `3dba293`, `d51f7a6`) | `--sym`: algebraic orbit reuse for symmetric SNFS polynomials | **~−25% wall** at orbit size 2, **~−37%** at orbit size 4 (T4/A100/H200) | **All GPUs** (symmetric SNFS on `--sq-side 1`) | ~2,000 lines | Reuses leader's entire side-1 prep + fill + apply across Klein-four orbits (`rho -> -rho`, `rho -> rho^-1`). Source-level grouping keeps checkpoints/resume exact; untouched on GNFS. |
-| **82** | Greg (`e8480db`, `c053175`, `cdaac97`, `d292da4`, `ac176c7`) | `--cof-async`: off-loop cofactor flush & checkpoint | **−2.1% to −2.9% wall** on H200 (`c194 I16`); more on slow/network filesystems | **All GPUs** | ~400 lines | Double-buffers `CQ_FLUSH` (~0.15 GB extra VRAM, auto-degrades when tight). Byte-identical; crash/SIGINT-safe. |
+| **82** | Greg (`e8480db`, `c053175`, `cdaac97`, `d292da4`, `ac176c7`, `5fe6e52`, `f2e9618`) | `--cof-async`: off-loop cofactor flush & checkpoint | **DONE & GATED 2026-12-30 (RTX 5070: −0.19% to −1.02% wall across 6/6 jobs, `0.0 ms` flush wait, 48/48 `[IDENT]`; Greg H200: −2.1% to −2.9%); hides slow-FS `fsync`** | **All GPUs** | ~450 lines | Default ON under `--pipeline --cofactor`; ~88 MB VRAM (0 MB pinned host RAM), persistent worker + non-blocking stream, silent non-latching OOM degrade after all sieve checks, 153/153 6-arch SASS identical, `abcheck` 43/43 + `qhcheck` 16/16 + `SIGINT`/`SIGKILL` + `memcheck` ×3 + `racecheck` PASS. |
 | **83** | Greg (`101cbfc`, `6503b5d`, `4ef36e8`) vs PR #13 (`a63ed082`, `81cc11df`) | Small-L2 / cross-card scaling: startup slab calibration (`slabcal.cuh`) vs L2-aware fill passes | Greg: **−32%** on T4 (fixes 3%–61% loss on 8/12 GPUs); PR #13: **−15% to −18%** on RTX 3070 (4 MB L2) | Small-L2 / volunteer GPUs (Turing, Ampere, Pascal) | ~730–1,200 lines (Greg) / ~350 lines (PR #13) | Two competing/complementary approaches. Greg's startup calibration generalizes across arbitrary cards without L2 heuristics; PR #13's fill banding auto-disables at L2 `>= 16 MB` and is untested with `--fill-concurrent` / `--slab-fill-ahead`. |
 | **84** | Greg (`120247f`, `9086940`, `2a06d1b`, `f2e9618`, `3ddc9bd`, `6304e80`, `08da982`) | `--instances`: N concurrent pipelines on one GPU | Fills big GPUs on small jobs (untimed on latest base) | Wide GPUs on small jobs | ~1,600+ lines | Largest footprint; lower priority until rows 77–83 settle. |
 

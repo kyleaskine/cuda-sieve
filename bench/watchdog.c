@@ -48,6 +48,9 @@ static struct {
     /* written by the sieve thread */
     volatile unsigned long long seq;
     const char *volatile phase;
+    /* written by a muted helper thread (e.g. --cof-async flush/checkpoint);
+     * reported alongside phase on a stall without bumping seq */
+    const char *volatile aux_phase;
     volatile unsigned long long q, rho, nq;
     volatile unsigned slab, nslab;
 
@@ -74,16 +77,38 @@ static struct {
  * Guarded on `armed` so that a disarmed run pays one predictable branch on a
  * hot-ish path rather than four stores to a cache line no one reads. */
 
+#ifdef _WIN32
+static __declspec(thread) int wd_thread_muted = 0;
+#else
+static _Thread_local int wd_thread_muted = 0;
+#endif
+
+void wd_mute_thread(int mute)
+{
+    wd_thread_muted = mute ? 1 : 0;
+}
+
+void wd_aux_phase(const char *name)
+{
+    if (!W.armed) return;
+    W.aux_phase = name;
+}
+
 void wd_phase(const char *name)
 {
     if (!W.armed) return;
+    if (wd_thread_muted) {
+        W.aux_phase = name;
+        return;
+    }
     W.phase = name;
     W.seq++;
 }
 
 const char *wd_phase_now(void)
 {
-    return W.armed ? W.phase : NULL;
+    if (!W.armed) return NULL;
+    return wd_thread_muted ? W.aux_phase : W.phase;
 }
 
 void wd_arm_kill(void)
@@ -94,13 +119,13 @@ void wd_arm_kill(void)
 void wd_q(unsigned long long q, unsigned long long rho,
           unsigned long long nqdone)
 {
-    if (!W.armed) return;
+    if (!W.armed || wd_thread_muted) return;
     W.q = q; W.rho = rho; W.nq = nqdone;
 }
 
 void wd_slab(unsigned slab, unsigned nslab)
 {
-    if (!W.armed) return;
+    if (!W.armed || wd_thread_muted) return;
     W.slab = slab; W.nslab = nslab;
 }
 
@@ -176,18 +201,32 @@ static void wd_report(int nth, double stalled_s, int want_gpu)
 {
     char buf[768], ts[40];
     const char *phase = W.phase ? W.phase : "(none)";
+    const char *aux = W.aux_phase;
 
     wd_stamp(ts, sizeof ts);
-    snprintf(buf, sizeof buf,
-             "\n  !! watchdog [%s]: no progress for %.0f s (report %d)\n"
-             "     phase   %s\n"
-             "     q       %llu  rho %llu  (q completed this band: %llu)\n"
-             "     slab    %u of %u\n"
-             "     seq     %llu\n",
-             ts, stalled_s, nth, phase,
-             (unsigned long long)W.q, (unsigned long long)W.rho,
-             (unsigned long long)W.nq,
-             W.slab, W.nslab, (unsigned long long)W.seq);
+    if (aux)
+        snprintf(buf, sizeof buf,
+                 "\n  !! watchdog [%s]: no progress for %.0f s (report %d)\n"
+                 "     phase   %s\n"
+                 "     aux     %s\n"
+                 "     q       %llu  rho %llu  (q completed this band: %llu)\n"
+                 "     slab    %u of %u\n"
+                 "     seq     %llu\n",
+                 ts, stalled_s, nth, phase, aux,
+                 (unsigned long long)W.q, (unsigned long long)W.rho,
+                 (unsigned long long)W.nq,
+                 W.slab, W.nslab, (unsigned long long)W.seq);
+    else
+        snprintf(buf, sizeof buf,
+                 "\n  !! watchdog [%s]: no progress for %.0f s (report %d)\n"
+                 "     phase   %s\n"
+                 "     q       %llu  rho %llu  (q completed this band: %llu)\n"
+                 "     slab    %u of %u\n"
+                 "     seq     %llu\n",
+                 ts, stalled_s, nth, phase,
+                 (unsigned long long)W.q, (unsigned long long)W.rho,
+                 (unsigned long long)W.nq,
+                 W.slab, W.nslab, (unsigned long long)W.seq);
     wd_emit(buf);
 
     if (want_gpu) {
