@@ -3857,7 +3857,7 @@ static int run_td_stage(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
         cudaEventRecord(t0);
         k_group_counts<<<blocks, threads>>>(d_two, ngroup, d_cnt);
         k_scan_pass1<<<nb, TD_SCAN_BLK>>>(d_cnt, ngroup, d_gbase, d_bsum);
-        k_scan_pass2<<<1, 1024>>>(d_bsum, nb);
+        k_scan_pass2<<<1, TD_SCAN2_THREADS>>>(d_bsum, nb);
         k_scan_pass3<<<nb, TD_SCAN_BLK>>>(d_gbase, ngroup, d_bsum);
         cudaEventRecord(t1);
         CK(cudaEventSynchronize(t1)); CK(cudaGetLastError());

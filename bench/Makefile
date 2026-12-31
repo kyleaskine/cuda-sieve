@@ -586,7 +586,7 @@ mkcofbatch: mkcofbatch.c $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE
 clean:
 	rm -f bench fbtest fbgen fbgen_gpu sqgentest normscan dumpcmp mkcofbatch ckpttest stoptest runlogtest tunedtest autoparamtest slabtest fillruletest multest xftest *.o *.d $(ARCH_STAMP) $(BOINC_STAMP) $(LINK_STAMP) $(GIT_STAMP) $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE_K_STAMP)
 
-.PHONY: all clean check ckptcheck stopcheck runlogcheck tunedcheck tunecheck autoparamcheck mulcheck xfcheck cofcheck chunkcheck chunksimcheck fbgencheck fbgpucheck sqgencheck walkcheck slabcheck fillrulecheck skipcheck degradecheck jobcheck
+.PHONY: all clean check ckptcheck stopcheck runlogcheck tunedcheck tunecheck autoparamcheck mulcheck xfcheck cofcheck chunkcheck chunksimcheck fbgencheck fbgpucheck sqgencheck walkcheck slabcheck fillrulecheck skipcheck degradecheck jobcheck schedcheck
 
 # `check` depended on fbtest alone, so the whole CUDA path -- kernels, the
 # cofactoriser, the pipeline -- could fail to compile while the gates reported
@@ -744,6 +744,22 @@ sqgencheck: sqgentest
 # change of method or a truncated parse fails here rather than in a band run.
 cofcheck: bench
 	@./cofcheck.sh
+
+# Row 76's rank-scan-ahead bound (finding 194): scheduling-only, so the gate is
+# identity (relations byte for byte) plus a per-arm engagement witness, with the
+# old bound restored through PIPE_TEST_RK_NB_MAX so both arms run on one binary.
+# It also checks that k_apply_ovf_dense's dense fallback ran for real and agreed
+# between the arms -- the resident-wave grid that round also tried was REVERTED
+# (finding 194 measured it at +3.75% on snfs301), so there is no grid arm.
+# NEEDS A CARD and runs real jobs from oracle/ and work/, so it is NOT in
+# `check`.
+#
+# NOTE this target depends on `bench`, so it rebuilds and then tests the in-tree
+# bench/bench -- the binary a BOINC client execs, and nvcc is not reproducible.
+# To gate a candidate build without touching that binary, skip make and run
+# `BENCH=../path/to/bench sh schedcheck.sh` from bench/ instead.
+schedcheck: bench
+	@./schedcheck.sh
 
 # job_to_msieve.sh, which writes the polynomial msieve post-processes with.
 # No binary and no card: it is in `check` because its failure mode is SILENT

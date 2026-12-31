@@ -1369,6 +1369,50 @@ static auto pipe_apply_kern(int ngate, int tail, int interp = 0, int phase = 0)
                 : k_apply<PIPE_CELLBITS, 1, NORM_HORNER, SLABBED, false, false, false>);
 }
 
+/* k_apply_ovf_dense's grid. MEASURED -- see the sweep recorded at the launch
+ * site before changing it; a resident wave is NOT better. */
+#define PIPE_OVF_GRID_MAX 1024
+
+/* PIPE_TEST_OVF_GRID re-sweeps that bound on a new card without a rebuild; it
+ * is how the numbers at the launch site were taken. Only a positive value
+ * overrides, so an exported-but-empty variable cannot quietly re-tune the
+ * grid. Resolved ONCE: this is read per sparse side-0 slab apply, and an
+ * environ walk there would sit in the very issue path whose cost the launch
+ * site measures in tens of microseconds. */
+static uint32_t pipe_test_ovf_grid(void)
+{
+    static uint32_t cached = 0u;
+    if (!cached) {
+        cached = PIPE_OVF_GRID_MAX;
+        const char *ev = getenv("PIPE_TEST_OVF_GRID");
+        if (ev) { const long v = atol(ev); if (v > 0) cached = (uint32_t)v; }
+    }
+    return cached;
+}
+
+/* PIPE_TEST_RK_NB_MAX: force row 76's rank-scan-ahead bound back to a smaller
+ * value so a gate can run the preranked path against the path it replaces on
+ * one binary. Unset (the only setting a run ever uses) means d_bsum's real
+ * capacity.
+ *
+ * ONLY A POSITIVE VALUE OVERRIDES. atol("") and atol("anything") are both 0,
+ * so accepting 0 would let a variable that is exported-but-empty or typo'd --
+ * left over from a gate script or a wrapper -- set the cap to 0, switch row 76
+ * and skip_sync off, and silently give back the 4% on 1-slab plans at
+ * xmax >= 2^29 with nothing printed. Resolved once; the environment cannot
+ * change mid-run. */
+static uint32_t pipe_test_rk_nb_max(uint32_t cap)
+{
+    static uint32_t forced = 0u;
+    static int looked = 0;
+    if (!looked) {
+        looked = 1;
+        const char *ev = getenv("PIPE_TEST_RK_NB_MAX");
+        if (ev) { const long v = atol(ev); if (v > 0) forced = (uint32_t)v; }
+    }
+    return (forced > 0u && forced < cap) ? forced : cap;
+}
+
 /* Row 53 sparse side-0 apply kernels and their dense overflow fallback.
  * All instances share the same helper-dispatch pattern as pipe_apply_kern so
  * MaxDynamicSharedMemorySize registration stays in sync with launches. */
@@ -1751,7 +1795,27 @@ apply:
                 S->nsmall, S->nblk, S->nwrp, S->nsplit,
                 S->survbits, cfg->not_both_even, cfg->sieve_skip,
                 j_base, ngate, S->d_novf, S->d_ovf_rows, rec_shift);
-            const uint32_t ovf_grid = (nregion < 1024u) ? nregion : 1024u;
+            /* 1024, MEASURED, not a guess -- do not "fix" this to one
+             * resident wave. It is a grid-stride loop, so the grid is a pure
+             * scheduling choice, and a wave (144 on a 48-SM RTX 5070) is
+             * already full occupancy; but the regions cost wildly different
+             * amounts, so what matters is having spare blocks for the
+             * distributor to rebalance with, not just filling the machine
+             * once. Swept on 2026-12-30 with PIPE_TEST_OVF_GRID, 5 reps,
+             * quiet card, vs 1024: snfs301 (37.6% of rows overflow, the only
+             * job where this kernel does real work) 144 = +3.75%, 2048
+             * = -0.29%, 4096 = -0.33%, 8192 = -0.26%; AS1560 (empty exit,
+             * like every GNFS job) 144 = +0.32%, 2048 = +0.64%, 4096
+             * = +1.29%. So 1024 is at the optimum of both curves: fewer
+             * blocks cost snfs301 badly, more cost the empty case. The
+             * ~35 us/q of placing 1024 blocks that immediately exit is real
+             * but is the smaller effect, and shrinking the grid does NOT
+             * shorten the wait BEFORE the kernel starts -- the distributor
+             * places by per-block footprint (512 threads, 33 KB SMEM), so
+             * block 0 waits the same either way. Removing that wait needs the
+             * launch skipped, not resized. */
+            const uint32_t ovf_cap = pipe_test_ovf_grid();
+            const uint32_t ovf_grid = (nregion < ovf_cap) ? nregion : ovf_cap;
             auto *const ovf_kern = pipe_apply_ovf_kern<SLABBED>(tail);
             ovf_kern<<<ovf_grid, 512, S->apply_smem, st>>>(
                 S->d_novf, S->d_ovf_rows, nrows,
@@ -2883,7 +2947,7 @@ static int pipe_td_perq(pipe_td_t *C, const qlat_t *L, const bench_cfg_t *cfg,
         if (!prep_fused)
             k_group_counts<<<blocks, threads>>>(d_two, ngroup, C->d_cnt);
         k_scan_pass1_v4<<<nb4, TD_SCAN_BLK>>>(C->d_cnt, ngroup, C->d_gbase, C->d_bsum);
-        k_scan_pass2<<<1, 1024>>>(C->d_bsum, nb4);
+        k_scan_pass2<<<1, TD_SCAN2_THREADS>>>(C->d_bsum, nb4);
         k_scan_pass3_v4<<<nb4, TD_SCAN_BLK>>>(C->d_gbase, ngroup, C->d_bsum);
         CK(cudaEventRecord(E[1]));
         /* The survivor total, base + count of the last group (two arrays, so two
@@ -3079,7 +3143,7 @@ static int pipe_td_perq(pipe_td_t *C, const qlat_t *L, const bench_cfg_t *cfg,
     nab = (n + 1023u) >> 10;
     k_accept_flags<<<blocks, threads>>>(C->d_status[0], C->d_status[1], n, C->d_aflag);
     k_scan_pass1_v4<<<nab, TD_SCAN_BLK>>>(C->d_aflag, n, C->d_aoff, C->d_absum);
-    k_scan_pass2<<<1, 1024>>>(C->d_absum, nab);
+    k_scan_pass2<<<1, TD_SCAN2_THREADS>>>(C->d_absum, nab);
     k_scan_pass3_v4<<<nab, TD_SCAN_BLK>>>(C->d_aoff, n, C->d_absum);
     k_scatter_sel<<<blocks, threads>>>(C->d_aflag, C->d_aoff, n, C->d_sel,
                                        C->ccap, C->d_nacc,
@@ -6556,14 +6620,29 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
              * q already read C.ev[0..1]. */
             const uint32_t rk_ng = nbitword / TD_GROUP_W;
             const uint32_t rk_nb = (rk_ng + 1023u) >> 10;
+            /* The bound is d_bsum's capacity, nothing else. k_scan_pass1_v4
+             * writes rk_nb block totals into it and k_scan_pass2 scans them in
+             * TD_SCAN2_CHUNK-sized passes, so any rk_nb that FITS is handled:
+             * pipe_td_phase1 below already runs these same three kernels with
+             * the same formula (nb4 at pipe_td_phase1's ngroup, which is this
+             * rk_ng) and no bound at all. The guard used to read `<= 1024u`,
+             * which is neither d_bsum's size (C.nb = 4 * rk_nb, allocated at
+             * pipe_td_init) nor a limit of the scan, and it silently switched
+             * row 76 off for every 1-slab plan at xmax >= 2^29 -- c183 at
+             * J 16384 is exactly such a plan, and the `rank scan ahead` line
+             * is absent from its band report while every smaller 1-slab job
+             * in work/profile-20261230 reports it on every q. With row 76 off
+             * so is skip_sync, and c183 then spent 7.83 ms/q (max 10.19 ms)
+             * inside the cudaStreamSynchronize(0) below. */
+            const uint32_t rk_cap = pipe_test_rk_nb_max(C.nb);
             const int preranked = early1 && fuse_prep && !SLABBED && !C.e14_pending &&
                                   C.d_gbase && C.d_bsum && rk_ng > 0u &&
-                                  (nbitword % TD_GROUP_W) == 0u && rk_nb <= 1024u;
+                                  (nbitword % TD_GROUP_W) == 0u && rk_nb <= rk_cap;
             if (preranked) {
                 PIPE_CK(cudaEventRecord(C.ev[0], srs));
                 k_scan_pass1_v4<<<rk_nb, TD_SCAN_BLK, 0, srs>>>(
                     C.d_cnt, rk_ng, C.d_gbase, C.d_bsum);
-                k_scan_pass2<<<1, 1024, 0, srs>>>(C.d_bsum, rk_nb);
+                k_scan_pass2<<<1, TD_SCAN2_THREADS, 0, srs>>>(C.d_bsum, rk_nb);
                 k_scan_pass3_v4<<<rk_nb, TD_SCAN_BLK, 0, srs>>>(
                     C.d_gbase, rk_ng, C.d_bsum);
                 PIPE_CK(cudaEventRecord(C.ev[1], srs));

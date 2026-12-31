@@ -1687,7 +1687,7 @@ static void cf_run_rounds_stream(const mz<L> *d_n, mz<L> lim2, uint32_t lpb, uin
         k_cof_selflags<<<blocks, threads, 0, stream>>>(n, d_status, W->d_flag, part,
                                                        part && r >= S->abort_after);
         k_scan_pass1<<<nb, TD_SCAN_BLK, 0, stream>>>(W->d_flag, n, W->d_off, W->d_bsum);
-        k_scan_pass2<<<1, 1024, 0, stream>>>(W->d_bsum, nb);
+        k_scan_pass2<<<1, TD_SCAN2_THREADS, 0, stream>>>(W->d_bsum, nb);
         k_scan_pass3<<<nb, TD_SCAN_BLK, 0, stream>>>(W->d_off, n, W->d_bsum);
         k_cof_selscatter<<<blocks, threads, 0, stream>>>(n, W->d_flag, W->d_off,
                                                          W->d_sel, W->d_nsel);
@@ -2055,7 +2055,7 @@ static int cf_run_rounds_mixed(const mz<4> *d_n, uint64_t lim, uint32_t lpb, uin
     k_cof_part_flags3<<<blocks, threads, 0, g_cof_stream>>>(n, d_status, d_n, M->W3.d_flag,
                                                             M->d_counts + 1);
     k_scan_pass1_v4<<<nb4, TD_SCAN_BLK, 0, g_cof_stream>>>(M->W3.d_flag, n, M->W3.d_off, M->W3.d_bsum);
-    k_scan_pass2<<<1, 1024, 0, g_cof_stream>>>(M->W3.d_bsum, nb4);
+    k_scan_pass2<<<1, TD_SCAN2_THREADS, 0, g_cof_stream>>>(M->W3.d_bsum, nb4);
     k_scan_pass3_v4<<<nb4, TD_SCAN_BLK, 0, g_cof_stream>>>(M->W3.d_off, n, M->W3.d_bsum);
     k_cof_part_pack3<<<blocks, threads, 0, g_cof_stream>>>(n, d_status, d_n, M->W3.d_flag,
                                                            M->W3.d_off, M->d_c3, M->d_map3,
@@ -3453,7 +3453,7 @@ static int cofq_flush(cofq_t *Q, cofq_out_t *O, uint64_t lim0, uint32_t lpb0,
 
     k_rel_flags<<<blocks, threads, 0, g_cof_stream>>>(n, Q->d_st0, Q->d_st1, Q->d_flag);
     k_scan_pass1<<<nb, TD_SCAN_BLK, 0, g_cof_stream>>>(Q->d_flag, n, Q->d_off, Q->d_bsum);
-    k_scan_pass2<<<1, 1024, 0, g_cof_stream>>>(Q->d_bsum, nb);
+    k_scan_pass2<<<1, TD_SCAN2_THREADS, 0, g_cof_stream>>>(Q->d_bsum, nb);
     k_scan_pass3<<<nb, TD_SCAN_BLK, 0, g_cof_stream>>>(Q->d_off, n, Q->d_bsum);
     k_rel_gather<<<blocks, threads, 0, g_cof_stream>>>(n, Q->d_flag, Q->d_off, Q->rcap,
                                       Q->d_idx, Q->d_nrel);

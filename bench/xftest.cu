@@ -491,6 +491,126 @@ static void run_ss_phase()
     check("ss_phase_first Q32 (device == exact mod)", bad, n);
 }
 
+/* ---- k_scan_pass2: the exclusive scan of the block totals ---------------
+ *
+ * Rewritten to 256 threads (TD_SCAN2_THREADS) because a 1024-thread block
+ * cannot be placed on an SM that k_fill_s0_dyn has filled to row 64's
+ * co-residency budget, which stalled the whole trial-division chain behind
+ * this one block for up to 6.3 ms a slab. Seven call sites launch it -- three
+ * in cofac.cuh, three in pipeline.cuh, one in bench_kernels.cu -- and every
+ * one of them must pass exactly TD_SCAN2_THREADS: the kernel indexes
+ * s_warp[threadIdx.x >> 5] against TD_SCAN2_WARPS slots, so a stale 1024
+ * would write 24 words past the end. That is a silent out-of-bounds, not a
+ * crash, so the thread count is checked here as well as the arithmetic.
+ *
+ * The scan is in place and must stay bit-identical to the Hillis-Steele
+ * version it replaces for EVERY input, so the cases cover each boundary of
+ * the uint4 tail (nb % 4) and of the chunk (nb % TD_SCAN2_CHUNK), single and
+ * multiple chunks, and values that wrap 2^32 -- an exclusive prefix sum over
+ * uint32 has one answer mod 2^32 whatever order the partials are formed in,
+ * and a kernel that lost the `running` carry or clipped the tail would differ
+ * here even though it would still look like a scan. */
+static uint32_t sp2_val(int pattern, uint32_t i, uint64_t &rnd_state)
+{
+    switch (pattern) {
+    case 0: return 0u;                       /* all zero: carry must stay 0 */
+    case 1: return 1u;                       /* all one: exposes any lost lane */
+    case 2: return i + 1u;                   /* ramp */
+    case 3:                                  /* wraps 2^32 inside one chunk */
+        return 0x40000000u + (i & 3u);
+    default:                                 /* random, wraps everywhere */
+        rnd_state = rnd_state * 6364136223846793005ull + 1442695040888963407ull;
+        return (uint32_t)(rnd_state >> 32);
+    }
+}
+
+static void run_scan_pass2()
+{
+    static const uint32_t nbs[] = {
+        1u, 2u, 3u, 4u, 5u, 7u, 8u, 19u, 31u, 32u, 33u, 43u, 63u, 64u,
+        127u, 128u, 255u, 256u, 257u, 511u, 512u, 513u,
+        1021u, 1022u, 1023u, 1024u, 1025u, 1026u, 1027u,
+        2047u, 2048u, 2049u, 3071u, 3072u, 3073u,
+        4095u, 4096u, 4097u, 6144u, 8191u, 8192u, 8193u
+    };
+    const size_t   ncase = sizeof nbs / sizeof *nbs;
+    uint32_t nmax = 0u;                 /* from the table, never hardcoded: a */
+    for (size_t c = 0; c < ncase; c++)  /* new case must not overflow the      */
+        if (nbs[c] > nmax) nmax = nbs[c];   /* buffers or break the count below */
+    uint32_t *d = nullptr;
+    if (cudaMalloc(&d, (size_t)nmax * 4)) { cuda_ok("cudaMalloc (scan_pass2)"); return; }
+
+    std::vector<uint32_t> in(nmax), out(nmax), ref(nmax);
+    long bad = 0, n = 0, launched = 0;
+    for (int pattern = 0; pattern < 5; pattern++) {
+        uint64_t rnd_state = 0x9E3779B97F4A7C15ull ^ (uint64_t)pattern;
+        for (size_t c = 0; c < ncase; c++) {
+            const uint32_t nb = nbs[c];
+            for (uint32_t i = 0; i < nb; i++) in[i] = sp2_val(pattern, i, rnd_state);
+            uint32_t acc = 0u;
+            for (uint32_t i = 0; i < nb; i++) { ref[i] = acc; acc += in[i]; }
+
+            cudaMemcpy(d, in.data(), (size_t)nb * 4, cudaMemcpyHostToDevice);
+            k_scan_pass2<<<1, TD_SCAN2_THREADS>>>(d, nb);
+            cudaMemcpy(out.data(), d, (size_t)nb * 4, cudaMemcpyDeviceToHost);
+            launched++;
+            for (uint32_t i = 0; i < nb; i++) {
+                n++;
+                if (out[i] != ref[i]) {
+                    if (bad < 5)
+                        printf("    scan_pass2(pattern %d, nb=%u)[%u]: dev %u ref %u\n",
+                               pattern, nb, i, out[i], ref[i]);
+                    bad++;      /* ELEMENTS, the same unit as n: counting
+                                 * cases here would print "3 of 342050
+                                 * differ" for three wholly broken sizes and
+                                 * read like a one-in-100000 flake. */
+                }
+            }
+        }
+    }
+    cudaFree(d);
+    if (!cuda_ok("scan_pass2 kernel")) return;
+    check("k_scan_pass2 exclusive scan (device == host)", bad, n);
+
+    /* The launch contract, and the reason for it. Both must be able to fail:
+     * widen the kernel back to 1024 and the first fails; drop
+     * TD_SCAN2_CHUNK out of step with the thread count and the scan above
+     * fails on every nb past one chunk. */
+    check("k_scan_pass2 fits row 64's co-residency budget (<= 512 thr, the"
+          " free slots on a 1536-thread SM; less on sm_75)",
+          TD_SCAN2_THREADS > 512u ? 1 : 0, 1);
+    check("k_scan_pass2 chunk == 4 uint32 per thread",
+          TD_SCAN2_CHUNK == TD_SCAN2_THREADS * 4u ? 0 : 1, 1);
+    check("k_scan_pass2 cases all launched",
+          launched == (long)(5 * ncase) ? 0 : 1, 1);
+
+    /* The hazard the __launch_bounds__ exists for: a call site left at the old
+     * 1024 threads. Without the bound that launch SUCCEEDS and writes 24 words
+     * past s_warp[TD_SCAN2_WARPS]; with it the launch is rejected and the error
+     * is impossible to miss. Checked by actually attempting it -- the launch
+     * is refused before the kernel runs, so the context survives.
+     *
+     * The opposite error, a launch NARROWER than TD_SCAN2_THREADS, is caught
+     * by the kernel's own blockDim check, which __trap()s. That is deliberately
+     * NOT exercised here: __trap() destroys the CUDA context, so every check
+     * after it in this process would fail for the wrong reason. Verifying it
+     * needs a child process; the guard is cheap and unexercised. */
+    uint32_t *d2 = nullptr;
+    if (cudaMalloc(&d2, 4096u * 4)) { cuda_ok("cudaMalloc (scan_pass2 bound)"); return; }
+    cudaMemset(d2, 0, 4096u * 4);
+    (void)cudaGetLastError();
+    k_scan_pass2<<<1, 1024>>>(d2, 4096u);
+    const cudaError_t over = cudaGetLastError();
+    cudaDeviceSynchronize();
+    (void)cudaGetLastError();
+    cudaFree(d2);
+    if (over == cudaSuccess)
+        printf("    a 1024-thread launch was ACCEPTED: s_warp overrun is live\n");
+    else
+        printf("    a 1024-thread launch is rejected: %s\n", cudaGetErrorString(over));
+    check("k_scan_pass2 rejects an over-wide launch", over == cudaSuccess ? 1 : 0, 1);
+}
+
 int main()
 {
     printf("[xftest] the transform's fast path and its device primitives, device against host\n");
@@ -499,6 +619,7 @@ int main()
     run_batch8();
     run_compact_walk();
     run_ss_phase();
+    run_scan_pass2();
     printf("%d of %d checks failed\n", fails, checks);
     return (checks > 0 && fails == 0) ? 0 : 1;
 }

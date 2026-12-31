@@ -613,28 +613,114 @@ __global__ void k_scan_pass1(const uint32_t *__restrict in, uint32_t n,
     if (threadIdx.x == TD_SCAN_BLK - 1) bsum[blockIdx.x] = s[threadIdx.x];
 }
 
-/* One block scans the block totals in place. nb is at most a few thousand. */
-__global__ void k_scan_pass2(uint32_t *__restrict bsum, uint32_t nb)
+/* One block scans the block totals in place, TD_SCAN2_CHUNK at a time. nb is
+ * at most a few thousand.
+ *
+ * TD_SCAN2_THREADS is 256, not the 1024 this used to launch, and the thread
+ * count is load-bearing rather than a tuning choice. Row 64 confines
+ * k_fill_s0_dyn to 8 blocks x 128 threads per SM = 1024 threads/SM, precisely
+ * so that stream-0 trial division can co-execute. How much that leaves is
+ * ARCH-SPECIFIC and the usual "512 threads/SM stay free" is only true of
+ * 1536-slot SMs (sm_86, sm_89, sm_120): sm_80's 2048 slots leave 1024, and
+ * sm_75's 1024 slots leave NOTHING, so on sm_75 nothing co-resides with the
+ * fill whatever this kernel does. 256 fits wherever anything fits, which is
+ * the point -- a 1024-thread block exceeds the free budget on every one of
+ * those arches, so it could not enter ANY SM until the fill drained; and
+ * because it sits between k_scan_pass1_v4 and
+ * k_scan_pass3_v4, the whole TD chain queued behind this one block. Measured
+ * on the RTX 5070 (work/profile-20261230): 2.08 ms/q on snfs301 and 6.25 ms/q
+ * on AS276 I17, with single stalls up to 6.3 ms, while the 256-thread
+ * k_scan_pass1_v4 on either side of it started immediately. At 256 threads it
+ * fits inside the budget the fill leaves.
+ *
+ * The shape is k_scan_pass1_v4's: 256 threads x a uint4 each, warp-shuffle
+ * scanned, 4 barriers a chunk instead of 22. Output is bit-identical for
+ * every input -- the chunk size, the `running` carry and the exclusive
+ * convention are unchanged, and an exclusive prefix sum over uint32 has one
+ * answer mod 2^32 whatever order the partial sums are formed in. Callers must
+ * pass a 16-byte aligned bsum (every cudaMalloc buffer qualifies) and launch
+ * with exactly TD_SCAN2_THREADS threads. The __launch_bounds__ is not a
+ * register hint: it makes a wider launch FAIL with
+ * cudaErrorInvalidConfiguration instead of indexing s_warp[threadIdx.x >> 5]
+ * past its TD_SCAN2_WARPS slots, which is what a call site left at the old
+ * 1024 would do -- silently, into whatever follows in shared memory. It does
+ * NOT catch a launch that is too NARROW, which is just as wrong and just as
+ * silent: with fewer than TD_SCAN2_THREADS threads the missing warps never
+ * write their s_warp slot, and warp 0's reduction then sums uninitialised
+ * shared memory into every chunk base. The kernel therefore checks blockDim
+ * itself and traps. */
+#define TD_SCAN2_THREADS 256u
+#define TD_SCAN2_CHUNK   (TD_SCAN2_THREADS * 4u)
+#define TD_SCAN2_WARPS   (TD_SCAN2_THREADS / 32u)
+
+__global__ __launch_bounds__(TD_SCAN2_THREADS)
+void k_scan_pass2(uint32_t *__restrict bsum, uint32_t nb)
 {
-    __shared__ uint32_t s[1024];
+    /* Exactly TD_SCAN2_THREADS, no fewer: see the note above on narrow
+     * launches. Costs one predicated compare in a single-block kernel. */
+    if (blockDim.x != TD_SCAN2_THREADS) __trap();
+    __shared__ uint32_t s_warp[TD_SCAN2_WARPS];
+    __shared__ uint32_t chunk_tot;
     __shared__ uint32_t running;
-    if (threadIdx.x == 0) running = 0;
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    if (tid == 0u) running = 0u;
     __syncthreads();
-    for (uint32_t base = 0; base < nb; base += 1024) {
-        uint32_t i = base + threadIdx.x;
-        uint32_t v = (i < nb) ? bsum[i] : 0u;
-        s[threadIdx.x] = v;
-        __syncthreads();
-        for (uint32_t off = 1; off < 1024; off <<= 1) {
-            uint32_t t = (threadIdx.x >= off) ? s[threadIdx.x - off] : 0u;
-            __syncthreads();
-            s[threadIdx.x] += t;
-            __syncthreads();
+
+    for (uint32_t base = 0; base < nb; base += TD_SCAN2_CHUNK) {
+        const uint32_t qidx = (base >> 2) + tid;        /* uint4 index */
+        const uint32_t i0   = base + (tid << 2);
+        uint32_t v0 = 0u, v1 = 0u, v2 = 0u, v3 = 0u;
+        if (i0 + 4u <= nb) {
+            const uint4 q = reinterpret_cast<const uint4 *>(bsum)[qidx];
+            v0 = q.x; v1 = q.y; v2 = q.z; v3 = q.w;
+        } else {
+            if (i0 + 0u < nb) v0 = bsum[i0 + 0u];
+            if (i0 + 1u < nb) v1 = bsum[i0 + 1u];
+            if (i0 + 2u < nb) v2 = bsum[i0 + 2u];
+            if (i0 + 3u < nb) v3 = bsum[i0 + 3u];
         }
-        if (i < nb) bsum[i] = running + s[threadIdx.x] - v;         /* exclusive */
+        const uint32_t s0  = v0;
+        const uint32_t s1  = s0 + v1;
+        const uint32_t s2  = s1 + v2;
+        const uint32_t tot = s2 + v3;
+
+        uint32_t wscan = tot;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const uint32_t u = __shfl_up_sync(0xFFFFFFFFu, wscan, off);
+            if (lane >= (uint32_t)off) wscan += u;
+        }
+        if (lane == 31u) s_warp[warp] = wscan;
         __syncthreads();
-        if (threadIdx.x == 1023) running += s[1023];
+
+        if (warp == 0u) {
+            const uint32_t wv = (lane < TD_SCAN2_WARPS) ? s_warp[lane] : 0u;
+            uint32_t wi = wv;
+            #pragma unroll
+            for (int off = 1; off < (int)TD_SCAN2_WARPS; off <<= 1) {
+                const uint32_t u = __shfl_up_sync(0xFFFFFFFFu, wi, off);
+                if (lane >= (uint32_t)off) wi += u;
+            }
+            if (lane < TD_SCAN2_WARPS) s_warp[lane] = wi - wv;  /* exclusive */
+            if (lane == TD_SCAN2_WARPS - 1u) chunk_tot = wi;
+        }
         __syncthreads();
+
+        const uint32_t base_t = running + s_warp[warp] + (wscan - tot);
+        if (i0 + 4u <= nb) {
+            reinterpret_cast<uint4 *>(bsum)[qidx] =
+                make_uint4(base_t, base_t + s0, base_t + s1, base_t + s2);
+        } else {
+            if (i0 + 0u < nb) bsum[i0 + 0u] = base_t;
+            if (i0 + 1u < nb) bsum[i0 + 1u] = base_t + s0;
+            if (i0 + 2u < nb) bsum[i0 + 2u] = base_t + s1;
+            if (i0 + 3u < nb) bsum[i0 + 3u] = base_t + s2;
+        }
+        __syncthreads();                /* every thread has read running */
+        if (tid == 0u) running += chunk_tot;
+        __syncthreads();                /* running and s_warp reusable */
     }
 }
 
