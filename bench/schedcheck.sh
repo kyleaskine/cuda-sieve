@@ -62,6 +62,8 @@ TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 fail=0
 nchk=0
+nskip=0
+nrsskip=0
 nran=0
 nnew=0
 novf=0
@@ -86,12 +88,27 @@ novf=0
 #                the hook cannot act. NOT identity evidence -- these two rows
 #                are a determinism check plus the overflow-path coverage that
 #                nothing else provides.
+#
+# 9m5q4-i16-sq0 is NFS@Home cuda-queue WU id 38 (9^685-5^685 Aurifeuillian L,
+# Homogeneous_Cunningham, SNFS difficulty "261 (quartic)", 962M relations,
+# COMPLETED), pulled from queue_api.php and kept in oracle/ -- tracked, so this
+# row runs everywhere rather than SKIPPING for want of a local work/. See
+# oracle/README.md. It is here for four things no other row covers:
+#   - RATIONAL-DOMINANT: mfbr 96 / lpbr 34 against mfba 63 / lpba 32, so side 0
+#     -- the side the record scan walks -- is the hard one (norm - bound +104.7
+#     against side 1's -24.7), which is the regime finding 195's early-out is
+#     for. 50.2% of its regions are empty, second only to snfs301.
+#   - the only --sq-side 0 row: every other job sieves side 1, so until this
+#     one nothing exercised the side assignment the live SNFS jobs actually use.
+#   - a NON-MONIC rational poly (Y1 = -5^68); every other row has Y1 = 1.
+#   - degree 4; every other row is degree 5 or 6.
 JOBS='c135-i13|both|1024|--poly ../oracle/c135.job --fb1 ../work/c135/c135.roots1.m13 --logI 13 --region 13 --J 4096 --sq-side 1 --qrange 1500000: --nq 60
 c147-i14|new|64|--poly ../oracle/c147.job --fb1 ../oracle/c147.fb1 --logI 14 --region 14 --J 4096 --sq-side 1 --qrange 4000000: --nq 40
 c183-i15-j8192|new|64|--poly ../oracle/c183.poly --fb1 ../oracle/c183.fb1 --logI 15 --region 14 --J 8192 --sq-side 1 --qrange 120000000: --nq 6
 c183-i15-j16384|new|1024|--poly ../oracle/c183.poly --fb1 ../oracle/c183.fb1 --logI 15 --region 14 --J 16384 --sq-side 1 --qrange 120000000: --nq 6
 c194-i16|none|64|--poly ../oracle/c194.job --fb1 ../oracle/c194.roots1.m16 --logI 16 --region 14 --J 32768 --sq-side 1 --qrange 120000000: --nq 2
-snfs301-i16|none|64|--poly ../work/snfs301/snfs301.job --logI 16 --region 14 --J 32768 --sq-side 1 --qrange 60000000: --nq 2'
+snfs301-i16|none|64|--poly ../work/snfs301/snfs301.job --logI 16 --region 14 --J 32768 --sq-side 1 --qrange 60000000: --nq 2
+9m5q4-i16-sq0|none|64|--poly ../oracle/9m5_685L.job --logI 16 --region 14 --J 16384 --sq-side 0 --qrange 100000000: --nq 20'
 
 say() { printf '%-6s %-16s %s\n' "$1" "$2" "$3"; }
 ck()  { nchk=$((nchk + 1)); if [ "$1" = 0 ]; then say PASS "$2" "$3"; else say FAIL "$2" "$3"; fail=1; fi; }
@@ -124,13 +141,12 @@ for jrow in $JOBS; do
         continue
     fi
 
-    for arm in base new; do
-        if [ "$arm" = base ]; then
-            PIPE_TEST_RK_NB_MAX=$jcap
-            export PIPE_TEST_RK_NB_MAX
-        else
-            unset PIPE_TEST_RK_NB_MAX
-        fi
+    for arm in base new norsk; do
+        unset PIPE_TEST_RK_NB_MAX PIPE_TEST_NO_RSCAN_SKIP
+        case $arm in
+        base)  PIPE_TEST_RK_NB_MAX=$jcap;    export PIPE_TEST_RK_NB_MAX ;;
+        norsk) PIPE_TEST_NO_RSCAN_SKIP=1;    export PIPE_TEST_NO_RSCAN_SKIP ;;
+        esac
         # --sparse-apply explicitly, never the card default: it is on by
         # default only on sm_86/89/90/120, so on sm_75 or sm_80 the overflow
         # grid line this gate greps would simply be absent and check 3 would
@@ -144,9 +160,10 @@ for jrow in $JOBS; do
             tail -5 "$TMP/$jname.$arm.log" | sed 's/^/         /'
         fi
     done
-    unset PIPE_TEST_RK_NB_MAX
+    unset PIPE_TEST_RK_NB_MAX PIPE_TEST_NO_RSCAN_SKIP
 
-    if [ ! -s "$TMP/$jname.new.txt" ] || [ ! -s "$TMP/$jname.base.txt" ]; then
+    if [ ! -s "$TMP/$jname.new.txt" ] || [ ! -s "$TMP/$jname.base.txt" ] \
+       || [ ! -s "$TMP/$jname.norsk.txt" ]; then
         ck 1 "$jname" "an arm produced no relations at all"
         IFS='
 '
@@ -155,8 +172,9 @@ for jrow in $JOBS; do
     nran=$((nran + 1))
 
     # ---- 1. the only thing that must not change --------------------------
-    if cmp -s "$TMP/$jname.base.txt" "$TMP/$jname.new.txt"; then
-        ck 0 "$jname" "relations byte-identical ($(wc -l < "$TMP/$jname.new.txt" | tr -d ' ') lines)"
+    if cmp -s "$TMP/$jname.base.txt" "$TMP/$jname.new.txt" \
+       && cmp -s "$TMP/$jname.norsk.txt" "$TMP/$jname.new.txt"; then
+        ck 0 "$jname" "relations byte-identical across all 3 arms ($(wc -l < "$TMP/$jname.new.txt" | tr -d ' ') lines)"
     else
         ck 1 "$jname" "relations DIFFER"
     fi
@@ -188,17 +206,60 @@ for jrow in $JOBS; do
     *)  ck 1 "$jname" "unknown rank expectation '$jrank'" ;;
     esac
 
-    # ---- 3. the overflow kernel did real work, identically in both arms --
+    # ---- 3. the record scans' empty-region early-out (finding 195) -------
+    # The share must be PRESENT with the skip on and ABSENT with it off: a
+    # count alone would pass while the early-out sat enabled and never fired.
+    # --resieve-scan is granted per run from live cudaMemGetInfo
+    # (pipeline.cuh), so on a card with less free VRAM than this was written on
+    # it is refused and NO arm prints a share. That is the card, not the
+    # change: SKIP the job rather than fail it -- and rather than pass it,
+    # which is what a one-sided grant would otherwise do. Same hazard the
+    # --sparse-apply note above describes.
+    g_new=$(grep -c 'resieved from its own records' "$TMP/$jname.new.log" 2>/dev/null || true)
+    g_off=$(grep -c 'resieved from its own records' "$TMP/$jname.norsk.log" 2>/dev/null || true)
+    sk_new=$(sed -n 's/.*empty-region skip *\([0-9]*\) of \([0-9]*\) regions (\([0-9.]*\)%).*/\1 \2 \3/p' \
+             "$TMP/$jname.new.log" | tail -1)
+    # On digits: 'empty-region skip *[0-9]* of' also matches "skip off:",
+    # letting [0-9]* take nothing and " of" eat " of"f.
+    sk_off=$(grep -c 'empty-region skip  *[0-9][0-9]* of [0-9]' "$TMP/$jname.norsk.log" 2>/dev/null || true)
+    [ -n "$sk_off" ] || sk_off=0
+    sk_why=$(grep -c 'empty-region skip  *off: PIPE_TEST_NO_RSCAN_SKIP' "$TMP/$jname.norsk.log" 2>/dev/null || true)
+    [ -n "$sk_why" ] || sk_why=0
+    if [ "${g_new:-0}" = 0 ] || [ "${g_off:-0}" = 0 ]; then
+        nrsskip=$((nrsskip + 1))
+        printf 'SKIP   %-16s %s\n' "$jname" \
+            "--resieve-scan not granted in both arms on this card (new=${g_new:-0} norsk=${g_off:-0}); empty-region skip not exercised"
+    elif [ -z "$sk_new" ]; then
+        ck 1 "$jname" "empty-region skip: the scan ran but reported no share"
+    elif [ "$sk_off" != 0 ]; then
+        ck 1 "$jname" "empty-region skip: still fired with the skip OFF"
+    elif [ "$sk_why" = 0 ]; then
+        ck 1 "$jname" "empty-region skip: the OFF arm never reported the hook (so it may not have run with it)"
+    else
+        sk_n=${sk_new%% *}
+        if [ "$sk_n" -gt 0 ]; then
+            nskip=$((nskip + 1))
+            ck 0 "$jname" "empty-region skip FIRED: $(echo "$sk_new" | awk '{print $1" of "$2" regions ("$3"%)"}')"
+        else
+            ck 0 "$jname" "empty-region skip reported 0 of $(echo "$sk_new" | awk '{print $2}') regions (nothing empty here)"
+        fi
+    fi
+
+    # ---- 4. the overflow kernel did real work, identically in ALL arms ---
+    # norsk included: the record-scan early-out must not change what
+    # k_apply_ovf_dense does either.
     o_new=$(sed -n 's/.*dense fallback: \([0-9][0-9]*\) block.*/\1/p' \
             "$TMP/$jname.new.log" | tail -1)
     o_base=$(sed -n 's/.*dense fallback: \([0-9][0-9]*\) block.*/\1/p' \
              "$TMP/$jname.base.log" | tail -1)
-    if [ -n "$o_new" ] && [ -n "$o_base" ]; then
-        if [ "$o_new" != "$o_base" ]; then
-            ck 1 "$jname" "dense fallback blocks differ: new=$o_new base=$o_base"
+    o_norsk=$(sed -n 's/.*dense fallback: \([0-9][0-9]*\) block.*/\1/p' \
+              "$TMP/$jname.norsk.log" | tail -1)
+    if [ -n "$o_new" ] && [ -n "$o_base" ] && [ -n "$o_norsk" ]; then
+        if [ "$o_new" != "$o_base" ] || [ "$o_new" != "$o_norsk" ]; then
+            ck 1 "$jname" "dense fallback blocks differ: new=$o_new base=$o_base norsk=$o_norsk"
         elif [ "$o_new" -gt 0 ]; then
             novf=$((novf + 1))
-            ck 0 "$jname" "dense fallback ran for real: $o_new blocks, same in both arms"
+            ck 0 "$jname" "dense fallback ran for real: $o_new blocks, same in all three arms"
         fi
     fi
 
@@ -210,15 +271,25 @@ IFS=$OLDIFS
 # ---- the gate's own coverage, so it cannot pass vacuously ----------------
 echo
 ck $([ "$nran" -gt 0 ] && echo 0 || echo 1) "coverage" \
-   "$nran job(s) ran both arms"
+   "$nran job(s) ran all three arms"
 ck $([ "$nnew" -ge 3 ] && echo 0 || echo 1) "coverage" \
    "$nnew job(s) were REAL differentials: row 76 on in one arm, off in the other (the both/none rows compare a run against itself)"
+# Only demand a skip where the scan was actually granted: with no grant
+# anywhere this would fail for the card, which is the very confusion the
+# per-job SKIP above exists to avoid.
+if [ "$nrsskip" -ge "$nran" ]; then
+    printf 'SKIP   %-16s %s\n' "coverage" \
+        "--resieve-scan was granted on no job; the empty-region skip is untested on this card"
+else
+    ck $([ "$nskip" -gt 0 ] && echo 0 || echo 1) "coverage" \
+       "$nskip job(s) actually SKIPPED an empty region (a share of 0% everywhere would mean the early-out never fired)"
+fi
 ck $([ "$novf" -gt 0 ] && echo 0 || echo 1) "coverage" \
    "$novf job(s) exercised a NON-EMPTY k_apply_ovf_dense (needs snfs301)"
 
 echo
 if [ "$fail" = 0 ]; then
-    echo "schedcheck: all $nchk checks passed ($nran jobs, both arms byte-identical)"
+    echo "schedcheck: all $nchk checks passed ($nran jobs, all three arms byte-identical$([ "$nrsskip" -gt 0 ] && echo "; $nrsskip job(s) skipped: --resieve-scan not granted"))"
 else
     echo "schedcheck: FAILED ($nchk checks run)"
 fi

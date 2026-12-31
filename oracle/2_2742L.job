@@ -1,0 +1,27 @@
+# NFS@Home cuda queue WU id 67, pulled 2026-12-31 via queue_api.php
+# (action=get&queue=cuda&id=67). Name 2_2742L, project Cunningham, SNFS
+# difficulty "275 (octic)", COMPLETED: 2118835577 relations over q=1e8..6.7e8
+# at sievesize I=17 J=15, postprocessed by Greg Childers to p109*p132.
+# CRAZILY ALGEBRAIC-DOMINANT and DEGREE 8: mfba 101 / lpba 35 / alim 400M
+# against mfbr 64 / lpbr 33 / rlim 200M. Even poly, f = 4x^8-4x^6+2x^4-2x^2+1
+# at m = 2^114. lss: 0 -> algebraic special-q, so pass --sq-side 1.
+# Also the only logI 17 job in the tree (see profile item 4.1).
+n: 2750860600314148137361106602405621550479296835596453496266298233770132286961384680345705192603945121445329977462598580001985286180172664022747307082748424225467761154664046141971656017010733894492898471707518078003102152705815485458766309029
+skew: 0.9226
+# 2,2742L
+c8: 4
+c6: -4
+c4: 2
+c2: -2
+c0: 1
+Y1: 1
+Y0: -20769187434139310514121985316880384
+type: snfs
+# size: 274
+rlim: 200000000
+alim: 400000000
+lpbr: 33
+lpba: 35
+mfbr: 64
+mfba: 101
+lss: 0

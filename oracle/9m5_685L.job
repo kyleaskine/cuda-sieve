@@ -1,0 +1,28 @@
+# NFS@Home cuda queue WU id 38, pulled 2026-12-31 via queue_api.php
+# (action=get&queue=cuda&id=38). Name 9m5_685L, project Homogeneous_Cunningham,
+# SNFS difficulty "261 (quartic)", COMPLETED: 962203708 relations over
+# q=1e8..9e8 at sievesize I=16 J=14, postprocessed by Greg Childers to p121*p124.
+# A RATIONAL-DOMINANT QUARTIC: mfbr 96 / lpbr 34 against mfba 63 / lpba 32, and
+# the rational poly is NON-MONIC (Y1 = -5^68), unlike snfs301.
+# Sieve the dominant side: --sq-side 0.
+n: 20957748570776238326388432848343453356886222315633569297558520219480092802797349475000499012661250648018886007295751765199292565206822313721345091233847112657008875677971909256108933593455102147354111285995577106188307956539286160207158942240041
+# 9^685-5^685 Aurifeuillian L, difficulty: 261.46, skewness: 2.24
+# cost: 1.96939e+19, est. time: 9378.04 GHz days (not accurate yet!)
+# skew: 1.82116
+# cownoise optskew 3.97295   e=6.95888494e-16
+skew: 3.97295
+c4: 1
+c3: -1
+c2: 6
+c1: -6
+c0: 11
+Y1: -338813178901720135627329000271856784820556640625
+Y0: 232066203043628532226232161629462469269215238498908595729798842738
+type: snfs
+# size 261
+rlim: 268000000
+alim: 182000000
+lpbr: 34
+lpba: 32
+mfbr: 96
+mfba: 63

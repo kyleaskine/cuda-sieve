@@ -284,6 +284,77 @@ binaries before the fix wrote the relation (43551, 2) with the composite
 250,776,289 = 13,001 x 19,289 listed as one prime. The factor base comes from
 bench's in-process generator, so no roots file is needed.
 
+## 9m5_685L quartic SNFS job (added 2026-12-31)
+
+[`9m5_685L.job`](9m5_685L.job) is **NFS@Home cuda-queue work unit id 38**, pulled
+from `queue_api.php` (`action=get&queue=cuda&id=38`) on 2026-12-31. Tracked in
+git (1.6 KB); the factor base comes from bench's in-process generator, so no
+roots file is needed.
+
+| field | value |
+|---|---|
+| number | 9^685 - 5^685, Aurifeuillian L (Homogeneous_Cunningham) |
+| poly | `x^4 - x^3 + 6x^2 - 6x + 11`, skew 3.97295 (cownoise optskew) |
+| rational | `Y1 = -5^68`, `Y0 = 2.3207e65` -- **non-monic** |
+| bounds | rlim 268M / alim 182M, lpbr 34 / lpba 32, mfbr 96 / mfba 63 |
+| queue | difficulty recorded as "261 (quartic)", sievesize I=16 J=14 |
+| outcome | COMPLETED: 962,203,708 relations over q = 1e8..9e8, postprocessed by
+  Greg Childers to p121 x p124 |
+
+It is here because it differs from every other input in this directory on four
+axes at once, each of which was previously untested:
+
+- **Degree 4.** Everything else is degree 5 or 6.
+- **Non-monic rational side** (`Y1 = -5^68`). Everything else has `Y1 = 1`.
+- **Rational-dominant.** `mfbr 96 / lpbr 34` against `mfba 63 / lpba 32`, so
+  side 0 -- the side the record scan walks -- is the hard one: `log2(maxnorm) -
+  bound` is `+104.7` on side 0 against `-24.3` on side 1.
+- **Sieved on side 0.** Every other job in the gates passes `--sq-side 1`, so
+  until this one nothing exercised the side assignment live SNFS jobs use.
+
+`bench/schedcheck.sh` runs it as the rational-dominant case for
+[finding 195](../bench/RESULTS.md#finding-195): 50.2% of its regions hold no
+two-sided survivor, and sieved on its own dominant side it is the
+representative measurement for that finding (+1.21%, 6/6) -- snfs301 at
+`--sq-side 1` gave +2.39% for a configuration nobody runs, and only +0.31% on
+the side it was actually sieved on.
+
+## 2_2742L octic SNFS job (added 2026-12-31)
+
+[`2_2742L.job`](2_2742L.job) is **NFS@Home cuda-queue work unit id 67**, pulled
+from `queue_api.php` (`action=get&queue=cuda&id=67`) on 2026-12-31. Tracked in
+git (1.5 KB); the factor base comes from bench's in-process generator.
+
+| field | value |
+|---|---|
+| number | 2,2742L (Cunningham), 241 digits |
+| poly | `4x^8 - 4x^6 + 2x^4 - 2x^2 + 1`, EVEN, skew 0.9226 |
+| rational | `Y1 = 1`, `Y0 = -2^114` |
+| bounds | rlim 200M / **alim 400M**, lpbr 33 / **lpba 35**, mfbr 64 / **mfba 101** |
+| queue | difficulty recorded as "275 (octic)", sievesize **I=17** J=15, `lss: 0` |
+| outcome | COMPLETED: 2,118,835,577 relations over q = 1e8..6.7e8, postprocessed
+  by Greg Childers to p109 x p132 |
+
+Verified on load: `f(2^114) = 0 mod n`. Kept for three things:
+
+- **Degree 8.** The tree had 4, 5, 6 and 7; this is the first octic, and the
+  first poly with only even coefficients.
+- **Crazily ALGEBRAIC-dominant**, the mirror of [`9m5_685L.job`](9m5_685L.job):
+  `log2(maxnorm) - bound` is `+84.5` on side 1 against `+28.4` on side 0, with
+  twice the factor-base limit and 37 more mfb bits on the algebraic side.
+- **The only logI 17 job in the tree.** At its own geometry it reproduces both
+  losses of profile item 4.1 on a real queue job rather than a synthetic one:
+  `--sparse-apply: off (needs logI in 12..16 ...)` and `Q32 thread tier used
+  0 of 4 prepared q`. 8 slabs per q, 206.54 ms/q, 9.0 relations/q.
+
+It is deliberately **not** a `bench/schedcheck.sh` case for
+[finding 195](../bench/RESULTS.md#finding-195): it is the counter-example
+instead. 59.3% of its regions hold no two-sided survivor -- a share second only
+to snfs301 -- and yet there is nothing to win, because a HARD side 1 both
+empties the regions and starves the record scan that walks side 0. The scan is
+1.230 ms of a 206.54 ms wall, 0.6%, so the whole ceiling is 0.35%. That is
+finding 195's "share without volume" case, measured.
+
 ## Dated evidence folders
 
 Findings 105-131 kept their small evidence here, one folder per finding:

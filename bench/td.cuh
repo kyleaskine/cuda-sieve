@@ -1261,6 +1261,53 @@ __global__ void k_resieve_rows(const uint32_t *__restrict primes,
  * index. The fill counted them, and the host walks that slab instead, so the
  * scan stops there. *npair is the true total even past pcap, so the host can
  * grow the list. */
+/* ---- empty-region early-out for the record scans ----------------------- *
+ *
+ * Both record scans stream every record a region's bucket holds and test one
+ * bit of `two` per record, which on a job whose survivors are sparse is almost
+ * all load and almost no output: snfs301 averages 0.50 two-sided survivors per
+ * region, and k_record_scan_u2 profiles at 88.1% of DRAM peak, 591.56 GB/s
+ * (work/profile-20261230/ncu_snfs_rec_scan.txt), on the 99.2%-busy critical
+ * stream. A region with no two-sided survivor at all cannot produce a pair, so
+ * the whole stream is dead load.
+ *
+ * `d_sum` already answers that, for free. It carries ONE BIT PER TWO BITMAP
+ * WORDS -- per 64 positions -- and is an EXACT OR-reduction of the `two` bits
+ * this kernel tests, so an all-zero summary means every test below would miss:
+ * skipping is OUTPUT-IDENTICAL, not an approximation.
+ *
+ * PRECONDITION, and it is the whole safety argument: d_sum must already hold
+ * THIS slab's summary when the caller's stream reaches the kernel. That is
+ * true ONLY on the fused-prep path, where k_intersect_bitmap writes it
+ * (bench_kernels.cu, `d_sum[tile] = sw`) before `eb`, which the record scan's
+ * stream waits on. k_build_summary_g builds the same reduction on the
+ * non-fused path, but it runs in TD -- BEHIND this kernel -- so there d_sum is
+ * the PREVIOUS slab's, and a caller passing it would skip regions that do hold
+ * two-sided survivors and silently drop real pairs. A caller must pass NULL
+ * unless prep is fused for the slab being scanned.
+ *
+ * A region of 2^log_region positions is 2^(log_region - 11) WHOLE d_sum words
+ * (32 positions a bit, 32 bits a word, 2 words a bit = 2048 positions a word),
+ * so at the default --region 14 the test is 8 words -- 32 bytes, one L2 sector,
+ * and the summary is hot because the intersect has just written it. Below
+ * region 11 a region is less than one word and the caller passes NULL rather
+ * than mask sub-word, which is why the launch sites require log_region >= 11.
+ * nsumword is ceil(xmax/2048) exactly, so the last region's words exist. */
+__device__ __forceinline__
+bool td_region_has_two(const uint32_t *__restrict d_sum, uint32_t b,
+                       int log_region)
+{
+    const int      sh = log_region - 11;
+    const uint32_t nw = 1u << sh;
+    const uint32_t w0 = b << sh;
+    uint32_t any = 0u;
+    for (uint32_t i = threadIdx.x; i < nw; i += blockDim.x) any |= d_sum[w0 + i];
+    /* Block-wide OR and the barrier in one. Every thread of the block reaches
+     * it: d_sum is a kernel parameter, so the branch at the call site is
+     * block-uniform, and so is the return it guards. */
+    return __syncthreads_or(any != 0u) != 0;
+}
+
 __global__ void k_record_scan(const uint32_t *__restrict bucket,
                               const uint32_t *__restrict cursor, bklay_t lay,
                               const uint32_t *__restrict index, uint32_t icap,
@@ -1268,9 +1315,19 @@ __global__ void k_record_scan(const uint32_t *__restrict bucket,
                               const uint32_t *__restrict two,
                               const uint32_t *__restrict primes,
                               uint32_t *__restrict px, uint32_t *__restrict pp,
-                              uint32_t pcap, uint32_t *__restrict npair)
+                              uint32_t pcap, uint32_t *__restrict npair,
+                              const uint32_t *__restrict d_sum,
+                              uint32_t *__restrict nskip)
 {
     const uint32_t b = blockIdx.x;
+    /* Nothing two-sided here? Then no record in this bucket can hit.
+     * One atomic per SKIPPED region, from one thread of the block, so a
+     * gate can prove the early-out FIRED rather than merely being enabled:
+     * a self-gating feature that never ran must report 0, not pass. */
+    if (d_sum && !td_region_has_two(d_sum, b, log_region)) {
+        if (threadIdx.x == 0u && nskip) atomicAdd(nskip, 1u);
+        return;
+    }
     const uint32_t offmask = (1u << log_region) - 1u;
     const uint32_t lane = threadIdx.x & 31u;
     uint32_t cap;
@@ -1304,9 +1361,19 @@ __global__ void k_record_scan_u2(const uint2 *__restrict bkt_u2,
                                  const uint32_t *__restrict two,
                                  const uint32_t *__restrict primes,
                                  uint32_t *__restrict px, uint32_t *__restrict pp,
-                                 uint32_t pcap, uint32_t *__restrict npair)
+                                 uint32_t pcap, uint32_t *__restrict npair,
+                                 const uint32_t *__restrict d_sum,
+                                 uint32_t *__restrict nskip)
 {
     const uint32_t b = blockIdx.x;
+    /* Nothing two-sided here? Then no record in this bucket can hit.
+     * One atomic per SKIPPED region, from one thread of the block, so a
+     * gate can prove the early-out FIRED rather than merely being enabled:
+     * a self-gating feature that never ran must report 0, not pass. */
+    if (d_sum && !td_region_has_two(d_sum, b, log_region)) {
+        if (threadIdx.x == 0u && nskip) atomicAdd(nskip, 1u);
+        return;
+    }
     const uint32_t offmask = (1u << log_region) - 1u;
     const uint32_t lane = threadIdx.x & 31u;
     uint32_t cap;

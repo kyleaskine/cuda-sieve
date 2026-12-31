@@ -1390,6 +1390,25 @@ static uint32_t pipe_test_ovf_grid(void)
     return cached;
 }
 
+/* PIPE_TEST_NO_RSCAN_SKIP: pass NULL for the record scans' d_sum, so a gate can
+ * run the empty-region early-out against the full scan it replaces on one
+ * binary and compare the relations. Any non-empty value disables the skip.
+ * Resolved once; the environment cannot change mid-run. */
+static int pipe_test_no_rscan_skip(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        /* atol, and v > 0, for the reason the two hooks above give: a
+         * leftover or typo'd PIPE_TEST_NO_RSCAN_SKIP=0 reads as "skip not
+         * disabled" and must not disable it. Output is identical either
+         * way, so no gate or relation check would ever catch it -- only
+         * the 3.1% would go missing. */
+        const char *ev = getenv("PIPE_TEST_NO_RSCAN_SKIP");
+        cached = (ev && atol(ev) > 0) ? 1 : 0;
+    }
+    return cached;
+}
+
 /* PIPE_TEST_RK_NB_MAX: force row 76's rank-scan-ahead bound back to a smaller
  * value so a gate can run the preranked path against the path it replaces on
  * one binary. Unset (the only setting a run ever uses) means d_bsum's real
@@ -2117,7 +2136,16 @@ typedef struct {
         uint32_t isect;         /* the intersection's survivor count */
         uint32_t isect_row0;    /* and its dropped row-0 points; d_n[1],
                                  * copied with isect, so keep it next */
-        uint32_t rscan[2];      /* --resieve-scan: {pairs, index overflow} */
+        uint32_t rscan[3];      /* --resieve-scan: {pairs, regions skipped
+                                 * empty (finding 195), index overflow}.
+                                 * ORDERED so the two the scan owns are
+                                 * ADJACENT: it clears [0..1] in one memset on
+                                 * srs, and [2] -- the FILL's, cleared by
+                                 * cudaMemsetAsync(bk->index_ovf, ...) in
+                                 * pipe_side_sieve_issue, on the SIEVE stream
+                                 * -- is out of that range by construction.
+                                 * Keep it last; a clear that reaches it wipes
+                                 * a live index-overflow count. */
     } *h_rb;
     /* joint acceptance */
     uint32_t *d_aflag, *d_aoff, *d_absum, *d_sel, *d_nacc, *d_spec;
@@ -3761,6 +3789,11 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
     cudaEvent_t escan = NULL, escan0 = NULL;   /* the scan alone, bracketed */
     double acc_rscan = 0;
     unsigned long long n_rs_scan = 0, n_rs_idx = 0, n_rs_grow = 0;
+    /* finding 195: regions the record scans skipped as having no
+     * two-sided survivor, and the regions they were handed, so the
+     * report can state a SHARE -- an early-out that never fires must
+     * print 0%, not vanish. */
+    unsigned long long n_rs_skip = 0, n_rs_region = 0;
     /* --q-pipeline as GRANTED, not as requested: the stream the next q is
      * sieved on. Both sides share the bucket array's overflow counter, as in
      * the serial arm: side 1's count is copied to the host in stream order,
@@ -4617,7 +4650,9 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         rs_icap = cfg->resieve_scan_cap ? cfg->resieve_scan_cap : UINT32_MAX;
         rs_pcap = cfg->resieve_scan_pairs ? cfg->resieve_scan_pairs : PIPE_RS_PAIRS_INIT;
         size_t ineed = need;
-        const size_t pneed = (size_t)rs_pcap * 8 + 8;
+        /* ... + the 3-word rscan buffer below. Paired with the
+         * cudaMalloc: a word added there belongs here too. */
+        const size_t pneed = (size_t)rs_pcap * 8 + 12;
         /* both side-0 walk kernels have a uint2 form, so the kernel choice
          * (--fill-s0-dyn, or its device fallback) does not enter */
         const int can_s0_u2 = SLABBED && cfg->fill_u2 && rs_icap == UINT32_MAX &&
@@ -4651,7 +4686,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                 e = cudaMalloc(&d_ridx, ineed);
                 if (e == cudaSuccess) e = cudaMalloc(&rp_x, (size_t)rs_pcap * 4);
                 if (e == cudaSuccess) e = cudaMalloc(&rp_p, (size_t)rs_pcap * 4);
-                if (e == cudaSuccess) e = cudaMalloc(&d_rsc, 8);
+                if (e == cudaSuccess) e = cudaMalloc(&d_rsc, 12);
                 if (e == cudaSuccess) e = cudaEventCreate(&escan);
                 if (e == cudaSuccess) e = cudaEventCreate(&escan0);
                 if (e == cudaSuccess) break;
@@ -5077,7 +5112,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
     }
     /* --resieve-scan: side 0's fill writes the index; side 1's never does */
     if (rs_on) {
-        bk0.index = d_ridx; bk0.icap = rs_icap; bk0.index_ovf = d_rsc + 1;
+        bk0.index = d_ridx; bk0.icap = rs_icap; bk0.index_ovf = d_rsc + 2;
         bk0.u2 = rs_u2;
     }
     if (s0_dyn) {
@@ -6652,25 +6687,36 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                                         cudaMemcpyDeviceToHost, srs));
                 n_preranked++;
             }
+            /* The record scans' empty-region early-out (finding 195).
+             * d_sum is an exact OR-summary of the `two` bits they test and
+             * is already written -- by k_intersect_bitmap under fuse_prep,
+             * ahead of eb, which srs waits on -- so this is output-
+             * identical. NULL below --region 11, where a region is less
+             * than one summary word, and when prep is not fused on this
+             * path d_sum is not this q's. */
+            const uint32_t *const rs_sum =
+                (fuse_prep && cfg->log_region >= 11
+                 && !pipe_test_no_rscan_skip()) ? C.d_sum : NULL;
             if (rs_on) {
-                PIPE_CK(cudaMemsetAsync(d_rsc, 0, 4, srs));
+                /* [0..1] only, never 12: [2] is the fill's and is live. */
+                PIPE_CK(cudaMemsetAsync(d_rsc, 0, 8, srs));
                 PIPE_CK(cudaEventRecord(escan0, srs));
                 if (bk0.u2) {
                     k_record_scan_u2<<<xmax >> cfg->log_region, PIPE_SCAN_THREADS, 0, srs>>>(
                         (const uint2 *)d_ridx, bk0.cursor,
                         bklay_at(bk0.lay, SLABBED ? j_base : 0u), cfg->log_region,
                         d_two, S0.primes, rp_x, rp_p,
-                        rs_pcap, d_rsc);
+                        rs_pcap, d_rsc, rs_sum, d_rsc + 1);
                 } else {
                     k_record_scan<<<xmax >> cfg->log_region, PIPE_SCAN_THREADS, 0, srs>>>(
                         (const uint32_t *)bk0.bucket, bk0.cursor,
                         bklay_at(bk0.lay, SLABBED ? j_base : 0u), d_ridx,
                         bk0.icap, cfg->log_region,
                         d_two, S0.primes, rp_x, rp_p,
-                        rs_pcap, d_rsc);
+                        rs_pcap, d_rsc, rs_sum, d_rsc + 1);
                 }
                 PIPE_CK(cudaEventRecord(escan, srs));
-                PIPE_CK(cudaMemcpyAsync(C.h_rb->rscan, d_rsc, 8,
+                PIPE_CK(cudaMemcpyAsync(C.h_rb->rscan, d_rsc, 12,
                                         cudaMemcpyDeviceToHost, srs));
             }
             /* The count by an async copy queued after eb (so the intersect
@@ -6819,7 +6865,11 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
             if (rs_on) {
                 trs += time_kernel(escan0, escan);
                 const uint32_t np = C.h_rb->rscan[0];
-                if (C.h_rb->rscan[1]) {
+                if (rs_sum) {
+                    n_rs_skip   += C.h_rb->rscan[1];
+                    n_rs_region += (xmax >> cfg->log_region);
+                }
+                if (C.h_rb->rscan[2]) {
                     n_rs_idx++;
                 } else if (np > rs_pcap) {
                     const uint32_t ncap = np + np / 2 + 1024;
@@ -8077,6 +8127,25 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
             printf("  %-34s %llu slab(s); walked: %llu index full, %llu pair"
                    " list grown%s\n", "side 0 from its records", n_rs_scan,
                    n_rs_idx, n_rs_grow, rs_on ? "" : ", then off");
+        /* Printed whenever the scan was granted, never suppressed: "fired
+         * on 0 regions", "could not engage here" and "never ran" must read
+         * differently, or a regression against an earlier run looks like
+         * noise instead of a configuration that turned the skip off. */
+        if (rs_granted) {
+            if (n_rs_region)
+                printf("  %-34s %llu of %llu regions (%.1f%%) had no two-sided"
+                       " survivor\n", "  record scan: empty-region skip",
+                       n_rs_skip, n_rs_region,
+                       100.0 * (double)n_rs_skip / (double)n_rs_region);
+            else
+                printf("  %-34s off: %s\n", "  record scan: empty-region skip",
+                       !n_rs_scan              ? "the scan never ran"
+                       : cfg->log_region < 11  ? "--region < 11, a region is"
+                                                 " under one summary word"
+                       : pipe_test_no_rscan_skip() ? "PIPE_TEST_NO_RSCAN_SKIP"
+                                               : "prep not fused, so d_sum is"
+                                                 " not this slab's");
+        }
         /* Where --tiny-table was used: ss_tab_count keeps it off where the
          * tabled moduli carry too few hits (rational sides, x^7 + 2), so
          * the banner's "on" does not say it engaged. Counted over the q

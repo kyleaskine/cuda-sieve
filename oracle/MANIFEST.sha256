@@ -64,3 +64,5 @@ a50b860de9acc417068967650f5b9fac9ffb7b7ab10e72cb00883a393f10cd7a  c143.poly
 # The 23 oracle/*-202610DD/ folders (findings 105-131) and their 306 lines here
 # were dropped from the tree; commit cadcf3c holds them with this manifest's
 # lines for them. See oracle/README.md, "Dated evidence folders".
+82df3a99744a76978a4b860bb38a2f6716c403250bf7e9ca26d3959ab4401f20  9m5_685L.job
+0cf827db05f1b993f7b3da0283eaedc25f2d728b9d1fe60aa3d3e0a0b49fffb5  2_2742L.job
