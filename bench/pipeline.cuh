@@ -734,7 +734,9 @@ static int pipe_side_init(const fb_t *fb, const fb_t *fbs,
     if (cfg->sparse_apply) {
         const uint32_t max_rows = (xmax_alloc >> cfg->logI) ? (xmax_alloc >> cfg->logI) : 1u;
         SIDE_INIT_CK(cudaMalloc(&S->d_novf, 4));
-        SIDE_INIT_CK(cudaMalloc(&S->d_ovf_rows, (size_t)max_rows * 4));
+        /* One entry per CHUNK, not per row: at logI 17 a row is two. */
+        SIDE_INIT_CK(cudaMalloc(&S->d_ovf_rows,
+                     ((size_t)max_rows << SPARSE_APPLY_LOG_NHALF(cfg->logI)) * 4));
     }
     for (int k = 0; k < 5; k++) SIDE_INIT_CK(cudaEventCreate(&S->ev[k]));
     SIDE_INIT_CK(cudaEventCreateWithFlags(&S->ev[5], cudaEventDisableTiming));
@@ -1443,8 +1445,19 @@ static auto pipe_apply_ovf_kern(int tail)
 }
 
 template <bool SLABBED>
-static auto pipe_apply_sparse_kern(int nrows, int tail)
+static auto pipe_apply_sparse_kern(int nrows, int tail, int log_nhalf = 0)
 {
+    /* Only LOG_NHALF 0 and 1 are INSTANTIATED. Raising SPARSE_APPLY_LOGI_MAX
+     * past 17 makes SPARSE_APPLY_LOG_NHALF return 2+, which would fall through
+     * to the UNCHUNKED instance below and run wpr = 8192 against s_gate's fixed
+     * 2048 words -- out-of-bounds shared-memory writes and wrong relations with
+     * no compile or runtime error. Fail the build instead. */
+    static_assert(SPARSE_APPLY_LOGI_MAX - SPARSE_APPLY_LOGI_FULLROW <= 1,
+                  "add chunk cases to pipe_apply_sparse_kern before raising "
+                  "SPARSE_APPLY_LOGI_MAX");
+    if (log_nhalf == 1)   /* logI 17: 1-row only, half-row chunks */
+        return tail ? k_apply_sparse<1, 9728, SLABBED, true, 1>
+                    : k_apply_sparse<1, 9728, SLABBED, false, 1>;
     return (nrows == 2)
         ? (tail ? k_apply_sparse<2, 3328, SLABBED, true>
                 : k_apply_sparse<2, 3328, SLABBED, false>)
@@ -1772,7 +1785,16 @@ apply:
                                 cfg->logI >= SPARSE_APPLY_LOGI_MIN &&
                                 cfg->logI <= SPARSE_APPLY_LOGI_MAX &&
                                 log_region >= SPARSE_APPLY_REGION_MIN &&
-                                log_region <= cfg->logI &&
+                                /* A chunk is logI - LOG_NHALF wide, so a region
+                                 * must fit the CHUNK: at logI 17 --region 17
+                                 * would shift rpr by -1 in both Phase 3 and
+                                 * k_apply_ovf_dense, making it 0, adding no
+                                 * bucket logs at all and losing nearly every
+                                 * survivor silently. Today only k_apply_smem's
+                                 * size blocks that shape, which is not a stated
+                                 * invariant -- this is. */
+                                log_region <= cfg->logI
+                                    - SPARSE_APPLY_LOG_NHALF(cfg->logI) &&
                                 ((uint64_t)nregion << log_region) == xmax &&
                                 apply_scan_stores<PIPE_CELLBITS>(cfg->logI, log_region,
                                                                  (uint32_t)athr));
@@ -1781,6 +1803,10 @@ apply:
             if (cfg->sparse_apply_rows == 1) {
                 sp_mode = 1;
             } else if (cfg->sparse_apply_rows == 2) {
+                /* Above logI 16 only 1-row exists (see bench.h). bench_main
+                 * REFUSES that combination up front rather than letting it land
+                 * here, so this stays a plain even/odd choice and the banner
+                 * cannot claim 2 rows while 1 runs. */
                 sp_mode = ((rows & 1u) == 0u) ? 2 : 1;
             } else {
                 /* Auto per-slab selection from sp_auto_hist_choose (row 75):
@@ -1790,6 +1816,11 @@ apply:
                  * re-probing). Guard odd rows defensively for 2-row. */
                 sp_mode = (sp_auto_mode == 2 && (rows & 1u) != 0u) ? 1 : sp_auto_mode;
             }
+            /* No 2-row above logI 16: that instance needs 56544 B of static
+             * shared memory against ptxas's 49152 cap, so it does not exist.
+             * Chunked rows hold ~2x the survivors of a logI-16 row anyway, so
+             * the auto rule's s1_mean <= 750 would rarely pick it here. */
+            if (sp_mode == 2 && cfg->logI > SPARSE_APPLY_LOGI_FULLROW) sp_mode = 1;
         }
         S->last_sp_mode = (side == 0 && cfg->sparse_apply) ? sp_mode : -1;
         const uint32_t *const app_bkt = use_u2
@@ -1805,8 +1836,10 @@ apply:
         if (sp_mode) {
             const uint32_t nrows = (uint32_t)sp_mode;
             SLAB_CK(cudaMemsetAsync(S->d_novf, 0, 4, st));
-            auto *const sp_kern = pipe_apply_sparse_kern<SLABBED>(sp_mode, tail);
-            sp_kern<<<rows / nrows, 512, 0, st>>>(
+            const int sp_lnh = SPARSE_APPLY_LOG_NHALF(cfg->logI);
+            auto *const sp_kern = pipe_apply_sparse_kern<SLABBED>(sp_mode, tail,
+                                                                  sp_lnh);
+            sp_kern<<<(rows / nrows) << sp_lnh, 512, 0, st>>>(
                 app_bkt, bk->cursor, lay, cfg->logI, log_region,
                 S->N, S->CINIT, S->CINIT - S->BOUND,
                 S->d_nsurv,
@@ -1844,7 +1877,7 @@ apply:
                 S->sp, S->srt, S->sg, S->slp, S->smag, S->spk,
                 S->nsmall, S->nblk, S->nwrp, S->nsplit, S->nfold, S->ntab,
                 S->survbits, cfg->not_both_even, cfg->sieve_skip,
-                j_base, ngate, rec_shift);
+                j_base, ngate, rec_shift, sp_lnh);
         } else {
             const int use_interp = (side == 1 && ngate == NULL &&
                                     cfg->norm_mode == NORM_INTERP &&
@@ -4288,17 +4321,29 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
             }
             if (cfg->sparse_apply) {
                 int sp_nb = -1, sp_hi = 0;
-                for (int r = 1; r <= 2; r++)
+                /* Above logI 16 ONLY the 1-row chunked instance is in the
+                 * binary, so querying r == 2 would ask about the same kernel
+                 * twice, force sp_nb == sp_hi, and advertise the 2-row 31968 B
+                 * figure for an instance that does not exist -- which is the
+                 * number a tuning session reads to reason about occupancy. */
+                const int sp_rmax =
+                    SPARSE_APPLY_LOG_NHALF(cfg->logI) ? 1 : 2;
+                for (int r = 1; r <= sp_rmax; r++)
                     for (int t = 0; t < 2; t++) {
                         int n = 0;
                         PIPE_CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n,
-                            pipe_apply_sparse_kern<SLABBED>(r, t), 512, 0));
+                            pipe_apply_sparse_kern<SLABBED>(r, t,
+                                SPARSE_APPLY_LOG_NHALF(cfg->logI)), 512, 0));
                         if (sp_nb < 0 || n < sp_nb) sp_nb = n;
                         if (n > sp_hi) sp_hi = n;
                     }
                 printf("  sparse apply: %d block%s of 512 threads per SM"
-                       " (32160 / 31968 B static shared memory)",
-                       sp_nb, sp_nb == 1 ? "" : "s");
+                       " (%s B static shared memory%s)",
+                       sp_nb, sp_nb == 1 ? "" : "s",
+                       sp_rmax == 1 ? "32160" : "32160 / 31968",
+                       SPARSE_APPLY_LOG_NHALF(cfg->logI)
+                       ? "; rows split into half-row chunks, so logI 17 costs"
+                         " no more of it than logI 16" : "");
                 if (sp_nb < sp_hi)
                     printf(" -- the fewest of its instances; another runs %d", sp_hi);
                 printf("\n");
@@ -5045,8 +5090,10 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                " side 1's survivors\n");
     if (cfg->sparse_apply)
         printf("  --sparse-apply: side 0's apply compacts side 1's survivors"
-               " row-wide (%s%s)\n",
-               cfg->sparse_apply_rows == 1 ? "1 row/block"
+               " %s (%s%s)\n",
+               SPARSE_APPLY_LOG_NHALF(cfg->logI) ? "chunk-wide" : "row-wide",
+               SPARSE_APPLY_LOG_NHALF(cfg->logI) ? "1 chunk/block"
+               : cfg->sparse_apply_rows == 1 ? "1 row/block"
                : cfg->sparse_apply_rows == 2 ? "2 rows/block"
                : "auto 2-row/1-row/dense",
                cfg->sparse_apply_default ? "; this card's default" : "");
@@ -5056,7 +5103,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
             cfg->log_region < SPARSE_APPLY_REGION_MIN || cfg->log_region > cfg->logI ||
             athr != 512)
             printf("  --sparse-apply: off (needs logI in %d..%d, --region in"
-                   " %d..logI, and --apply-threads 512)\n",
+                   " %d..logI-chunk, and --apply-threads 512)\n",
                    SPARSE_APPLY_LOGI_MIN, SPARSE_APPLY_LOGI_MAX,
                    SPARSE_APPLY_REGION_MIN);
         else
@@ -6510,7 +6557,8 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
             }
             if (cfg->sparse_apply && cfg->sparse_apply_rows == 0)
                 sp_auto_hist_record_s0(&sp_hist, slab, S0.joined_sp_mode,
-                                       S0.joined_sp_ovf, J_here);
+                                       S0.joined_sp_ovf,
+                                       J_here << SPARSE_APPLY_LOG_NHALF(cfg->logI));
             ts1[1] += sf1; ts1[2] += sa1;
             ts0[1] += sf0; ts0[2] += sa0;
             /* --slab-fill-ahead: a skipped slab's, like its fill and apply,

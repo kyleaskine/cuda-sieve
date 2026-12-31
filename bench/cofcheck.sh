@@ -830,6 +830,48 @@ if [ -s $TMP/ov0.cand ] && [ -s $TMP/ov0.txt ] &&
 else
     printf 'FAIL   %-34s ovf blocks 1-row=%s 2-row=%s\n' "sparse-apply overflow fallback" "${ov1:-none}" "${ov2:-none}"; fail=1
 fi
+# logI 17 chunked apply (finding 196). NO other arm in this script runs above
+# logI 16, so without this one the chunk arithmetic -- the halved rpr in both
+# Phase 3 and k_apply_ovf_dense, and the (row << LOG_NHALF) | chunk queue id --
+# ships entirely untested while the suite reports green. Both arms assert the
+# run REACHED the chunked path ("1 chunk/block"), because a shape this script
+# silently refused would otherwise pass as "identical to dense".
+I17="--logI 17 --region 14"
+./bench --pipeline $NOCAL --cadofb $FB --poly $POLY $Q $I17 --J 512 \
+    --no-sparse-apply                    --candidates $TMP/h0.cand --relations $TMP/h0.txt > $TMP/h0.out 2>&1 || true
+./bench --pipeline $NOCAL --cadofb $FB --poly $POLY $Q $I17 --J 512 \
+    --sparse-apply --sparse-apply-rows 1 --candidates $TMP/h1.cand --relations $TMP/h1.txt > $TMP/h1.out 2>&1 || true
+hn=$(grep 'total relations' $TMP/h0.out | tail -1 | awk '{print $NF}') || true
+if [ -s $TMP/h0.cand ] && [ -s $TMP/h0.txt ] && [ -n "$hn" ] && [ "$hn" -gt 0 ] 2>/dev/null &&
+   grep -q '1 chunk/block' $TMP/h1.out &&
+   cmp -s $TMP/h0.cand $TMP/h1.cand && cmp -s $TMP/h0.txt $TMP/h1.txt; then
+    printf 'PASS   %-34s logI 17, %s relations, cand+rel identical\n' "logI-17 chunked identity" "$hn"
+else
+    printf 'FAIL   %-34s logI 17 rel=%s chunked=%s, cand %s, rel %s\n' "logI-17 chunked identity" "${hn:-none}" \
+        "$(grep -c '1 chunk/block' $TMP/h1.out 2>/dev/null || echo 0)" \
+        "$(cmp -s $TMP/h0.cand $TMP/h1.cand && echo same || echo DIFFER)" \
+        "$(cmp -s $TMP/h0.txt  $TMP/h1.txt  && echo same || echo DIFFER)"; fail=1
+fi
+# Same, with side 1's allowance raised so some CHUNKS overflow to
+# k_apply_ovf_dense and some do not: the chunk-id round trip only matters when
+# the queue is non-empty and partial. The grid is rows << 1 = 1024 at J 512.
+./bench --pipeline $NOCAL --cadofb $FB --poly $POLY $Q $I17 --J 512 --allowance 128 --allowance0 68.1 \
+    --no-sparse-apply                    --candidates $TMP/hv0.cand --relations $TMP/hv0.txt > $TMP/hv0.out 2>&1 || true
+./bench --pipeline $NOCAL --cadofb $FB --poly $POLY $Q $I17 --J 512 --allowance 128 --allowance0 68.1 \
+    --sparse-apply --sparse-apply-rows 1 --candidates $TMP/hv1.cand --relations $TMP/hv1.txt > $TMP/hv1.out 2>&1 || true
+hv=$(grep -- '--sparse-apply used' $TMP/hv1.out | sed -n 's/.*dense fallback: \([0-9]*\) block.*/\1/p') || true
+if [ -s $TMP/hv0.cand ] && [ -s $TMP/hv0.txt ] &&
+   grep -q '1 chunk/block' $TMP/hv1.out &&
+   [ -n "$hv" ] && [ "$hv" -gt 0 ] 2>/dev/null && [ "$hv" -lt 1024 ] 2>/dev/null &&
+   cmp -s $TMP/hv0.cand $TMP/hv1.cand && cmp -s $TMP/hv0.txt $TMP/hv1.txt; then
+    printf 'PASS   %-34s logI 17, %s/1024 chunks fell back, cand+rel identical\n' "logI-17 chunked overflow" "$hv"
+else
+    printf 'FAIL   %-34s logI 17 ovf chunks=%s (want 0<n<1024), chunked=%s, cand %s, rel %s\n' \
+        "logI-17 chunked overflow" "${hv:-none}" \
+        "$(grep -c '1 chunk/block' $TMP/hv1.out 2>/dev/null || echo 0)" \
+        "$(cmp -s $TMP/hv0.cand $TMP/hv1.cand && echo same || echo DIFFER)" \
+        "$(cmp -s $TMP/hv0.txt  $TMP/hv1.txt  && echo same || echo DIFFER)"; fail=1
+fi
 # Row 75: adaptive per-slab overflow selector in auto mode. At allowance 145
 # (~60% 1-row overflow <= 99%) auto stays in 1-row for all 3 q; at allowance
 # 160 (100% overflow > 99% on q=0) auto switches to dense on q=1..2, both

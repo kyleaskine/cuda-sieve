@@ -788,7 +788,7 @@ typedef struct {
      * sparse kernel over side 1's survivors (compacted norms, register
      * tiny-prime checks, s_gate-filtered small-sieve/bucket adds, and
      * out-of-line dense fallback for rows exceeding MAX_NS). Needs --norm-gate
-     * and a supported launch shape (logI in 12..16, region in 6..logI, 512
+     * and a supported launch shape (logI in 12..17, region in 6..logI, 512
      * apply threads): default on for sm_86 (Ampere), sm_89 (Ada), sm_90
      * (Hopper) and sm_120 (Blackwell, tuned_card_defaults), off elsewhere
      * until timed on Turing/A100; refused explicitly without --norm-gate or on an
@@ -801,7 +801,19 @@ typedef struct {
      * >= 20% side-1 density drop), 1 = force 1-row, 2 = force 2-row (1-row on
      * odd-row slabs). */
 #define SPARSE_APPLY_LOGI_MIN       12
-#define SPARSE_APPLY_LOGI_MAX       16
+#define SPARSE_APPLY_LOGI_MAX       17
+/* Above this, k_apply_sparse splits each row into 1 << (logI - this) CHUNKS
+ * (finding 196), because its columns, its s_sum aliasing and its tiny-prime
+ * divide are all 16-bit: a chunk is at most 65536 positions. 2-row blocks stop
+ * here for TWO reasons, and the second is the binding one: an UNCHUNKED NROWS 2
+ * at logI 17 would need 56544 B of static shared memory, which ptxas caps at
+ * 49152 -- but a CHUNKED NROWS 2 fits in 31968 B and is still wrong, because
+ * chunking splits a row within the block and Phase 0's (w >= wpr) would then
+ * pick the same row's other chunk instead of the next row. k_apply_sparse
+ * carries a static_assert for that; do not relax it on the smem figure alone. */
+#define SPARSE_APPLY_LOGI_FULLROW   16
+#define SPARSE_APPLY_LOG_NHALF(logI) \
+    ((logI) > SPARSE_APPLY_LOGI_FULLROW ? (logI) - SPARSE_APPLY_LOGI_FULLROW : 0)
 #define SPARSE_APPLY_REGION_MIN      6   /* matches apply_scan_stores<16> */
 #define SPARSE_APPLY_AUTO_2ROW    750.0
 #define SPARSE_APPLY_AUTO_OVF      0.99
@@ -1570,15 +1582,20 @@ static inline void sp_auto_hist_record_s1(sp_auto_hist_t *h, uint32_t sl,
     h->s1_mean[idx] = (double)nsurv / (double)rows;
 }
 
+/* nblocks is the number of sparse BLOCKS launched, which above logI 16 is
+ * rows << SPARSE_APPLY_LOG_NHALF -- ovf_blocks counts overflowing CHUNKS, so a
+ * row-count denominator would inflate the fraction by that factor and flip the
+ * auto rule to dense at a true fraction of ~0.5 against its 0.99 threshold.
+ * That loses the gain silently: relations stay correct, the run just slows. */
 static inline void sp_auto_hist_record_s0(sp_auto_hist_t *h, uint32_t sl,
                                           int mode, uint32_t ovf_blocks,
-                                          uint32_t rows)
+                                          uint32_t nblocks)
 {
     uint32_t idx;
-    if (!rows || mode < 0) return;
+    if (!nblocks || mode < 0) return;
     idx = sl < SPARSE_APPLY_HIST_SLABS ? sl : SPARSE_APPLY_HIST_SLABS - 1u;
     if (mode == 1) {
-        const double ovf_frac = (double)ovf_blocks / (double)rows;
+        const double ovf_frac = (double)ovf_blocks / (double)nblocks;
         if (ovf_frac > SPARSE_APPLY_AUTO_OVF) {
             h->prefer_dense[idx] = 1u;
             h->dense_s1_mean[idx] = h->s1_mean[idx] > 0.0 ? h->s1_mean[idx] : 0.0;

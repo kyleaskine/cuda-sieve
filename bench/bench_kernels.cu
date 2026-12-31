@@ -2067,11 +2067,14 @@ __device__ __forceinline__ void apply_region_dense(
      * multi-launch scheme writes disjoint sets of regions (words):
      *   - `k_apply` launches `<<<nregion, athr>>>` with `b = blockIdx.x`,
      *     covering the whole slab in one launch with private per-region words.
-     *   - `k_apply_sparse` + `k_apply_ovf_dense` partition the slab by whole
-     *     rows: non-overflowing blocks in `k_apply_sparse` overwrite their own
-     *     rows' words and overflowing blocks leave theirs untouched, after
+     *   - `k_apply_sparse` + `k_apply_ovf_dense` partition the slab by CHUNK
+     *     (1 << LOG_NHALF per row, so a whole row only at logI <= 16):
+     *     non-overflowing blocks in `k_apply_sparse` overwrite their own
+     *     chunk's words and overflowing blocks leave theirs untouched, after
      *     which `k_apply_ovf_dense` grid-strides over only the disjoint
-     *     regions belonging to those overflowing rows.
+     *     regions belonging to those overflowing chunks. Chunks are a whole
+     *     number of words apart, so the overwrite-not-OR invariant below holds
+     *     per chunk exactly as it did per row.
      * A caller that assigns the same region twice or accumulates two slabs into
      * one bitmap would get a bitmap where only the last-written words are
      * correct, and only when log_region >= 5, so it would pass --region 4 and
@@ -2205,7 +2208,7 @@ void k_apply(const uint32_t *__restrict buckets,
         rec_shift);
 }
 
-/* ---- --sparse-apply (row 53): row-wide sparse side-0 apply + fallback --- *
+/* ---- --sparse-apply (row 53): chunk-wide sparse side-0 apply + fallback -- *
  *
  * Under --norm-gate, side 1's survivors are known before side 0's apply runs
  * (0.24-0.56% of positions on GNFS, 1.8-3.0% on SNFS deg-6). Dense k_apply
@@ -2218,9 +2221,12 @@ void k_apply(const uint32_t *__restrict buckets,
  * static shared memory (3 blocks/SM on 100 KB SMEM, 40 regs):
  *   NROWS=1, MAX_NS=9728 -> 32,160 B smem (SNFS deg-6: ~0.1% row fallback)
  *   NROWS=2, MAX_NS=3328 -> 31,968 B smem (GNFS & logI<=15: ~0.0% fallback)
- * Any block whose survivor count exceeds MAX_NS appends its row base to
- * d_ovf_rows and returns; k_apply_ovf_dense runs apply_region_dense on only
- * those regions (zero host sync; exits immediately when *d_novf == 0). */
+ * Any block whose survivor count exceeds MAX_NS appends its CHUNK id --
+ * (row_base << LOG_NHALF) | chunk, which is the row base itself at logI <= 16 --
+ * to d_ovf_rows and returns; k_apply_ovf_dense runs apply_region_dense on only
+ * that chunk's regions (zero host sync; exits immediately when *d_novf == 0).
+ * It must NOT cover the whole row above logI 16: the row's other chunk may have
+ * succeeded, and redoing it would double-count into nsurv. */
 
 template <bool SLABBED, bool SSTAIL>
 __global__ __launch_bounds__(512, 3)
@@ -2241,17 +2247,28 @@ void k_apply_ovf_dense(const uint32_t *__restrict d_novf,
                        uint32_t *__restrict survbits, int not_both_even,
                        int sieve_skip, uint32_t j_base,
                        const uint32_t *__restrict ngate,
-                       int rec_shift = 0)
+                       int rec_shift = 0, int log_nhalf = 0)
 {
     const uint32_t novf = *d_novf;
     if (!novf) return;
     extern __shared__ uint32_t sm[];
-    const uint32_t rpr = 1u << (logI - log_region);
+    /* log_nhalf must match the k_apply_sparse launch that filled d_ovf_rows:
+     * its entries name CHUNKS, of which a row has 1 << log_nhalf. b is still
+     * the ABSOLUTE region index, so apply_region_dense below keeps the real
+     * logI and derives the true (i, j) from it. */
+    /* ONE shift, used for both the per-chunk region COUNT and the chunk's
+     * region BASE. They were two copies of the same expression; desynchronising
+     * them makes each overflowing chunk cover regions it does not own and walk
+     * b past the slab's last region, which output identity CANNOT see -- the
+     * extra regions are ones a non-overflowing chunk already wrote identically.
+     * Keep it one variable so that class of bug cannot be written. */
+    const uint32_t rshift = (uint32_t)(logI - log_region - log_nhalf);
+    const uint32_t rpr = 1u << rshift;
     const uint32_t regs_per_blk = nrows_per_blk * rpr;
     const uint32_t total = novf * regs_per_blk;
     for (uint32_t idx = blockIdx.x; idx < total; idx += gridDim.x) {
         const uint32_t r0 = d_ovf_rows[idx / regs_per_blk];
-        const uint32_t b  = (r0 << (logI - log_region)) + (idx % regs_per_blk);
+        const uint32_t b  = (r0 << rshift) + (idx % regs_per_blk);
         apply_region_dense<16, 1, NORM_HORNER, SLABBED, SSTAIL, true>(
             sm, b, buckets, cnt, lay, logI, log_region,
             N, CINIT, THRESH, tconst, nullptr, nsurv, nullptr, 0xFFFFFFFFu,
@@ -2332,9 +2349,25 @@ static_assert(SPARSE_WRP_SHIFT >= 1 && SPARSE_WRP_SHIFT <= 16,
 #define PIPE_TEST_SPARSE_MAX_NS 0
 #endif
 
-/* Caller contract: blockDim.x == 512, logI in [12, 16], log_region <= logI,
- * and gridDim.x * NROWS == rows (so rows must be even for NROWS == 2). */
-template <int NROWS, int MAX_NS, bool SLABBED, bool SSTAIL>
+/* Caller contract: blockDim.x == 512, log_region <= logI, and
+ * gridDim.x * NROWS == rows << LOG_NHALF (so rows must be even for NROWS == 2).
+ *
+ * LOG_NHALF (row 87, finding 196) splits each row into 1 << LOG_NHALF CHUNKS,
+ * which is what lets logI 17 use this kernel at all. EVERY 16-bit quantity
+ * here is a column WITHIN A CHUNK, and three of them are load-bearing:
+ * s_buf.pos stores the column as uint16_t; s_sum aliases that same buffer in
+ * 16-bit lanes; and the tiny-prime divide is exact only `For col < 65536`
+ * (see ss_setup's note below). A chunk is 1 << (logI - LOG_NHALF) positions,
+ * so at logI 17 with LOG_NHALF 1 a chunk is 65536 -- BIT FOR BIT the geometry
+ * a row has at logI 16: 2048 gate words, 16-bit columns, and rpr >> 1 bucket
+ * regions. Nothing widens; the proven shape simply runs twice per row.
+ *
+ * Widening s_gate/s_rank to 4096 words instead is NOT a fix: it costs 44448 B
+ * of smem (2 blocks/SM against 3, measured on sm_120's 100 KB) AND it silently
+ * truncates every column past 65535, so it compiles and produces wrong
+ * relations. LOG_NHALF keeps smem, occupancy and every 16-bit field exactly
+ * as they are at logI 16. */
+template <int NROWS, int MAX_NS, bool SLABBED, bool SSTAIL, int LOG_NHALF = 0>
 __global__ __launch_bounds__(512, 3)
 void k_apply_sparse(const uint32_t *__restrict buckets,
                     const uint32_t *__restrict cnt, bklay_t lay,
@@ -2354,6 +2387,14 @@ void k_apply_sparse(const uint32_t *__restrict buckets,
                     uint32_t *__restrict d_ovf_rows,
                     int rec_shift = 0)
 {
+    /* Chunking splits a row WITHIN a block, so it cannot coexist with NROWS 2:
+     * Phase 0 derives its row from (w >= wpr), which under chunking selects
+     * the SAME row's other chunk, not the next row, and s_gate/survbits/w_off
+     * would all alias row r_base. A chunked 2-row block does fit in shared
+     * memory (31968 B), so only this assert stands between that and silently
+     * wrong survivors on every odd row. */
+    static_assert(LOG_NHALF == 0 || NROWS == 1,
+                  "chunked k_apply_sparse is 1-row only");
     __shared__ uint32_t s_gate[NROWS * 2048];
     __shared__ uint16_t s_rank[NROWS * 2048];
     __shared__ union {
@@ -2369,13 +2410,20 @@ void k_apply_sparse(const uint32_t *__restrict buckets,
 
     const uint32_t tid = threadIdx.x, nth = 512u;
     const uint32_t lane = tid & 31u, warp = tid >> 5;
-    const uint32_t I = 1u << logI;
     const int32_t  Ihalf = (int32_t)(1u << (logI - 1));
-    const uint32_t wpr = 1u << (logI - 5);          /* words per row (2048 at I16) */
+    /* Chunk geometry: identical to a logI-16 row when LOG_NHALF makes it so. */
+    const uint32_t I = 1u << (logI - LOG_NHALF);    /* chunk width in positions */
+    const uint32_t wpr = 1u << (logI - LOG_NHALF - 5); /* chunk words (2048 at I16) */
+    const uint32_t rowwpr = 1u << (logI - 5);      /* words in a WHOLE row */
     const uint32_t nw = (uint32_t)NROWS * wpr;
-    const uint32_t r_base = blockIdx.x * (uint32_t)NROWS;
+    const uint32_t chunk = (LOG_NHALF == 0)
+                        ? 0u : (blockIdx.x & ((1u << LOG_NHALF) - 1u));
+    const uint32_t r_base = (blockIdx.x >> LOG_NHALF) * (uint32_t)NROWS;
     const uint32_t j0 = (SLABBED ? j_base : 0u) + r_base;
-    const uint32_t wbase = r_base * wpr;
+    const uint32_t wbase = r_base * rowwpr + chunk * wpr;
+    /* The chunk's leftmost i. Every norm and small-sieve start is taken from
+     * this, so a chunk needs no other notion of where it sits in the row. */
+    const int32_t  i_off = -Ihalf + (int32_t)(chunk << (logI - LOG_NHALF));
     const int drop_both_even = not_both_even || sieve_skip;
     const uint32_t kshift = SS_KSHIFT(logI);
     const uint32_t ntiny_lim = (nblk < 32u) ? nblk : 32u;
@@ -2437,7 +2485,12 @@ void k_apply_sparse(const uint32_t *__restrict buckets,
     if (ns_tot > ovf_lim) {
         if (tid == 0u) {
             const uint32_t slot = atomicAdd(d_novf, 1u);
-            d_ovf_rows[slot] = r_base;
+            /* The CHUNK id: (row << LOG_NHALF) | chunk. k_apply_ovf_dense
+             * shifts it by (logI - log_region - log_nhalf), so one chunk's
+             * regions are covered -- not the whole row, which would redo the
+             * sibling chunk's work and DOUBLE-COUNT it into nsurv. Identical
+             * to r_base when LOG_NHALF is 0. */
+            d_ovf_rows[slot] = (r_base << LOG_NHALF) | chunk;
         }
         return;
     }
@@ -2510,7 +2563,7 @@ void k_apply_sparse(const uint32_t *__restrict buckets,
         const int evenrow_r = sieve_skip && !(jr & 1u);
         uint32_t c0 = 0u, mm = 0u, lp = 0u;
         if (nsmall && lane < ntiny_lim) {
-            c0 = ss_setup(lane, spk, jr, -Ihalf, kshift, evenrow_r, &mm);
+            c0 = ss_setup(lane, spk, jr, i_off, kshift, evenrow_r, &mm);
             if (mm) lp = slp[lane];
         }
         uint32_t badd = (mm == 1u) ? lp : 0u;
@@ -2541,7 +2594,7 @@ void k_apply_sparse(const uint32_t *__restrict buckets,
         for (uint32_t idx = tid; idx < ns_tot; idx += nth) {
             const uint32_t col = s_buf.pos[idx];
             const uint32_t rr  = (NROWS == 2 && idx >= ns0) ? 1u : 0u;
-            const uint32_t t   = sparse_norm_eval<DEG>(N, (int32_t)col - Ihalf,
+            const uint32_t t   = sparse_norm_eval<DEG>(N, (int32_t)col + i_off,
                                                        j0 + rr, CINIT);
             uint32_t val = (CINIT - t) + s_base_add[rr];
             const uint32_t nt = s_ntiny[rr];
@@ -2586,7 +2639,7 @@ void k_apply_sparse(const uint32_t *__restrict buckets,
                     uint32_t pk = 0u, lp = 0u;
                     if (e < nwrp_sp) {
                         uint32_t mm;
-                        const uint32_t c0 = ss_setup(e, spk, jr, -Ihalf,
+                        const uint32_t c0 = ss_setup(e, spk, jr, i_off,
                                                      kshift, evenrow_r, &mm);
                         if (mm) { pk = c0 | (mm << 16); lp = slp[e]; }
                     }
@@ -2628,8 +2681,8 @@ void k_apply_sparse(const uint32_t *__restrict buckets,
             uint32_t c0_0 = 0u, mm_0 = 0u, c0_1 = 0u, mm_1 = 0u;
             if (g == 1u) {
                 uint32_t raw = (SSTAIL && e >= nsplit)
-                    ? ss_first<true>(m, rt, j0, -Ihalf, mg, kshift)
-                    : ss_first<false>(m, rt, j0, -Ihalf, mg, kshift);
+                    ? ss_first<true>(m, rt, j0, i_off, mg, kshift)
+                    : ss_first<false>(m, rt, j0, i_off, mg, kshift);
                 c0_0 = raw; mm_0 = m;
                 if (sieve_skip && !(j0 & 1u)) {
                     if (m & 1u) { if (!(c0_0 & 1u)) c0_0 += m; mm_0 = 2u * m; }
@@ -2646,8 +2699,8 @@ void k_apply_sparse(const uint32_t *__restrict buckets,
             } else {
                 if ((j0 % g) == 0u) {
                     c0_0 = (SSTAIL && e >= nsplit)
-                        ? ss_first<true>(m, rt, j0 / g, -Ihalf, mg, kshift)
-                        : ss_first<false>(m, rt, j0 / g, -Ihalf, mg, kshift);
+                        ? ss_first<true>(m, rt, j0 / g, i_off, mg, kshift)
+                        : ss_first<false>(m, rt, j0 / g, i_off, mg, kshift);
                     mm_0 = m;
                     if (sieve_skip && !(j0 & 1u)) {
                         if (m & 1u) { if (!(c0_0 & 1u)) c0_0 += m; mm_0 = 2u * m; }
@@ -2658,8 +2711,8 @@ void k_apply_sparse(const uint32_t *__restrict buckets,
                     const uint32_t j1 = j0 + 1u;
                     if ((j1 % g) == 0u) {
                         c0_1 = (SSTAIL && e >= nsplit)
-                            ? ss_first<true>(m, rt, j1 / g, -Ihalf, mg, kshift)
-                            : ss_first<false>(m, rt, j1 / g, -Ihalf, mg, kshift);
+                            ? ss_first<true>(m, rt, j1 / g, i_off, mg, kshift)
+                            : ss_first<false>(m, rt, j1 / g, i_off, mg, kshift);
                         mm_1 = m;
                         if (sieve_skip && !(j1 & 1u)) {
                             if (m & 1u) { if (!(c0_1 & 1u)) c0_1 += m; mm_1 = 2u * m; }
@@ -2684,10 +2737,16 @@ void k_apply_sparse(const uint32_t *__restrict buckets,
     /* ---- Phase 3: bucket records across all NROWS * RPR regions ---- */
     {
         const uint32_t ncell = 1u << log_region;
-        const uint32_t rpr = 1u << (logI - log_region);
+        /* The CHUNK's regions, not the row's: with LOG_NHALF 1 a chunk owns
+         * half of them, and q scales col_base, so the row's count would walk
+         * col_base past the chunk's 65536 columns and off s_gate. */
+        const uint32_t rpr = 1u << (logI - LOG_NHALF - log_region);
         #pragma unroll
         for (uint32_t rr = 0; rr < (uint32_t)NROWS; rr++) {
-            const uint32_t b_start = (r_base + rr) << (logI - log_region);
+            /* ... plus this chunk's share of the row's regions. At logI 17,
+             * LOG_NHALF 1, --region 14 that is 4 regions, as a logI-16 row has. */
+            const uint32_t b_start = ((r_base + rr) << (logI - log_region))
+                                   + (chunk << (logI - LOG_NHALF - log_region));
             const uint32_t w_off = rr * wpr;
             for (uint32_t q = 0; q < rpr; q++) {
                 const uint32_t b = b_start + q;

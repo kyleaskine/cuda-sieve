@@ -401,7 +401,7 @@ static void usage(void)
 "                   [on with the gate, else off; refused without it]\n"
 "  --sparse-apply / --no-sparse-apply  --pipeline only; side 0's apply runs\n"
 "                   a row-wide sparse kernel over side 1's survivors. Needs\n"
-"                   --norm-gate, logI in 12..16, --region in 6..logI and\n"
+"                   --norm-gate, logI in 12..17, --region in 6..logI and\n"
 "                   --apply-threads 512. Output-identical  [on with\n"
 "                   --norm-gate on sm_86 (Ampere), sm_89 (Ada), sm_90 (Hopper)\n"
 "                   and sm_120 (Blackwell), where it was timed; off elsewhere\n"
@@ -4705,7 +4705,7 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
         /* --sparse-apply's default (findings 164, 187): on only on the
          * architectures where it was timed, sm_86, sm_89, sm_90 and sm_120
          * (tuned_card_defaults), wherever --norm-gate is on and the launch
-         * shape fits (logI in 12..16, region in 6..logI, 512 apply threads);
+         * shape fits (logI in 12..17, region in 6..logI, 512 apply threads);
          * off elsewhere until timed on Turing/A100. An explicit --sparse-apply on an unsupported
          * shape is refused rather than silently running dense while the banner
          * and run log say sparse-apply=1. */
@@ -4714,8 +4714,23 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
             const int sp_shape_ok = (cfg.logI >= SPARSE_APPLY_LOGI_MIN &&
                                      cfg.logI <= SPARSE_APPLY_LOGI_MAX &&
                                      cfg.log_region >= SPARSE_APPLY_REGION_MIN &&
-                                     cfg.log_region <= cfg.logI &&
+                                     /* region fits the CHUNK above logI 16 */
+                                     cfg.log_region <= cfg.logI
+                                         - SPARSE_APPLY_LOG_NHALF(cfg.logI) &&
                                      athr == 512);
+            /* Above logI 16 k_apply_sparse is 1-row only (chunking splits a row
+             * within the block). Refuse an explicit 2-row there instead of
+             * downgrading it to 1-row behind a banner that says "2 rows/block",
+             * which is the same silent-mismatch this block exists to prevent. */
+            if (cfg.pipeline && cfg.sparse_apply_rows == 2 &&
+                cfg.logI > SPARSE_APPLY_LOGI_FULLROW) {
+                fprintf(stderr, "--sparse-apply-rows 2 needs logI <= %d"
+                        " (got logI=%d); above that each row is split into"
+                        " %d chunks and only 1-row blocks exist\n",
+                        SPARSE_APPLY_LOGI_FULLROW, cfg.logI,
+                        1 << SPARSE_APPLY_LOG_NHALF(cfg.logI));
+                return 1;
+            }
             if (cfg.sparse_apply < 0) {
                 cfg.sparse_apply_default = 1;
                 cfg.sparse_apply = (cfg.pipeline && cfg.norm_gate && sp_shape_ok &&
@@ -4723,10 +4738,12 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
             }
             if (cfg.pipeline && cfg.sparse_apply && !sp_shape_ok) {
                 fprintf(stderr, "--sparse-apply needs logI in [%d, %d],"
-                        " --region in [%d, logI], and --apply-threads 512"
+                        " --region in [%d, %d], and --apply-threads 512"
                         " (got logI=%d, --region %d, --apply-threads %d)\n",
                         SPARSE_APPLY_LOGI_MIN, SPARSE_APPLY_LOGI_MAX,
-                        SPARSE_APPLY_REGION_MIN, cfg.logI, cfg.log_region, athr);
+                        SPARSE_APPLY_REGION_MIN,
+                        cfg.logI - SPARSE_APPLY_LOG_NHALF(cfg.logI),
+                        cfg.logI, cfg.log_region, athr);
                 return 1;
             }
             if (cfg.pipeline && sparse_apply_rows_set && !cfg.sparse_apply) {
