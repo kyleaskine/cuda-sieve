@@ -913,20 +913,140 @@ else
             "$(cmp -s $TMP/sy0.txt $TMP/sy1.txt && echo same || echo DIFFER)"; fail=1
     fi
 
-    # A SAVED TUNING MUST NOT RESURRECT WHAT --sym SUPPRESSED.
+    # ROW 88: --sym AND --slab-fill-ahead MUST AGREE TO THE BYTE.
     #
-    # --sym forbids --slab-fill-ahead and pins it to 0 in bench_main, but
-    # tuned_step runs AFTER that and used to apply a saved slab_fill_ahead
-    # unconditionally, so any card whose tuned.txt carries it aborted every
-    # symmetric job with "internal error: --sym with --fill-ahead,
-    # --slab-fill-ahead or --fill-concurrent still on" before sieving a single
-    # q. tuned.txt ships with the clients, so this was a field failure, and
-    # tuned_invalid() has no sym rule to catch it.
+    # They were mutually exclusive until row 88. The reason they can now run
+    # together is narrow and the failure mode is SILENT: under
+    # --slab-fill-ahead a slab's side-1 issue is apply-only, and an apply-only
+    # issue jumps past the walk-cursor copy, so unless the AHEAD fill takes
+    # that copy itself every follower replays slabs 1..nslab-1 from whatever
+    # the previous leader left in the snapshot slice. That is a wrong resieve
+    # with no error, no warning and no bad exit status -- only fewer or
+    # different relations. Nothing else in this suite compares the two.
+    #
+    # Byte-identical is the right bar: --slab-fill-ahead moves WHEN the fill
+    # is issued and onto which stream, never what it computes.
+    #
+    # Each precondition is asserted, because every one of them can make the
+    # comparison vacuous: > 1 slab (at one slab there is no ahead fill and no
+    # snapshot to get wrong), shared > 0 (with nothing shared no follower ever
+    # reads the snapshot), and the two banners, so an arm cannot pass by
+    # running the same configuration twice.
+    ./bench --pipeline --cofactor $NOCAL $SY --sym --no-slab-fill-ahead \
+        --relations $TMP/sy3.txt > $TMP/sy3.out 2>&1 || true
+    ./bench --pipeline --cofactor $NOCAL $SY --sym --slab-fill-ahead \
+        --relations $TMP/sy4.txt > $TMP/sy4.out 2>&1 || true
+    sy3n=$(grep 'total relations' $TMP/sy3.out | tail -1 | awk '{print $NF}') || true
+    sy4n=$(grep 'total relations' $TMP/sy4.out | tail -1 | awk '{print $NF}') || true
+    sy4sh=$(grep -oE '[0-9]+ shared' $TMP/sy4.out | tail -1 | grep -oE '^[0-9]+') || true
+    sy4sl=$(grep -oE '[0-9]+ slabs' $TMP/sy4.out | tail -1 | grep -oE '^[0-9]+') || true
+    # HOW MANY AHEAD FILLS SHOULD HAVE RUN, derived rather than eyeballed.
+    # Within-q only (the across-q fill is off under --sym), so each LEADER
+    # gets one for slabs 2..nslab-1 and a follower gets none: exactly
+    # leaders * (nslab - 2), for the reason spelled out at sy4fx below. This
+    # is what catches an ahead fill that silently
+    # stopped running -- the identity arm above cannot, since "no ahead fill
+    # at all" is trivially identical to "ahead fill off". It also catches the
+    # converse, which actually happened: sv_sfa is assigned only in
+    # issue_side1, which a follower never calls, so it stayed stale from the
+    # leader and every follower slab counted (and re-timed) a fill that was
+    # not its own -- 7 of 8 reported where 3 ran, with relations correct.
+    sy4fa=$(grep -oE 'side-1 fill ahead \(--slab-fill-ahead\) +[0-9]+' $TMP/sy4.out \
+            | tail -1 | grep -oE '[0-9]+$') || true
+    sy4ld=$(grep -oE '[0-9]+ leader\(s\)' $TMP/sy4.out | tail -1 | grep -oE '^[0-9]+') || true
+    # leaders * (nslab - 2), NOT (nslab - 1): under --sym the ahead fill is not
+    # issued from slab 0, because slab 0 is issued at the PREVIOUS q's last slab
+    # and would write a snapshot slice a still-running follower is reading (at
+    # nslab == 2, its last slab's, before that TD is even enqueued). So slabs 1
+    # AND 0 fill inline and slabs 2..nslab-1 run ahead.
+    #
+    # Asserted as a CEILING plus "nothing was skipped", not as equality: a soft
+    # skip (bucket overflow) breaks out before n_slab_fill_ahead is incremented,
+    # so a legitimately skipped slab lowers the count and an equality test would
+    # send a reader after a scheduling bug that is really an overflow.
+    sy4fx=$(( ${sy4ld:-0} * (${sy4sl:-1} - 2) ))
+    sy4sk=$(grep -cE 'soft skip|bucket overflow' $TMP/sy4.out 2>/dev/null || echo 0)
+    if [ -s $TMP/sy3.txt ] && [ -n "$sy3n" ] && [ "$sy3n" -gt 0 ] 2>/dev/null &&
+       [ -n "$sy4n" ] && [ "$sy4n" -gt 0 ] 2>/dev/null &&
+       [ "${sy4sl:-0}" -gt 1 ] 2>/dev/null && [ "${sy4sh:-0}" -gt 0 ] 2>/dev/null &&
+       ! grep -q -- '--slab-fill-ahead: each later slab' $TMP/sy3.out &&
+       grep -q -- '--slab-fill-ahead: each later slab' $TMP/sy4.out &&
+       grep -q 'within-q only under --sym' $TMP/sy4.out &&
+       ! grep -q 'internal error' $TMP/sy4.out &&
+       [ -n "$sy4fa" ] && [ "$sy4fx" -gt 0 ] 2>/dev/null &&
+       [ "$sy4fa" -le "$sy4fx" ] 2>/dev/null &&
+       { [ "$sy4fa" -eq "$sy4fx" ] 2>/dev/null || [ "$sy4sk" -gt 0 ] 2>/dev/null; } &&
+       cmp -s $TMP/sy3.txt $TMP/sy4.txt; then
+        printf 'PASS   %-34s %s slabs, %s shared, %s ahead fills (= %s leader x nslab-2), %s relations, sfa on == sfa off\n' \
+            "--sym with --slab-fill-ahead" "$sy4sl" "$sy4sh" "$sy4fa" "$sy4ld" "$sy4n"
+    else
+        printf 'FAIL   %-34s off=%s on=%s slabs=%s shared=%s %s off-sfa-banner=%s on-banner=%s withinq=%s ierr=%s relations %s\n' \
+            "--sym with --slab-fill-ahead" "${sy3n:-none}" "${sy4n:-none}" \
+            "${sy4sl:-none}" "${sy4sh:-none}" \
+            "ahead=${sy4fa:-none}/want=$sy4fx/skips=$sy4sk" \
+            "$(grep -c -- '--slab-fill-ahead: each later slab' $TMP/sy3.out 2>/dev/null || echo 0)" \
+            "$(grep -c -- '--slab-fill-ahead: each later slab' $TMP/sy4.out 2>/dev/null || echo 0)" \
+            "$(grep -c 'within-q only under --sym' $TMP/sy4.out 2>/dev/null || echo 0)" \
+            "$(grep -c 'internal error' $TMP/sy4.out 2>/dev/null || echo 0)" \
+            "$(cmp -s $TMP/sy3.txt $TMP/sy4.txt && echo same || echo DIFFER)"; fail=1
+    fi
+
+    # THE 2-SLAB PLAN, which is where this pair was actually broken.
+    #
+    # nslab == 2 is the MINIMUM slabbed plan and the only one where the
+    # snapshot slice an ahead fill would write at the q boundary (slice 1) is
+    # also the running q's LAST slab -- whose trial division the host has not
+    # enqueued yet, so no event can order the two and a follower replays side 1
+    # from the next leader's cursors. Wrong relations, no error, exit 0.
+    # The 4-slab arm above and the 8-slab A/B both miss it by construction:
+    # there slice 1 is never the last slab's. Keep this arm even if the slab-0
+    # skip that fixes it is ever revisited -- it is the only coverage.
+    SY2="--poly $SYMJOB --sq-side 1 --logI 16 --region 14 --J 16384 --qrange 100000000: --nq 4"
+    ./bench --pipeline --cofactor $NOCAL $SY2 --sym --no-slab-fill-ahead \
+        --relations $TMP/sy5.txt > $TMP/sy5.out 2>&1 || true
+    ./bench --pipeline --cofactor $NOCAL $SY2 --sym --slab-fill-ahead \
+        --relations $TMP/sy6.txt > $TMP/sy6.out 2>&1 || true
+    sy5n=$(grep 'total relations' $TMP/sy5.out | tail -1 | awk '{print $NF}') || true
+    sy6n=$(grep 'total relations' $TMP/sy6.out | tail -1 | awk '{print $NF}') || true
+    sy6sl=$(grep -oE '[0-9]+ slabs' $TMP/sy6.out | tail -1 | grep -oE '^[0-9]+') || true
+    sy6sh=$(grep -oE '[0-9]+ shared' $TMP/sy6.out | tail -1 | grep -oE '^[0-9]+') || true
+    # At 2 slabs there is no within-q slab to run ahead of, so the honest
+    # expectation is ZERO ahead fills -- asserted, because "0 because the
+    # feature quietly did nothing everywhere" and "0 because 2 slabs have
+    # nowhere to put one" must not be confusable: the slab count is asserted
+    # with it, and the 4-slab arm above proves non-zero on the same binary.
+    sy6fa=$(grep -oE 'side-1 fill ahead \(--slab-fill-ahead\) +[0-9]+' $TMP/sy6.out \
+            | tail -1 | grep -oE '[0-9]+$') || echo
+    if [ -s $TMP/sy5.txt ] && [ -n "$sy5n" ] && [ "$sy5n" -gt 0 ] 2>/dev/null &&
+       [ -n "$sy6n" ] && [ "$sy6n" -gt 0 ] 2>/dev/null &&
+       [ "${sy6sl:-0}" -eq 2 ] 2>/dev/null && [ "${sy6sh:-0}" -gt 0 ] 2>/dev/null &&
+       [ "${sy6fa:-0}" -eq 0 ] 2>/dev/null &&
+       ! grep -q 'internal error' $TMP/sy6.out &&
+       cmp -s $TMP/sy5.txt $TMP/sy6.txt; then
+        printf 'PASS   %-34s 2 slabs, %s shared, 0 ahead fills, %s relations, sfa on == sfa off\n' \
+            "--sym + sfa at the 2-slab plan" "$sy6sh" "$sy6n"
+    else
+        printf 'FAIL   %-34s off=%s on=%s slabs=%s shared=%s ahead=%s ierr=%s relations %s\n' \
+            "--sym + sfa at the 2-slab plan" "${sy5n:-none}" "${sy6n:-none}" \
+            "${sy6sl:-none}" "${sy6sh:-none}" "${sy6fa:-none}" \
+            "$(grep -c 'internal error' $TMP/sy6.out 2>/dev/null || echo 0)" \
+            "$(cmp -s $TMP/sy5.txt $TMP/sy6.txt && echo same || echo DIFFER)"; fail=1
+    fi
+
+    # A SAVED TUNING MUST REACH --sym's RUN, AND ITS RESULT MUST NOT MOVE.
+    #
+    # tuned_step runs AFTER bench_main's --sym handling and overwrites a saved
+    # value outright rather than only filling in a negative. While the two
+    # features were exclusive that resurrected a suppressed flag and killed
+    # every symmetric job on any card whose tuned.txt carried it -- a field
+    # failure, since tuned.txt ships with the clients. Row 88 makes the flag
+    # legal, so the assertion flips: it must be APPLIED, must be ACTIVE, and
+    # must still give sy3's relations to the byte.
     #
     # The entry is built from bench's OWN `tuned-run:` line, which prints the
-    # exact lookup key, so this arm works on any card instead of hardcoding
-    # one. It asserts the tuning was actually APPLIED: a key that failed to
-    # match would make the run pass having tested nothing at all.
+    # exact lookup key, so this works on any card instead of hardcoding one.
+    # "Applied" is asserted because a key that failed to match would make the
+    # run pass having tested nothing at all.
     tr=$(grep -m1 '^tuned-run: ' $TMP/sy0.out | sed 's/^tuned-run: //')
     if [ -z "$tr" ]; then
         printf 'FAIL   %-34s no tuned-run line to build a key from\n' "--sym vs a saved --slab-fill-ahead"; fail=1
@@ -939,19 +1059,29 @@ else
             "$(echo "$tr" | cut -d'|' -f7)" "$(echo "$tr" | cut -d'|' -f8)" \
             "$(echo "$tr" | cut -d'|' -f9)" "$(echo "$tr" | cut -d'|' -f10)"
         } > $TC/cuda-sieve/tuned.txt
+        # `|| sy2rc=$?`, NOT `|| true` then `$?`: set -e (line 11) otherwise
+        # kills the suite at this line, so sy2rc is never read, the FAIL row
+        # never prints and the arms below never run -- the report looks
+        # truncated instead of failed. `|| true` would fix the abort and
+        # break the test, since $? would then always be true's 0 and the rc
+        # assertion would pass for every possible failure.
+        sy2rc=0
         XDG_CONFIG_HOME=$TC ./bench --pipeline --cofactor $NOCAL $SY \
-            --relations $TMP/sy2.txt > $TMP/sy2.out 2>&1
-        sy2rc=$?
+            --relations $TMP/sy2.txt > $TMP/sy2.out 2>&1 || sy2rc=$?
         sy2n=$(grep 'total relations' $TMP/sy2.out | tail -1 | awk '{print $NF}') || true
         if [ "$sy2rc" -eq 0 ] && [ -n "$sy2n" ] && [ "$sy2n" -gt 0 ] 2>/dev/null &&
            grep -q 'applied --slab-fill-ahead' $TMP/sy2.out &&
-           ! grep -q 'internal error' $TMP/sy2.out; then
-            printf 'PASS   %-34s saved sfa applied+suppressed, %s relations\n' "--sym vs a saved --slab-fill-ahead" "$sy2n"
+           grep -q -- '--slab-fill-ahead: each later slab' $TMP/sy2.out &&
+           ! grep -q 'internal error' $TMP/sy2.out &&
+           cmp -s $TMP/sy2.txt $TMP/sy3.txt; then
+            printf 'PASS   %-34s saved sfa applied+active, %s relations, == sfa off\n' "--sym vs a saved --slab-fill-ahead" "$sy2n"
         else
-            printf 'FAIL   %-34s rc=%s rel=%s sfa-found=%s internal-error=%s\n' \
+            printf 'FAIL   %-34s rc=%s rel=%s sfa-applied=%s sfa-active=%s ierr=%s relations %s\n' \
                 "--sym vs a saved --slab-fill-ahead" "$sy2rc" "${sy2n:-none}" \
                 "$(grep -c 'applied --slab-fill-ahead' $TMP/sy2.out 2>/dev/null || echo 0)" \
-                "$(grep -c 'internal error' $TMP/sy2.out 2>/dev/null || echo 0)"; fail=1
+                "$(grep -c -- '--slab-fill-ahead: each later slab' $TMP/sy2.out 2>/dev/null || echo 0)" \
+                "$(grep -c 'internal error' $TMP/sy2.out 2>/dev/null || echo 0)" \
+                "$(cmp -s $TMP/sy2.txt $TMP/sy3.txt && echo same || echo DIFFER)"; fail=1
         fi
     fi
 fi

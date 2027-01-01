@@ -373,7 +373,8 @@ static void usage(void)
 "                   is sieved on the leader's basis MAPPED, so its i window\n"
 "                   differs by one column from the basis it would have been\n"
 "                   given: a --sym band is NOT byte-identical to a --no-sym\n"
-"                   one.  Turns --fill-ahead and --slab-fill-ahead off.\n"
+"                   one.  Turns --fill-ahead off; --slab-fill-ahead keeps only\n"
+"                   its within-q fill, from slab 2 up.\n"
 "                   Nothing is shared on a polynomial with no symmetry, where\n"
 "                   the two are the same run.                          [on]\n"
 "  --sym-no-reuse   --sym's CONTROL: group the orbits and map every\n"
@@ -1321,14 +1322,16 @@ static void tuned_step(bench_cfg_t *cfg, const cudaDeviceProp *prop,
         if (a->ss_warp_cut) { cfg->ss_warp_cut = (uint32_t)a->ss_warp_cut; *applied |= TUNED_F_SS; }
         if (a->fill_gate_shift >= 0) { cfg->fill_gate_shift = a->fill_gate_shift; *applied |= TUNED_F_GATE_SHIFT; }
         if (a->no_fill_merge) { cfg->fill_merge = 0; *applied |= TUNED_F_MERGE; }
-        /* NOT when --sym suppressed it. --sym forbids --slab-fill-ahead (it
-         * issues a side-1 sieve for a q the slab loop has not reached) and
-         * pins it to 0 ABOVE this call, so without this guard a saved entry
-         * carrying slab_fill_ahead=1 turns it straight back on and the band
-         * dies with "internal error: --sym with --fill-ahead, ... still on"
-         * before sieving a single q. tuned_invalid() has no sym rule, so it
-         * does not catch this either. */
-        if (a->slab_fill_ahead >= 0 && !(cfg->sym && cfg->sym_have)) {
+        /* The sym guard that used to be here is GONE WITH ROW 88: --sym and
+         * --slab-fill-ahead now run together, so a saved entry carrying
+         * slab_fill_ahead=1 is applied as written. It was load-bearing while
+         * the two were exclusive -- --sym pins the flag to 0 above this call,
+         * and tuned_step overwrites a saved value outright rather than only
+         * filling in a negative, so without it a tuned.txt shipped to a
+         * client turned the flag back on and the band died at the internal
+         * error before sieving a q. If the two are ever made exclusive again,
+         * this guard comes back: tuned_invalid() has no sym rule. */
+        if (a->slab_fill_ahead >= 0) {
             cfg->slab_fill_ahead = a->slab_fill_ahead;
             cfg->slab_fill_blocks = a->slab_fill_blocks;
             cfg->slab_fill_saved = 1;
@@ -4530,19 +4533,22 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
          * feature that is now off would silently cost the run --fill-ahead's
          * ~3.6% for nothing.
          *
-         * Printed unconditionally, not only when one of them was asked
-         * for.  --slab-fill-ahead is still -1 here -- its default is the
-         * card's and is resolved at the device query, which is BELOW this
-         * point -- so a test of what was asked for cannot see the default it
-         * is about to suppress.  Pinning it to 0 is what suppresses it: the
-         * resolution only fills in a negative -- EXCEPT tuned_step, which
-         * overwrites a saved value outright, so it carries its own sym guard. */
+         * Printed unconditionally, not only when --fill-ahead was asked for,
+         * because its default is resolved below this point and a test of what
+         * was asked for cannot see the default it is about to suppress.
+         *
+         * ROW 88 narrowed this to --fill-ahead alone. --slab-fill-ahead is no
+         * longer pinned here and tuned_step no longer guards it; if the pair
+         * is ever made exclusive again, BOTH come back, because tuned_step
+         * overwrites a saved value outright rather than only filling in a
+         * negative, and a client tuned.txt carrying slab_fill_ahead=1 would
+         * then kill every symmetric band before its first q. */
         if (cfg.sym) {
-            printf("  --sym: --fill-ahead and --slab-fill-ahead off, because they"
-                   " issue a side-1 sieve for a q the slab loop has not reached;"
-                   " --q-pipeline is unaffected\n");
+            printf("  --sym: --fill-ahead off, because it rotates side 1's"
+                   " transform set at the q boundary and a follower must read"
+                   " its leader's; --slab-fill-ahead and --q-pipeline are"
+                   " unaffected\n");
             cfg.fill_ahead = 0;
-            cfg.slab_fill_ahead = 0;
         }
     }
 
@@ -4812,20 +4818,12 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
                 card_def.slab_fill_ahead;
         }
         if (cfg.pipeline && cfg.slab_fill_blocks && !cfg.slab_fill_ahead) {
-            /* Name --sym when IT is what turned it off: it suppresses
-             * slab_fill_ahead above, so the old text told a user who DID pass
-             * --slab-fill-ahead to add the flag already on their command
-             * line, and slab_fill_default is 0 there so it could not even
-             * say "by default on this card". */
-            if (cfg.sym && cfg.sym_have)
-                fprintf(stderr, "--slab-fill-blocks sets --slab-fill-ahead's"
-                        " grid, and --sym turned it off (it issues a side-1"
-                        " sieve for a q the slab loop has not reached); drop"
-                        " --slab-fill-blocks, or add --no-sym to keep it\n");
-            else
-                fprintf(stderr, "--slab-fill-blocks sets --slab-fill-ahead's grid, and"
-                        " it is off%s; add --slab-fill-ahead\n",
-                        cfg.slab_fill_default ? " by default on this card" : "");
+            /* The --sym arm this used to carry is gone with row 88: --sym no
+             * longer turns --slab-fill-ahead off, so the only way to reach
+             * here is the ordinary one. */
+            fprintf(stderr, "--slab-fill-blocks sets --slab-fill-ahead's grid, and"
+                    " it is off%s; add --slab-fill-ahead\n",
+                    cfg.slab_fill_default ? " by default on this card" : "");
             return 1;
         }
 

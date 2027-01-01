@@ -4893,11 +4893,36 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
             snprintf(why, sizeof why, "the card's SM count could not be read");
         } else {
             size_t f5 = 0, t5 = 0;
+            /* ROW 88: PRICE --sym's CLAIM HERE AND STAND DOWN IN ITS FAVOUR.
+             * --sym's grant is taken well below this one and declines ITSELF
+             * rather than failing, so without this term a card that fits only
+             * one of the two keeps --slab-fill-ahead (worth -7.6% on the job
+             * finding 199 measured) and loses --sym (-16.9%) -- the smaller
+             * win, chosen silently, with both default-on on sm_120 and nothing
+             * in the command line to show for it. That inversion appeared the
+             * moment row 88 stopped the two being exclusive.
+             *
+             * The arithmetic is duplicated from the --sym block rather than
+             * shared because that block allocates host arrays as it walks the
+             * slabs and this gate must allocate nothing; keep the two in step
+             * (symcheck's VRAM arm runs the pair). */
+            size_t symneed = 0;
+            if (cfg->sym && cfg->sym_have && cfg->sq_side == 1) {
+                const uint32_t sns = slab_plan->nslab;
+                for (uint32_t sl = 0; sl < sns; sl++)
+                    symneed += (size_t)(I * slab_rows_at(slab_plan, cfg->J, sl)) >> 5;
+                symneed *= 4;
+                if (SLABBED && sns > 1)
+                    symneed += (size_t)sns * S1.nfb * sizeof(walk_cur_t);
+            }
             PIPE_CK(cudaMemGetInfo(&f5, &t5));
-            if (extra + 2 * (size_t)PIPE_VRAM_MARGIN > f5)
-                snprintf(why, sizeof why, "it needs %.2f GB more, with twice the"
-                         " usual margin, and %.2f GB is free",
-                         extra / 1073741824.0, f5 / 1073741824.0);
+            if (extra + symneed + 2 * (size_t)PIPE_VRAM_MARGIN > f5)
+                snprintf(why, sizeof why, "it needs %.2f GB more%s, with twice"
+                         " the usual margin, and %.2f GB is free",
+                         extra / 1073741824.0,
+                         symneed ? " beside --sym's orbit snapshot, which has"
+                                   " priority" : "",
+                         f5 / 1073741824.0);
         }
         if (!why[0]) {
             /* as for --q-pipeline: a failure after the check passed falls
@@ -4948,12 +4973,27 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                 : (int)(((long long)SLAB_FILL_BLOCKS_DEFAULT * nsm +
                          SLAB_FILL_DEFAULT_SMS / 2) / SLAB_FILL_DEFAULT_SMS);
             if (sfa_blocks < 1) sfa_blocks = 1;
+            /* The across-q clause is CONDITIONAL as of row 88: it does not run
+             * once --sym is granted, and that grant happens below this point,
+             * so the most this banner can say is "unless". The definite
+             * statement is printed from the grant itself.
+             *
+             * It stays inside the `.*` that tune.sh:570 and tunedgate.sh
+             * (139/147/155/157) match between "each later slab" and
+             * "N x M at the greatest priority" -- keep it there, or those five
+             * parsers stop finding the grid. */
             printf("  --slab-fill-ahead: each later slab's side-1 fill beside the"
-                   " previous slab's side-1 apply, and the next q's side-1"
-                   " transform and slab-0 fill beside this q's last,"
+                   " previous slab's side-1 apply%s,"
                    " %d x %d at the greatest"
                    " priority%s; a second bucket array and a fourth side-1"
-                   " walk-cursor buffer (%.2f GB)%s\n", sfa_blocks,
+                   " walk-cursor buffer (%.2f GB)%s\n",
+                   (cfg->sym && cfg->sym_have && cfg->sq_side == 1)
+                       ? ", and -- unless the --sym grant below succeeds, which"
+                         " turns this half off -- the next q's side-1 transform"
+                         " and slab-0 fill beside this q's last"
+                       : ", and the next q's side-1 transform and slab-0 fill"
+                         " beside this q's last",
+                   sfa_blocks,
                    FILL_THREADS_DEFAULT,
                    !cfg->slab_fill_blocks ? "" :
                    cfg->slab_fill_saved ? " [tuned]" : " [--slab-fill-blocks]",
@@ -5057,15 +5097,31 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
      *
      * Taken last, out of what is left after every other grant, and DROPPED
      * rather than fatal if it does not fit -- the band then sieves every q in
-     * full, which is the same band, only slower.  The overlap options are
-     * refused rather than worked around: each of them issues side 1 for a
-     * DIFFERENT q than the slab loop is on, and a follower's side 1 must not
-     * be issued at all.  bench_main turns them off when --sym is in play, so
-     * reaching here with one on is an internal error, not a user error. */
+     * full, which is the same band, only slower.  NOTE THE GRANT ORDER: this
+     * is taken AFTER --slab-fill-ahead's second workspace and walk_x, so on a
+     * card tight enough for only one of the two it is --sym that stands down
+     * -- and --sym is much the bigger win (finding 199 prices both).  Check
+     * the banner on the largest jobs before assuming the pair fits.
+     *
+     * --fill-ahead and --fill-concurrent are refused rather than worked
+     * around, for two DIFFERENT reasons: --fill-ahead rotates side 1's
+     * transform SET at the q boundary (next_set/use_set, which ignores the
+     * follower test pside_swap_alt carries), so a follower would read its own
+     * plattices instead of its leader's; --fill-concurrent issues side 0
+     * before side 1's bitmap exists, and a follower has no side 1 to gate on.
+     * bench_main turns those two off when --sym is in play, so reaching here
+     * with either on is an internal error, not a user error.
+     *
+     * --slab-fill-ahead IS allowed as of row 88, and the reason it can be is
+     * narrow: its within-q ahead fill is the same q's OWN side-1 fill, issued
+     * early from a copy of the side, so it is also the right place to take
+     * the follower's walk snapshot -- see slab_fill_ahead below.  Its ACROSS-q
+     * variant is a different q's fill and stays off under --sym; the call
+     * site says why. */
     if (cfg->sym && cfg->sym_have && cfg->sq_side == 1) {
-        if (fa || sfa || concurrent) {
-            fprintf(stderr, "  internal error: --sym with --fill-ahead,"
-                    " --slab-fill-ahead or --fill-concurrent still on\n");
+        if (fa || concurrent) {
+            fprintf(stderr, "  internal error: --sym with --fill-ahead"
+                    " or --fill-concurrent still on\n");
             rc = -1;
             goto done;
         }
@@ -5136,6 +5192,17 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                            " --no-sym run\n");
                     runlog_note("sym", "on: %s, %.2f GB, %u slab(s)",
                                 sym_name(cfg->sym_have), need6 / 1073741824.0, ns);
+                    /* Row 88: said here rather than in --slab-fill-ahead's own
+                     * banner above, because that one prints BEFORE this grant
+                     * and the grant can still decline -- in which case the
+                     * across-q fill does run and the banner would have lied. */
+                    if (sfa) {
+                        printf("  --slab-fill-ahead: within-q only under --sym"
+                               " -- each leader's slab 0 fills inline, the"
+                               " across-q fill is off (its q may be a follower,"
+                               " which has no side-1 sieve)\n");
+                        runlog_note("slab-fill-ahead", "within-q only (--sym)");
+                    }
                     /* Said out loud, because the band report of a control run
                      * reads "0 shared, N leader(s), M not shared" -- which is
                      * also what a BROKEN --sym run would report, and the two
@@ -5454,6 +5521,16 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
     /* ---- the band ---- */
     {
     const double t_band = host_ms();
+    /* The whole band's progress fraction ALREADY on disk when this session
+     * started -- what the ETA below has to divide by, and 0.0 on a band that
+     * never resumed. Taken with this session's own counters zeroed (nqdone 0,
+     * relations = base_rel, current_q = cfg->qmin, which bench_main has
+     * already moved to the checkpoint's next_q) so it lands on the right
+     * value in each of pipe_progress_fraction's four branches rather than
+     * only the q-range one. */
+    const double frac_band_start =
+        pipe_progress_fraction(cfg, qgen != NULL, nq, 0u, cfg->qmin,
+                               base_rel, base_nq);
     double t_report = t_band, t_ckpt = t_band;
     /* The \r line is for a human watching a terminal. Redirected to a file it
      * is a single unreadable line that grows a carriage return every 30 s, so
@@ -5708,21 +5785,66 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
      * scan, is on st_sv ahead of the S1.ev[2] it waits on (recorded just
      * before slab nslab - 1's side-1 apply). The two stay separate lambdas
      * around one issue call: they differ in the q, plattice and cursors. */
-    auto slab_fill_ahead = [&](uint32_t sl) -> int {
+    auto slab_fill_ahead = [&](uint32_t sl, int symm = 0) -> int {
         const int w = sv_ws ^ 1;
         pbkt_t b = ws[w];
         b.stream = st_sfa;
         side_t Sx = S1;
         Sx.walk_cur = S1.walk_next;
         Sx.walk_next = S1.walk_x;
+        /* --sym (row 88): THE AHEAD FILL IS SLAB sl's FILL, so it is also the
+         * only place slab sl's starting cursors still exist to be copied.
+         * Without --slab-fill-ahead the ordinary issue takes both snapshots
+         * at once; with it, slab sl's issue is apply-only (issue_side1 below
+         * passes PIPE_PART_APPLY when a fill ran ahead) and an apply-only
+         * issue jumps straight to `apply:`, PAST the walk copy.  Leave the
+         * snapshot to that issue and every follower replays slab sl from
+         * whatever the previous leader left in the slice -- a wrong sieve
+         * with no error anywhere, which is the one failure this mechanism
+         * can have.  So the fill that runs takes the copy, wherever it runs.
+         *
+         * Sx.walk_cur is the right source by the same bookkeeping the fill
+         * uses: at slab sl - 1's issue point the turn has already promoted
+         * the cursors slab sl starts from into S1.walk_next (walk_cur holds
+         * slab sl - 1's, which its TD still reads), and pipe_side_sieve_issue
+         * copies from the side it is handed, not from S1.
+         *
+         * surv stays NULL: a fill-only issue never reaches the survivor copy,
+         * which belongs to the apply and is taken by the issue above. */
+        const sym_snap_t<COMPACT> snap = {
+            NULL,
+            sym_walk ? sym_walk + (size_t)sl * S1.nfb : NULL
+        };
+        /* --sym: S1.ev[2] alone does NOT order this copy against the reader it
+         * can overwrite. The slice written here is read by a FOLLOWER's
+         * trial division (views_and_prep sets tdS1.walk_cur to it), which runs
+         * on the legacy stream, while st_sfa is cudaStreamNonBlocking and so
+         * has no implicit ordering against it -- and for a follower S1.ev[2]
+         * is stale from its leader, exactly as sv_sfa was. etd is recorded
+         * behind TD's last reader of the cursors, which is the dependency that
+         * actually matters; the query keeps the wait off the fast path when TD
+         * has already finished, as slab_fill_ahead_next_q does for the same
+         * reason. Ordering the q-BOUNDARY case this way is impossible -- there
+         * the current q's last-slab TD has not been enqueued yet -- which is
+         * why issue_side1 does not call this at sl == 0 under --sym. */
+        if (symm == 1 && snap.walk && !pipe_event_done(etd) &&
+            CUDA_CHECKED(cudaStreamWaitEvent(st_sfa, etd, 0)))
+            return -1;
         const pipe_part_t p = { PIPE_PART_FILL, S1.ev[2], fa_t0[w], fa_t1[w] };
         const int r = pipe_side_sieve_issue<SLABBED>(fb1, cfg, 1,
                 I * slab_rows_at(slab_plan, cfg->J, sl), slab_jbase_at(slab_plan, sl),
-                &b, sfa_blocks, FILL_THREADS_DEFAULT, &Sx, NULL, NULL, &p);
+                /* sp_auto_mode 1 and gate_coarse NULL are the defaults this
+                 * call used before snap was added -- spelled out because snap
+                 * is parameter 15 and they are 13 and 14, which is exactly how
+                 * row 81's own side-1 call site was first got wrong. */
+                &b, sfa_blocks, FILL_THREADS_DEFAULT, &Sx, NULL, NULL, &p,
+                1, NULL, symm == 1 ? &snap : NULL);
         if (!r) { sfa_next = w; sfa_qseq = sv_qseq; sfa_slab = sl; }
         return r;
     };
-    /* --slab-fill-ahead across the q boundary (STATUS row 50): called at
+    /* --slab-fill-ahead across the q boundary (STATUS row 50). NOT CALLED
+     * UNDER --sym -- the call site carries the reason and what it costs.
+     * Called at
      * slab = nslab - 2's issue point, right after issuing slab nslab - 1 on
      * st_sv (which recorded S1.ev[2] immediately before slab nslab - 1's
      * side-1 apply and after slab nslab - 2's record scan). Pulls next_qi
@@ -5813,7 +5935,27 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         const pipe_part_t ap = { PIPE_PART_APPLY, sv_sfa >= 0 ? fa_t1[sv_sfa] : NULL,
                                  NULL, NULL };
         if (issue_side(1, xm, jb, sv_sfa >= 0 ? &ap : NULL, sl, symm)) return -1;
-        return sl + 1 < slab_plan->nslab ? slab_fill_ahead(sl + 1) : 0;
+        /* symm goes through: a leader's ahead fill owes the next slab's walk
+         * snapshot, and nothing else in this lambda needs it.
+         *
+         * BUT NOT FROM slab 0 UNDER --sym. Slab 0 is issued from the PREVIOUS
+         * q's last slab (issue_behind_isect at the q boundary), so an ahead
+         * fill for slab 1 issued here would write snapshot slice 1 while the
+         * q still running may be a follower whose own slice 1 is live -- and
+         * at nslab == 2 that slice is its LAST slab's, whose trial division
+         * the host has not even enqueued yet, so no event can order the two.
+         * The result is a follower replaying side 1 from the NEXT leader's
+         * cursors: wrong relations, no error, exit 0. nslab == 2 is the
+         * minimum slabbed plan, so this is reachable, and both the 4-slab
+         * gate and the 8-slab A/B miss it by construction (cofcheck carries a
+         * 2-slab arm for exactly this).
+         *
+         * Cost: slab 1's fill runs inline too, so 2 of nslab side-1 fills are
+         * unhidden under --sym rather than 1. At nslab == 2 that is the whole
+         * feature, which is the honest outcome -- there is no within-q slab to
+         * run ahead of at two slabs. */
+        if (sl == 0 && sym_on) return 0;
+        return sl + 1 < slab_plan->nslab ? slab_fill_ahead(sl + 1, symm) : 0;
     };
     /* --fill-ahead: a just-prepared q's side-1 fill into workspace w, on
      * st_fa behind its transforms, once w's previous owner is done with it
@@ -6779,6 +6921,18 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                     sv1 = 0;
                     S1.nsurv = sym_nsurv[slab];
                     sp_auto_hist_record_s1(&sp_hist, slab, S1.nsurv, J_here);
+                    /* ROW 88: and sv_sfa stops describing this slab. It is
+                     * assigned ONLY in issue_side1, which a follower never
+                     * calls, so without this it keeps the leader's last slab's
+                     * value -- making every follower slab count an ahead fill
+                     * that is not its own (the band report read 7 of 8 where 3
+                     * ran) and re-time the leader's last fill into this q's
+                     * `side-1 fill ahead` total. Harmless to the relations,
+                     * which is why the identity gate passes either way; wrong
+                     * in every number. Could not arise before row 88: only
+                     * --sym makes a q that issues no side 1, and --sym forbade
+                     * --slab-fill-ahead. */
+                    sv_sfa = -1;
                 } else {
                     sv1 = pipe_side_sieve_join(1, &S1, &sf1, &sa1, 1);
                     if (!sv1) {
@@ -6869,6 +7023,10 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                 sv1 = 0;
                 S1.nsurv = sym_nsurv[slab];
                 sp_auto_hist_record_s1(&sp_hist, slab, S1.nsurv, J_here);
+                /* ROW 88: see the matching reset in the --q-pipeline branch
+                 * above -- sv_sfa is the leader's until issue_side1 runs, and
+                 * a follower never calls it. */
+                sv_sfa = -1;
                 sv0 = issue_side(0, xmax, j_base, NULL, slab, q_sym);
                 if (!sv0 && views_and_prep()) {
                     cudaDeviceSynchronize();
@@ -7270,7 +7428,26 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                 if (issue_behind_isect(slab + 1, 3, q_sym)) { rc = -1; break; }
                 ahead = 1;
                 n_ahead_slab++;
-                if (sfa && slab + 2 == slab_plan->nslab && !g_pipe_stop &&
+                /* --sym (row 88): the WITHIN-q ahead fill above is allowed,
+                 * this across-q one is not, and the difference is that this
+                 * one runs the NEXT q's side-1 transform (into plat_alt) and
+                 * fills slab 0 from it.  For a follower that is work whose
+                 * result is never applied -- a follower issues no side 1, so
+                 * nothing consumes the workspace and sfa_next is left set for
+                 * an issue that never comes, which trips issue_side1's
+                 * q-sequence guard at the NEXT leader.  For a new leader it
+                 * would be correct but needs its slab-0 walk snapshot written
+                 * a whole q early, against a sym_q/sym_rho that still name
+                 * the previous orbit.  Keeping it off also keeps sfa_pre
+                 * clear under --sym, so pside_rotate_walk_sfa_q never runs
+                 * beside the follower test at the q boundary -- one whole
+                 * interaction that then does not exist.
+                 *
+                 * What it costs: slab 0 of each leader fills inline, so 1 of
+                 * nslab side-1 fills stays unhidden (1 in 8 on the jobs
+                 * finding 199 profiled).  The other nslab - 1 are covered.
+                 * Lifting this is the remainder of row 88. */
+                if (sfa && !sym_on && slab + 2 == slab_plan->nslab && !g_pipe_stop &&
                     !count_limit_before(qi + 1, nqdone + 1)) {
                     const int fr = slab_fill_ahead_next_q(qi + 1);
                     wd_q((unsigned long long)cur->q, (unsigned long long)cur->rho,
@@ -7986,9 +8163,36 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
             frac = pipe_progress_fraction(cfg, qgen != NULL, nq, nqdone,
                                              cur->q, rels, base_nq);
             if (cfg->target_rels)
+                /* Already resume-correct: the remainder counts base_rel and
+                 * the rate is session-only, so the two clocks never mix. */
                 eta = rps > 0 ? ((double)cfg->target_rels - rels) / rps : 0.0;
-            else
-                eta = frac > 0 ? el * (1.0 / frac - 1.0) : 0.0;
+            else {
+                /* `el` is THIS SESSION's elapsed; `frac` is the WHOLE BAND's
+                 * (pipe_progress_fraction reports on the operator's band, by
+                 * design -- see its header). `el * (1/frac - 1)` assumes `el`
+                 * produced all of `frac`, so on a resumed run it credits
+                 * earlier sessions' q to this session's clock. That does not
+                 * merely start the ETA low: it makes it a straight line
+                 * through the origin in `el`, so a resumed band's ETA GROWS
+                 * as it runs. work/AS3366-2281 resumed 27.2% done and read
+                 * 2m, then 10m, then eta=0.21h at +300 s against a true
+                 * ~4.4 h. The rate three lines up already avoids this with
+                 * session-only `mine`; the comment there warns about exactly
+                 * the mixing this line was doing.
+                 *
+                 * Divide by the progress THIS SESSION made instead. Until the
+                 * session has moved the fraction at all there is nothing to
+                 * extrapolate from, so leave eta non-finite: the run log then
+                 * prints `eta=--`, and the console takes its
+                 * `else if (rps > 0.0)` branch and prints `ETA inf` -- a
+                 * reading that was unreachable before this change and is now
+                 * the first report of every resumed band until dfrac moves.
+                 * Deliberate, because it is not a number anyone can act on,
+                 * but it IS `ETA inf` and not a blank. 0.0 instead would print
+                 * "ETA 0h 00m", the reading both branches exist to prevent. */
+                const double dfrac = frac - frac_band_start;
+                eta = dfrac > 0.0 ? el * (1.0 - frac) / dfrac : (double)INFINITY;
+            }
             if (eta < 0.0) eta = 0.0;
             if (console_due) {
                 /* Q.n counts queued CANDIDATE records, not relations -- only
