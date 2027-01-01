@@ -22560,3 +22560,136 @@ Three arms on `2_2742L` at `--logI 17 --region 14 --J 32768 --nq 16`: `--sym
   solo (8.5%)**, the largest single solo contributor in the sfa arm. The next
   lever on this job class is `k_apply_sparse`'s exposure, not fill and not
   dense apply.
+
+## Finding 201 — packing `--sym`'s walk snapshot to 32 bits unlocks the ahead fill at 2^33 (`+0.15% -> -7.81%`), and the saving per hidden fill is a constant 2.6-2.8 ms across 4, 8 and 16 slabs
+
+`work/symwalk/` (build `e683cb05`, `GPU_ARCH=120`). Lead from a Gemini review of
+`eb5db9b`, verified against the code before implementing: `sym_walk` was
+`nslab x nfb x sizeof(walk_t)`, and `walk_t` is 8 bytes whenever
+`I * J > PL_COMPACT_END = 2^31` -- which is **every geometry at 8 slabs and
+above**, not just 16.
+
+**WHY 4 BYTES IS EXACT, not a tolerated truncation.** `plattice.cuh`'s encoding
+contract states it outright: positions are `x = (i + I/2) + (j << logI)` and a
+slab-local `x` is kept below 2^31. The 64-bit width exists for the ADVANCE --
+`pl_next64`'s reduced-lattice increment can exceed 2^32 at any logI, which is
+why `pl_add32_sat` saturates on the 32-bit path -- and not for the value. The
+snapshot's only consumer is `rs_walk_one`, which tests `x >= xmax` with a
+`uint32_t xmax` at most 2^29; every stored value at or above `xmax` is therefore
+interchangeable, so clamping them all to `UINT32_MAX` (including `walk_invalid`,
+`UINT64_MAX` at !COMPACT) preserves both the early return and the start
+position. Proved on the host over 2718 cases spanning every bit position and
+slab-area boundary: **0 decision mismatches, 0 start mismatches**, 880 of them
+proceeding rather than returning early, with a truncating-pack control that
+breaks 648.
+
+| geometry | slabs | off ms/q | on ms/q | delta | ahead fills | ms per hidden fill |
+|---|---|---|---|---|---|---|
+| `logI 16 J 32768` (2^31, COMPACT) | 4 | 63.92 | 61.18 | **-4.29%** | 16 | 2.74 |
+| `logI 17 J 32768` (2^32, wide) | 8 | 129.72 | 121.65 | **-6.22%** | 48 | 2.69 |
+| `logI 17 J 65536` (2^33, wide) | 16 | 253.52 | 233.72 | **-7.81%** | 112 | 2.83 |
+
+3 interleaved rounds each, order rotated, `tuned: none` asserted per run,
+relations byte-identical within every geometry (1405 / 1907 / 2516). The two
+wide rows are the post-review binary `083d9e65`; 4 slabs is COMPACT, where the
+pack is a memcpy and none of the reviewed code is reached, so its row stands
+from `e683cb05`. **A /code-review round between the two builds confined the
+pack's grid** (see below) -- a change inside the measured path, so both wide
+geometries were re-measured rather than left to stand: `-6.03% -> -6.22%` and
+`-7.81% -> -7.81%`, with 48 and 112 fills again and relations still identical.
+**The confinement is free**, which says the pack is bandwidth-bound: a grid of
+`sfa_blocks` saturates it as well as 65535 blocks did.
+
+- **THE 2^33 RESULT IS THE POINT: `+0.15% -> -7.81%`.** Before the pack, 16
+  slabs got **0** ahead fills -- `--slab-fill-ahead` stood itself down because
+  `0.99 (sfa) + 3.54 (snapshot) + 2 x 0.5 (margin) = 5.53 > 5.42 GB free`. The
+  snapshot is now **2.27 GB**, the guard needs 4.26, and it grants: **112 ahead
+  fills = 8 leaders x (16 - 2)**, exactly the derived count. Steady state is
+  **11.13 GB of 11.91 WITH the ahead fill on**, against 11.17 GB without it
+  before -- the job now does strictly more with slightly less.
+- **8 SLABS GAINED HEADROOM TOO, which matters more for the fleet than the
+  2^33 number.** The snapshot falls `1.77 -> 1.14 GB` and steady-state free
+  rises `0.90 -> 1.33 GB` on a geometry that already fit. The NFS@Home queue is
+  for >= 9 GB cards, so 0.43 GB is the difference between fitting and not on
+  hardware we do not have here.
+- **THE PER-FILL SAVING IS A CONSTANT, now measured across a 4x span of slab
+  counts on ONE binary in ONE session: 2.74 / 2.62 / 2.82 ms.** This is the
+  clean version of the comparison withdrawn in
+  [finding 200](#finding-200--row-88-verified-at-the-stream-level-st16-is-back-side-1-fill-went-227-solo-to-58-and-the-st15-budget-closes-to-17-the-prediction-was-right-the--724-beat-it-story-was-measurement-overhead-not-a-better-mechanism):
+  the planner targets a constant 2^29 positions per slab (`jmax = 2^29 >> logI`),
+  so a slab's fill is the same quantity of work at every logI, and the constant
+  holds. Use it to size an unrun geometry.
+- **BOTH ARMS GOT FASTER AT 8 SLABS, so the delta NARROWED while the job
+  improved** -- `-7.24% -> -6.03%` is not a regression. Across the two binaries
+  on the same day: 8-slab off `133.90 -> 130.36` (-2.64%) and on
+  `124.21 -> 122.50` (-1.38%). The snapshot shrinks whether or not the ahead
+  fill runs, because it is `--sym`'s allocation and not sfa's, so 0.64 GB of
+  resident footprint left the card in both arms. Judge this change by the
+  absolute wall and the VRAM, not by the off-versus-on gap, which it compresses
+  by improving the control. 4 slabs is COMPACT, where the pack is a plain
+  memcpy, and moved `-1.11% / +0.21%` -- i.e. not at all, which is the expected
+  null and agrees with the gate's byte-identity.
+- **THE GATE HAD A HOLE EXACTLY WHERE THE NEW CODE LIVES.** Every pre-existing
+  `--sym` arm runs `--logI 16 --J 32768` = 2^31, which is `<= PL_COMPACT_END`,
+  so `walk_t` is ALREADY 4 bytes there and the copy is a memcpy -- the arm even
+  asserts "it reached COMPACT". `k_sym_walk_pack` runs only above 2^31 and was
+  covered by nothing. The new arm forces the wide specialisation at that same
+  cheap geometry with `PIPE_TEST_WIDE_WALK=1` (honoured by both
+  `pipe_impl_compact_walk` and the banner) and demands the relations equal the
+  `--sym-no-reuse` control AND the COMPACT run, byte for byte, with
+  `walk state: wide` asserted present and `compact` asserted absent so it
+  cannot pass without taking the path. **A gate written for a feature is not
+  automatically a gate for the next change to it; check which specialisation
+  the existing arms actually reach.**
+- **THE FIRST GATE FOR THIS CHANGE STILL MISSED HALF OF IT.** `k_sym_walk_pack`
+  has two callers -- the inline side-1 issue, and `slab_fill_ahead`'s apply-only
+  issue on `st_sfa`, ordered against the previous follower's reader only by the
+  `etd` wait -- and the second is the one this finding exists to unlock. The
+  first version of the wide arm left `--slab-fill-ahead` at the card default and
+  asserted nothing about it, while the row-88 arm that does force sfa runs at
+  the COMPACT geometry where the pack never executes. So the combination had no
+  coverage anywhere. The arm now runs a third forced-wide job with
+  `--slab-fill-ahead` and asserts the derived fill count (`2 = 1 leader x
+  (4 - 2)`). **Closing a coverage hole can leave a second one inside it:** the
+  fix for "no arm takes this path" was itself a single arm, on one of the two
+  ways in.
+- **Both `--sym` arms asserted byte-identity and never validated a relation.**
+  The `--norm` arms in the same file all finish with `--check-relations`; these
+  compared `--sym` against `--sym-no-reuse` and stopped, so a basis map that was
+  consistently wrong in both would have passed. Both now rebuild the norms
+  (`1405 of 1405` on the A/B's own output, checked separately).
+- **The snapshot was missing from the VRAM report.** `#undef VRAM_MARK` sat
+  above the `--sym` block, so the largest optional claim in the run -- the very
+  allocation this finding is about -- was the one line an operator could not
+  see while reading that report to find out what had crowded the ahead fill out.
+  Moved below the grant, with a `VRAM_MARK("sym orbit snapshot")`.
+- **The pack took the whole card inside a deliberately confined window.** Run
+  from `slab_fill_ahead` the stream is `st_sfa` at the greatest priority and the
+  fill beside it is held to `sfa_blocks` ("wider ones would undo the
+  confinement"); the pack launched 65535 x 256 regardless. It now inherits the
+  caller's `fblocks`/`fthreads`, which measured free (above).
+- **FAT BUILD, BOTH TARGETS, AND THE sm_75 QUESTION SETTLED.**
+  `GPU_ARCH=all` on CUDA 13.5 builds clean in 82.5 s (41.8 MB), with all six
+  SASS targets confirmed present by `cuobjdump` -- `sm_75 sm_80 sm_86 sm_89
+  sm_90 sm_120` -- rather than inferred from exit 0. `GPU_ARCH=full` on the
+  **CUDA 12.8.93 that is also installed here** builds clean too, eleven targets
+  `sm_50 .. sm_120`, deprecation warnings only: the Makefile's claim that
+  12.8.93 accepts the whole span is now re-verified rather than historical.
+- **`.minnctapersm` is dropped on sm_75, and it costs nothing.** 512 x 3 = 1536
+  threads/SM exceeds Turing's 1024, so ptxas emits "Value of threads per SM ...
+  is out of range" for every `__launch_bounds__(512, 3)` kernel -- the resieve
+  pair, `k_td_scan*`, `k_apply*`. **A local sm_120 build never shows these, so
+  the fat build is the only place the question comes up at all.** Measured
+  rather than assumed: on sm_75 `k_resieve_scatter_coarse<4,1,0,uint32_t>`
+  still uses **40 registers with 0 spills**, identical to sm_86 (no warning)
+  and to sm_120, and the grid comes from a runtime occupancy query against the
+  real device regardless. So "40 registers on sm_120" DOES carry to the oldest
+  shipped arch. Do not lower the bound to silence the warning: that would pin
+  every later arch to Turing's occupancy for a diagnostic that changes no
+  generated code.
+- **Resource identity held:** `k_resieve_scatter_coarse<4, 1, 0, uint32_t>` is
+  **40 registers / 0 spills**, identical to the `uint64_t` instantiation, so
+  `__launch_bounds__(512, 3)` and the resident-wave grid survive.
+  `k_sym_walk_pack` is 34 registers (`<false>`), 0 spills. That coupling
+  is now commented at the occupancy query, which still measures the default
+  width for a grid both instantiations launch with.

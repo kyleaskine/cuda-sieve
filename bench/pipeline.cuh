@@ -1474,11 +1474,17 @@ static auto pipe_apply_sparse_kern(int nrows, int tail, int log_nhalf = 0)
 template <bool COMPACT>
 struct sym_snap_t {
     uint32_t *surv;
-    /* UPSTREAM HAD uint64_t HERE. Our walk cursors are templated -- uint64_t
-     * plain, uint32_t under COMPACT (pl_traits) -- so a fixed uint64_t* would
-     * advance 8 bytes per entry where a COMPACT consumer reads 4, handing a
-     * follower cursors from the wrong half of the buffer. */
-    typename pl_traits<COMPACT>::walk_t *walk;
+    /* UPSTREAM HAD uint64_t HERE, and we briefly had the templated walk_t.
+     * Both are wrong, for opposite reasons. A fixed uint64_t* advances 8 bytes
+     * per entry where a COMPACT consumer reads 4, handing a follower cursors
+     * from the wrong half of the buffer. The templated width is correct but
+     * wasteful: at !COMPACT it doubles the largest --sym allocation to store
+     * values that cannot exceed 2^31 (plattice.cuh's encoding contract), which
+     * is what switched --slab-fill-ahead off at 16 slabs. So the SNAPSHOT is
+     * always 32-bit, narrowed by k_sym_walk_pack, and its reader is
+     * instantiated on that width -- see k_sym_walk_pack's comment for why that
+     * is exact. The cursors the FILL advances (pside_t::walk_*) stay walk_t. */
+    uint32_t *walk;
 };
 
 template <bool SLABBED, bool COMPACT>
@@ -1769,14 +1775,42 @@ static int pipe_side_sieve_issue(const fb_t *fb, const bench_cfg_t *cfg,
      * rather than after the join, because pside_rotate_walk turns the buffers
      * at the next issue point and the q-pipeline's issue point is inside this
      * slab. */
-    if (SLABBED && snap && snap->walk)
-        /* sizeof(*snap->walk), NOT sizeof(uint64_t): the cursor width is
-         * COMPACT-dependent, and the buffer this writes into was sized the
-         * same way. A fixed 8 here against a 4-byte allocation overruns each
-         * slab's slice into the next and walks the last one off the end. */
-        SLAB_CK(cudaMemcpyAsync(snap->walk, S->walk_cur,
-                                (size_t)fb->n * sizeof(*snap->walk),
-                                cudaMemcpyDeviceToDevice, st));
+    if (SLABBED && snap && snap->walk) {
+        /* The snapshot is 4 B/entry whatever walk_t is, so at COMPACT this is
+         * still a straight copy and at !COMPACT it has to narrow. Do NOT
+         * "simplify" the memcpy arm into the kernel: it is the common case on
+         * every job at or below 2^31 and a memcpy is cheaper than a launch. */
+        /* if constexpr, NOT a runtime if on a compile-time constant: at
+         * !COMPACT the memcpy arm is a 4 B-stride read of an 8 B-stride
+         * buffer -- every slab's slice overrunning into the next, the last
+         * walking off the end -- and only constant folding keeps it
+         * unreachable. Discarding the arm makes that unreachable BY
+         * CONSTRUCTION rather than by luck, so editing the condition (say to
+         * add a pack opt-out) cannot resurrect it. */
+        if constexpr (sizeof(typename pl_traits<COMPACT>::walk_t) ==
+                      sizeof(uint32_t))
+            SLAB_CK(cudaMemcpyAsync(snap->walk, S->walk_cur,
+                                    (size_t)fb->n * sizeof(*snap->walk),
+                                    cudaMemcpyDeviceToDevice, st));
+        else if (fb->n) {
+            /* fb->n == 0 has to be skipped, not clamped: (0 + 255) / 256 is 0
+             * and the clamp only caps the top end, so the launch would fail
+             * with an invalid configuration where the 0-byte cudaMemcpyAsync
+             * it replaces is a harmless no-op.
+             *
+             * The grid is the CALLER'S, not a wave of its own. When this runs
+             * from slab_fill_ahead the stream is st_sfa at the greatest
+             * priority and the fill beside it is deliberately confined to
+             * sfa_blocks ("wider ones would undo the confinement"); a
+             * 65535 x 256 pack would take the whole card for the duration of
+             * ~21M entries of traffic and undo precisely that. k_sym_walk_pack
+             * is a grid-stride loop, so it is correct at any grid and simply
+             * inherits whatever confinement the caller is under. */
+            k_sym_walk_pack<COMPACT><<<fblocks, fthreads, 0, st>>>(
+                snap->walk, S->walk_cur, fb->n);
+            SLAB_CK(cudaGetLastError());
+        }
+    }
     if (!do_apply) {
         SLAB_CK(cudaEventRecord(part->t1, st));
         rc = 0;
@@ -2437,6 +2471,33 @@ static int pipe_td_init(pipe_td_t *C, const fb_t *fbs1, const fb_t *fbs0,
         CK(cudaGetDevice(&dev));
         CK(cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, dev));
         C->rs_nsm = nsm;
+        /* TWO parameters are pinned here, not one: <4, false> fixes
+         * SLABBED (queried both ways below) but also COMPACT, which defaults
+         * to false -- so these measure the WIDE kernel, and the COMPACT=true
+         * instantiation that every job at or below 2^31 launches has never
+         * been occupancy-queried either. --sym's follower adds a third
+         * variant, WALKP=uint32_t at !COMPACT.
+         *
+         * What rides on it is PERFORMANCE, not correctness: the kernel takes
+         * work from the d_rs_next chunk queue (atomicAdd), so an over- or
+         * under-sized grid still resieves every chunk exactly once -- it just
+         * does it with the wrong number of resident blocks. All three variants
+         * compile to 40 registers / 0 spills under __launch_bounds__(512, 3),
+         * checked with -Xptxas -v on sm_120 AND sm_75 (the extremes of the
+         * shipped fat binary), so today the one measurement fits all of them.
+         *
+         * sm_75 NOTE: 512 x 3 = 1536 threads/SM exceeds Turing's 1024, so
+         * ptxas drops the minimum-blocks half of the bound there -- "Value of
+         * threads per SM ... is out of range. .minnctapersm will be ignored",
+         * one warning per kernel that carries it, and the fat build is the
+         * only place you see them. It costs nothing measured: registers still
+         * land on exactly 40 with 0 spills, and the grid comes from a RUNTIME
+         * occupancy query against the real device either way. Do not "fix" the
+         * warning by lowering the bound to fit Turing -- that would constrain
+         * every later arch to Turing's occupancy to silence a diagnostic that
+         * changes no generated code. If a future change makes any of them diverge in
+         * registers, this resident-wave grid is MIS-SIZED for that one and the
+         * occupancy wants querying per instantiation. */
         CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nbk,
                k_resieve_scatter_coarse<4, false>, PIPE_RS_THREADS, coarse_smem));
         C->rs_blocks[0] = nbk > 0 ? nsm * nbk : 0;
@@ -2764,6 +2825,11 @@ struct ptd_side_t {
     const typename pl_traits<COMPACT>::entry_t *plat;
     const uint32_t                             *primes, *rowrt;
     const typename pl_traits<COMPACT>::walk_t  *walk_cur;
+    /* --sym: a FOLLOWER's side 1 replays the leader's packed snapshot instead
+     * of walk_cur. Kept as a SEPARATE field rather than overwriting walk_cur,
+     * which is a different width -- the resieve is instantiated on whichever
+     * of the two is set. NULL on every other q and on side 0. */
+    const uint32_t                             *walk_sym;
     uint32_t                                    nfb, nrow;
 };
 
@@ -2773,6 +2839,7 @@ static inline ptd_side_t<COMPACT> pipe_td_side(const pside_t<COMPACT> *S)
     ptd_side_t<COMPACT> v;
     v.plat = S->plat; v.primes = S->primes; v.rowrt = S->rowrt;
     v.walk_cur = S->walk_cur; v.nfb = S->nfb; v.nrow = S->nrow;
+    v.walk_sym = NULL;
     return v;
 }
 
@@ -3146,23 +3213,49 @@ static int pipe_td_perq(pipe_td_t *C, const qlat_t *L, const bench_cfg_t *cfg,
                 C->d_sum, d_two, C->d_gbase, C->d_plist[side], C->d_pcnt[side],
                 PIPE_K, C->d_ovf, 6, j_base);
         }
+        /* --sym: a follower replays the PACKED snapshot (4 B) and everything
+         * else replays walk_cur (walk_t). Same kernel, instantiated on the
+         * width it is actually handed -- see k_sym_walk_pack. walk_sym is set
+         * only under SLABBED, only on side 1, and only for a follower, so the
+         * non-sym arms below are bit-for-bit the launches that shipped. */
+        const uint32_t *const wsym = SLABBED ? S[side]->walk_sym : NULL;
         if (walk && S[side]->nfb > nr && coarse) {
             CK(cudaMemsetAsync(C->d_rs_next, 0, 4));
-            k_resieve_scatter_coarse<4, SLABBED, COMPACT><<<C->rs_blocks[SLABBED ? 1 : 0],
-                                                   PIPE_RS_THREADS, (size_t)ncw * 4>>>(
-                S[side]->plat + nr, S[side]->primes + nr, NULL,
-                S[side]->nfb - nr, xmax, cfg->logI,
-                C->d_sum, d_two, C->d_gbase, C->d_plist[side], C->d_pcnt[side],
-                PIPE_K, C->d_ovf, 6,
-                SLABBED ? S[side]->walk_cur + nr : NULL,
-                C->d_coarse, ncw, C->rs_cshift, C->d_rs_next, PIPE_RS_CHUNK);
-        } else if (walk && S[side]->nfb > nr)
-            k_resieve_scatter<4, SLABBED, COMPACT><<<blocks, threads>>>(
-                S[side]->plat + nr, S[side]->primes + nr, NULL,
-                S[side]->nfb - nr, xmax, cfg->logI,
-                C->d_sum, d_two, C->d_gbase, C->d_plist[side], C->d_pcnt[side],
-                PIPE_K, C->d_ovf, 6,
-                SLABBED ? S[side]->walk_cur + nr : NULL);
+            if (wsym)
+                k_resieve_scatter_coarse<4, SLABBED, COMPACT, uint32_t>
+                    <<<C->rs_blocks[SLABBED ? 1 : 0],
+                       PIPE_RS_THREADS, (size_t)ncw * 4>>>(
+                    S[side]->plat + nr, S[side]->primes + nr, NULL,
+                    S[side]->nfb - nr, xmax, cfg->logI,
+                    C->d_sum, d_two, C->d_gbase, C->d_plist[side], C->d_pcnt[side],
+                    PIPE_K, C->d_ovf, 6,
+                    wsym + nr,
+                    C->d_coarse, ncw, C->rs_cshift, C->d_rs_next, PIPE_RS_CHUNK);
+            else
+                k_resieve_scatter_coarse<4, SLABBED, COMPACT><<<C->rs_blocks[SLABBED ? 1 : 0],
+                                                       PIPE_RS_THREADS, (size_t)ncw * 4>>>(
+                    S[side]->plat + nr, S[side]->primes + nr, NULL,
+                    S[side]->nfb - nr, xmax, cfg->logI,
+                    C->d_sum, d_two, C->d_gbase, C->d_plist[side], C->d_pcnt[side],
+                    PIPE_K, C->d_ovf, 6,
+                    SLABBED ? S[side]->walk_cur + nr : NULL,
+                    C->d_coarse, ncw, C->rs_cshift, C->d_rs_next, PIPE_RS_CHUNK);
+        } else if (walk && S[side]->nfb > nr) {
+            if (wsym)
+                k_resieve_scatter<4, SLABBED, COMPACT, uint32_t><<<blocks, threads>>>(
+                    S[side]->plat + nr, S[side]->primes + nr, NULL,
+                    S[side]->nfb - nr, xmax, cfg->logI,
+                    C->d_sum, d_two, C->d_gbase, C->d_plist[side], C->d_pcnt[side],
+                    PIPE_K, C->d_ovf, 6,
+                    wsym + nr);
+            else
+                k_resieve_scatter<4, SLABBED, COMPACT><<<blocks, threads>>>(
+                    S[side]->plat + nr, S[side]->primes + nr, NULL,
+                    S[side]->nfb - nr, xmax, cfg->logI,
+                    C->d_sum, d_two, C->d_gbase, C->d_plist[side], C->d_pcnt[side],
+                    PIPE_K, C->d_ovf, 6,
+                    SLABBED ? S[side]->walk_cur + nr : NULL);
+        }
         return 0;
     };
     auto run_td_side = [&](int side) -> int {
@@ -3998,7 +4091,10 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
      * would index the same hits by a PERMUTED factor-base entry, and the
      * cursors would no longer match it). */
     uint32_t *sym_surv = NULL;
-    typename pl_traits<COMPACT>::walk_t *sym_walk = NULL;
+    /* Side 1's walk cursors, PACKED to 4 B/entry whatever walk_t is (see
+     * k_sym_walk_pack). Read back through ptd_side_t::walk_sym, never
+     * walk_cur. */
+    uint32_t *sym_walk = NULL;
     uint32_t *sym_soff = NULL;          /* host: each slab's word offset */
     uint32_t *sym_nsurv = NULL;         /* host: each slab's survivor count */
     int       sym_on = 0;               /* the snapshot exists and may be used */
@@ -4913,7 +5009,12 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                     symneed += (size_t)(I * slab_rows_at(slab_plan, cfg->J, sl)) >> 5;
                 symneed *= 4;
                 if (SLABBED && sns > 1)
-                    symneed += (size_t)sns * S1.nfb * sizeof(walk_cur_t);
+                    /* sizeof(uint32_t), NOT sizeof(walk_cur_t): the snapshot
+                     * is packed to 4 B/entry by k_sym_walk_pack. Pricing it at
+                     * walk_cur_t's 8 here would overstate --sym's claim by
+                     * nslab x nfb x 4 -- 1.27 GB at 16 slabs -- and stand this
+                     * grant down for room that --sym does not actually take. */
+                    symneed += (size_t)sns * S1.nfb * sizeof(uint32_t);
             }
             PIPE_CK(cudaMemGetInfo(&f5, &t5));
             if (extra + symneed + 2 * (size_t)PIPE_VRAM_MARGIN > f5)
@@ -5092,7 +5193,6 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
     } else if (cfg->cofactor) {
         printf("  cofactor queue: inline (--no-cof-async)\n");
     }
-#undef VRAM_MARK
     /* --sym: room to keep one leader's algebraic sieve for its orbit.
      *
      * Taken last, out of what is left after every other grant, and DROPPED
@@ -5143,8 +5243,10 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
              * Above one slab it does not: S1.walk_cur has been rotated to the
              * last slab's, and each slab needs the cursors IT started from. */
             if (SLABBED && ns > 1)
-                /* sizeof(*sym_walk), not sizeof(uint64_t): the cursor
-                 * width is COMPACT-dependent (pl_traits). */
+                /* sizeof(*sym_walk) == 4 unconditionally now. It used to track
+                 * pl_traits' COMPACT-dependent walk_t; the snapshot is packed
+                 * instead, so this must agree with the VRAM guard above and
+                 * with k_sym_walk_pack's destination stride. */
                 wneed = (size_t)ns * S1.nfb * sizeof(*sym_walk);
             if (cudaMemGetInfo(&f6, &t6) != cudaSuccess) {
                 cudaGetLastError();
@@ -5184,6 +5286,9 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                     runlog_note("sym", "off: allocation failed");
                 } else {
                     sym_on = 1;
+                    /* 2.27 GB at 16 slabs, 3.54 before the pack -- the single
+                     * biggest line in the report, and it was absent from it. */
+                    VRAM_MARK("sym orbit snapshot");
                     printf("  --sym: %s algebraic polynomial -- one algebraic"
                            " sieve per orbit of special-q, %.2f GB\n",
                            sym_name(cfg->sym_have), need6 / 1073741824.0);
@@ -5198,7 +5303,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                      * across-q fill does run and the banner would have lied. */
                     if (sfa) {
                         printf("  --slab-fill-ahead: within-q only under --sym"
-                               " -- each leader's slab 0 fills inline, the"
+                               " -- each leader's slabs 0 and 1 fill inline, the"
                                " across-q fill is off (its q may be a follower,"
                                " which has no side-1 sieve)\n");
                         runlog_note("slab-fill-ahead", "within-q only (--sym)");
@@ -5223,6 +5328,10 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
     } else if (cfg->sym_have) {
         runlog_note("sym", "off (--no-sym)");
     }
+    /* Deliberately here and not above the --sym block: the snapshot is the
+     * largest optional claim in the run, so a report that stopped short of it
+     * listed every grant except the one most likely to have taken the room. */
+#undef VRAM_MARK
     /* Name the fill knobs in the banner: a knob the log does not show is one
      * a reader cannot prove was live. */
     if (cfg->fill_rows)
@@ -5817,7 +5926,8 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         };
         /* --sym: S1.ev[2] alone does NOT order this copy against the reader it
          * can overwrite. The slice written here is read by a FOLLOWER's
-         * trial division (views_and_prep sets tdS1.walk_cur to it), which runs
+         * trial division (views_and_prep sets tdS1.walk_sym to it -- NOT
+         * walk_cur, which is now the leader's live rotated cursors), which runs
          * on the legacy stream, while st_sfa is cudaStreamNonBlocking and so
          * has no implicit ordering against it -- and for a follower S1.ev[2]
          * is stale from its leader, exactly as sv_sfa was. etd is recorded
@@ -6823,7 +6933,10 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                  * replays them, so it gets the leader's, from the snapshot
                  * taken inside the leader's own slab. */
                 if (q_sym == 2 && sym_walk)
-                    tdS1.walk_cur = sym_walk + (size_t)slab * S1.nfb;
+                    /* walk_sym, not walk_cur: the snapshot is packed to 4 B
+                     * and walk_cur is walk_t. Assigning it here used to work
+                     * only because both were pl_traits<COMPACT>::walk_t. */
+                    tdS1.walk_sym = sym_walk + (size_t)slab * S1.nfb;
                 if (!want_next_q()) return 0;
                 /* --fill-ahead: prepared already, two ahead, during the
                  * previous q's TD (promoted from spec2 at the loop top) */
@@ -9411,9 +9524,23 @@ extern "C" int run_pipeline(const fb_t *fb1, const fb_t *fbs1,
         return pipe_impl_any(&plan, fb1, fbs1, fb0, fbs0, qlist, nq, qgen,
                              POLY, cfg);
     }
-    /* One-slab plans always satisfy I * J <= 2^31 (slab_area_jmax). */
-    printf("  walk state: compact (8 B/ideal)\n");
-    runlog_note("walk-state", "compact (8 B/ideal)");
+    /* One-slab plans always satisfy I * J <= 2^31 (slab_area_jmax), so the
+     * rule can only be overridden from OUTSIDE it -- PIPE_TEST_WIDE_WALK,
+     * which pipe_impl_any honours on this path too. Ask that same function
+     * rather than hardcoding compact here: a banner naming a specialisation
+     * the run did not use mislabels the log, the runlog note and every gate
+     * that greps either (the new wide-walk arm asserts on exactly these two
+     * strings). The slabbed branch above cross-checks the rule; this one had
+     * no check to drift from. */
+    if (pipe_impl_compact_walk(cfg)) {
+        printf("  walk state: compact (8 B/ideal)\n");
+        runlog_note("walk-state", "compact (8 B/ideal)");
+    } else {
+        printf("  walk state: wide (24 B/ideal, 8 B cursor;"
+               " PIPE_TEST_WIDE_WALK)\n");
+        runlog_note("walk-state",
+                    "wide (24 B/ideal, 8 B cursor; PIPE_TEST_WIDE_WALK)");
+    }
     return pipe_impl_any(&plan, fb1, fbs1, fb0, fbs0, qlist, nq, qgen,
                          POLY, cfg);
 }

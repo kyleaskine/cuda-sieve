@@ -971,7 +971,22 @@ __global__ void k_emit_ranked_sum(const uint32_t *__restrict bits,
  * set of (survivor, prime) pairs is unchanged: a coarse bit is clear only
  * when every summary bit under it is.
  */
-template <int UNROLL, bool SLABBED, bool COARSE, bool COMPACT = false>
+/* Keeps WALKP out of template argument DEDUCTION below. Without it a caller
+ * that passes a literal 0 for walk_cur -- which the standalone harnesses in
+ * bench_kernels.cu do, and did before the cursors were ever templated -- makes
+ * deduction fail instead of falling back to the default width. */
+template <typename T> struct rs_nondeduced { typedef T type; };
+
+/* WALKP is the STORED width of the run-ahead cursors, which is not always the
+ * width x is advanced in. --sym's snapshot (sym_walk) keeps them as uint32_t
+ * even at !COMPACT, because a slab-local position is below 2^31 by
+ * construction (plattice.cuh's encoding contract) while walk_t is 64-bit for
+ * the ADVANCE -- pl_next64's increment can exceed 2^32 at any logI. So the
+ * load widens and the arithmetic below is untouched; any stored value at or
+ * above xmax (including the UINT32_MAX clamp k_sym_walk_pack writes) still
+ * takes the same early return. */
+template <int UNROLL, bool SLABBED, bool COARSE, bool COMPACT = false,
+          typename WALKP = typename pl_traits<COMPACT>::walk_t>
 __device__ __forceinline__ unsigned long long
 rs_walk_one(uint32_t k, const typename pl_traits<COMPACT>::entry_t *__restrict plat,
             const uint32_t *__restrict primes, const uint8_t *__restrict ispow,
@@ -979,7 +994,7 @@ rs_walk_one(uint32_t k, const typename pl_traits<COMPACT>::entry_t *__restrict p
             const uint32_t *__restrict summary, const uint32_t *__restrict bits,
             const uint32_t *__restrict gbase, uint32_t *__restrict plist,
             uint32_t *__restrict pcnt, uint32_t K, int log_gran,
-            const typename pl_traits<COMPACT>::walk_t *__restrict walk_cur,
+            const typename rs_nondeduced<WALKP>::type *__restrict walk_cur,
             const uint32_t *__restrict s_coarse, int cshift)
 {
     typedef typename pl_traits<COMPACT>::walk_t walk_t;
@@ -990,11 +1005,20 @@ rs_walk_one(uint32_t k, const typename pl_traits<COMPACT>::entry_t *__restrict p
      * WHERE the walk starts -- one loop serves both. Under SLABBED, check
      * walk_cur[k] >= xmax before loading/unpacking plat[k] so primes with zero
      * hits in this slab skip the walk-parameter load entirely (PL_INVALID
-     * entries hold walk_invalid >= xmax). The run-ahead buffer stays uint32
-     * because every in-slab position is below 2^31. */
+     * entries hold walk_invalid >= xmax).
+     *
+     * WHAT THE NARROW LOAD RESTS ON is ">= xmax is interchangeable", NOT any
+     * bound on the stored value. Do not restate this as "every position is
+     * below 2^31": that is false at !COMPACT, where k_rows_walk_next stores an
+     * unclamped (t << logI) + o -- ~2^49 for a row-tier prime with no hit in
+     * this slab -- and walk_invalid is UINT64_MAX besides. Those all exceed
+     * xmax (<= 2^29) and take the early return, which is exactly why clamping
+     * them to UINT32_MAX in k_sym_walk_pack changes nothing a reader can
+     * observe. A narrowing store or a "< 2^31" assertion on this path would
+     * break the row tier, not protect it. */
     walk_t x;
     if constexpr (SLABBED) {
-        x = walk_cur[k];
+        x = (walk_t)walk_cur[k];   /* widens when WALKP is narrower than walk_t */
         if (x >= xmax) return 0;
     }
     typename pl_traits<COMPACT>::dec_t P;
@@ -1063,7 +1087,39 @@ rs_walk_one(uint32_t k, const typename pl_traits<COMPACT>::entry_t *__restrict p
     return ovf;
 }
 
-template <int UNROLL, bool SLABBED = false, bool COMPACT = false>
+/* --sym: narrow one slab's walk cursors into the orbit snapshot.
+ *
+ * WHY THIS EXISTS AT ALL.  sym_walk is nslab x nfb entries and is the single
+ * largest --sym allocation: at 16 slabs and 21.3M ideals it is 2.54 GB of a
+ * 3.54 GB snapshot, which is what pushed --slab-fill-ahead's own 0.99 GB over
+ * the VRAM guard and switched the ahead fill off on the largest geometry.
+ * Storing it at 4 bytes halves that.
+ *
+ * WHY IT IS EXACT.  A slab-local position is below 2^31 by plattice.cuh's
+ * encoding contract (x = (i + I/2) + (j << logI), with every in-slab x below
+ * 2^31), so a live cursor always fits. The 64-bit walk_t exists for the
+ * ADVANCE -- pl_next64's increment can exceed 2^32 -- not for the value. A
+ * cursor at or above the slab's xmax means "no hits left in this slab" and is
+ * the only other thing stored; the reader (rs_walk_one) tests exactly
+ * `x >= xmax` with xmax <= 2^29, so every such value is interchangeable and
+ * clamping them all to UINT32_MAX preserves the comparison. walk_invalid
+ * (UINT64_MAX at !COMPACT) clamps to UINT32_MAX and still reads as invalid. */
+template <bool COMPACT>
+__global__ void k_sym_walk_pack(uint32_t *__restrict dst,
+                                const typename pl_traits<COMPACT>::walk_t
+                                    *__restrict src,
+                                uint32_t n)
+{
+    const uint64_t stride = bench_grid_stride_x();
+    for (uint64_t k = bench_grid_thread_x(); k < n; k += stride) {
+        const typename pl_traits<COMPACT>::walk_t x = src[k];
+        dst[k] = (x >= (typename pl_traits<COMPACT>::walk_t)UINT32_MAX)
+                     ? UINT32_MAX : (uint32_t)x;
+    }
+}
+
+template <int UNROLL, bool SLABBED = false, bool COMPACT = false,
+          typename WALKP = typename pl_traits<COMPACT>::walk_t>
 __global__ void k_resieve_scatter(const typename pl_traits<COMPACT>::entry_t *__restrict plat,
                                   const uint32_t *__restrict primes,
                                   const uint8_t *__restrict ispow,
@@ -1076,14 +1132,15 @@ __global__ void k_resieve_scatter(const typename pl_traits<COMPACT>::entry_t *__
                                   uint32_t K,
                                   unsigned long long *__restrict noverflow,
                                   int log_gran,
-                                  const typename pl_traits<COMPACT>::walk_t *__restrict walk_cur)
+                                  const typename rs_nondeduced<WALKP>::type
+                                      *__restrict walk_cur)
 {
     const uint32_t Imask = (1u << logI) - 1;
     const uint64_t stride = bench_grid_stride_x();
     unsigned long long ovf = 0;
 
     for (uint64_t kk = bench_grid_thread_x(); kk < n; kk += stride) {
-        ovf += rs_walk_one<UNROLL, SLABBED, false, COMPACT>(
+        ovf += rs_walk_one<UNROLL, SLABBED, false, COMPACT, WALKP>(
             (uint32_t)kk, plat, primes, ispow, xmax, logI, Imask,
             summary, bits, gbase, plist, pcnt, K, log_gran, walk_cur,
             nullptr, 0);
@@ -1106,7 +1163,8 @@ __global__ void k_resieve_scatter(const typename pl_traits<COMPACT>::entry_t *__
  *
  * __launch_bounds__(512, 3) keeps 40 regs / 0 B stack (3 blocks/SM) on
  * sm_80..120; caller must launch with PIPE_RS_THREADS == 512 (whole warps). */
-template <int UNROLL, bool SLABBED, bool COMPACT = false>
+template <int UNROLL, bool SLABBED, bool COMPACT = false,
+          typename WALKP = typename pl_traits<COMPACT>::walk_t>
 __global__ __launch_bounds__(512, 3)
 void k_resieve_scatter_coarse(const typename pl_traits<COMPACT>::entry_t *__restrict plat,
                               const uint32_t *__restrict primes,
@@ -1120,7 +1178,8 @@ void k_resieve_scatter_coarse(const typename pl_traits<COMPACT>::entry_t *__rest
                               uint32_t K,
                               unsigned long long *__restrict noverflow,
                               int log_gran,
-                              const typename pl_traits<COMPACT>::walk_t *__restrict walk_cur,
+                              const typename rs_nondeduced<WALKP>::type
+                                  *__restrict walk_cur,
                               const uint32_t *__restrict coarse,
                               uint32_t ncoarse, int cshift,
                               uint32_t *__restrict d_next,
@@ -1151,7 +1210,7 @@ void k_resieve_scatter_coarse(const typename pl_traits<COMPACT>::entry_t *__rest
         const uint32_t k = (w << 5) + lane;
         w++;
         if (k < n) {
-            ovf += rs_walk_one<UNROLL, SLABBED, true, COMPACT>(
+            ovf += rs_walk_one<UNROLL, SLABBED, true, COMPACT, WALKP>(
                 k, plat, primes, ispow, xmax, logI, Imask,
                 summary, bits, gbase, plist, pcnt, K, log_gran, walk_cur,
                 s_coarse, cshift);

@@ -902,15 +902,97 @@ else
     if [ -s $TMP/sy0.txt ] && [ -n "$syn" ] && [ "$syn" -gt 0 ] 2>/dev/null &&
        grep -qi 'compact' $TMP/sy0.out && [ "${sysl:-0}" -gt 1 ] 2>/dev/null &&
        [ "${sysh:-0}" -gt 0 ] 2>/dev/null &&
-       cmp -s $TMP/sy0.txt $TMP/sy1.txt; then
-        printf 'PASS   %-34s COMPACT, %s slabs, %s shared, %s relations, --sym == --sym-no-reuse\n' \
+       cmp -s $TMP/sy0.txt $TMP/sy1.txt &&
+       ./bench --check-relations $TMP/sy0.txt --poly $SYMJOB 2>&1 | grep -q 'PASS'; then
+        printf 'PASS   %-34s COMPACT, %s slabs, %s shared, %s relations, --sym == --sym-no-reuse, norms rebuild\n' \
             "--sym slabbed COMPACT snapshot" "$sysl" "$sysh" "$syn"
     else
-        printf 'FAIL   %-34s rel=%s compact=%s slabs=%s shared=%s, relations %s\n' \
+        # No `|| echo 0`: grep -c prints 0 AND exits 1 on no match, so the
+        # fallback appends a second line and breaks the one-line FAIL format.
+        printf 'FAIL   %-34s rel=%s compact=%s slabs=%s shared=%s, relations %s, norms=%s\n' \
             "--sym slabbed COMPACT snapshot" "${syn:-none}" \
-            "$(grep -ci 'compact' $TMP/sy0.out 2>/dev/null || echo 0)" \
+            "$(grep -ci 'compact' $TMP/sy0.out 2>/dev/null)" \
             "${sysl:-none}" "${sysh:-none}" \
-            "$(cmp -s $TMP/sy0.txt $TMP/sy1.txt && echo same || echo DIFFER)"; fail=1
+            "$(cmp -s $TMP/sy0.txt $TMP/sy1.txt && echo same || echo DIFFER)" \
+            "$(./bench --check-relations $TMP/sy0.txt --poly $SYMJOB 2>&1 | grep -q 'PASS' && echo ok || echo BAD)"; fail=1
+    fi
+
+    # THE PACKED SNAPSHOT (k_sym_walk_pack) AT THE WIDE WALK.
+    #
+    # WHY THIS ARM HAD TO BE ADDED: every --sym arm above runs at I * J = 2^31,
+    # which is <= PL_COMPACT_END, so walk_t is ALREADY uint32_t there and the
+    # snapshot copy is a straight memcpy. k_sym_walk_pack -- which narrows
+    # 8-byte cursors to 4 and is the whole reason sym_walk halved -- runs only
+    # at I * J > 2^31 and was therefore covered by NO gate. The cheap way in is
+    # PIPE_TEST_WIDE_WALK=1, which forces the wide specialisation at this same
+    # small geometry (pipe_impl_compact_walk and the banner both honour it), so
+    # the pack runs without paying for a logI-17 factor base.
+    #
+    # Three-way: wide --sym must equal wide --sym-no-reuse (the snapshot is
+    # read correctly) AND equal the COMPACT sy0.txt from the arm above (the
+    # walk specialisation is an optimisation, not a semantic change). A pack
+    # that truncated, or a reader that took the wrong width, starts the
+    # follower's resieve at the wrong position and loses or invents relations,
+    # so byte-identity is the real assertion and "wide" is what proves the path
+    # was actually taken. `env`, not a prefix assignment, per the old-bash note
+    # in gate-scripts-must-fail.
+    # THREE runs, because the pack has TWO callers and they are reached by
+    # different paths: the inline side-1 issue, and slab_fill_ahead's
+    # apply-only issue on st_sfa (ordered against the previous follower's
+    # reader only by the etd wait). The second is the one finding 201 exists
+    # to unlock at 16 slabs, and leaving --slab-fill-ahead to the card default
+    # here asserted nothing about it -- while the row-88 arm below, which DOES
+    # force sfa with --sym, runs at the COMPACT geometry where the snapshot is
+    # a plain memcpy and the pack never runs. So wide-walk AND the ahead fill
+    # together had no coverage anywhere in this suite.
+    env PIPE_TEST_WIDE_WALK=1 ./bench --pipeline --cofactor $NOCAL $SY --sym \
+        --relations $TMP/syw0.txt > $TMP/syw0.out 2>&1 || true
+    env PIPE_TEST_WIDE_WALK=1 ./bench --pipeline --cofactor $NOCAL $SY --sym \
+        --sym-no-reuse --relations $TMP/syw1.txt > $TMP/syw1.out 2>&1 || true
+    env PIPE_TEST_WIDE_WALK=1 ./bench --pipeline --cofactor $NOCAL $SY --sym \
+        --slab-fill-ahead --relations $TMP/syw2.txt > $TMP/syw2.out 2>&1 || true
+    sywn=$(grep 'total relations' $TMP/syw0.out | tail -1 | awk '{print $NF}') || true
+    sywsl=$(grep -oE '[0-9]+ slabs' $TMP/syw0.out | tail -1 | grep -oE '^[0-9]+') || true
+    sywsh=$(grep -oE '[0-9]+ shared' $TMP/syw0.out | tail -1 | grep -oE '^[0-9]+') || true
+    # The ahead fills the sfa run owes, derived exactly as the row-88 arm does:
+    # within-q only under --sym, so leaders * (nslab - 2).
+    syw2fa=$(grep -oE 'side-1 fill ahead \(--slab-fill-ahead\) +[0-9]+' $TMP/syw2.out \
+             | tail -1 | grep -oE '[0-9]+$') || true
+    syw2ld=$(grep -oE '[0-9]+ leader\(s\)' $TMP/syw2.out | tail -1 | grep -oE '^[0-9]+') || true
+    syw2sl=$(grep -oE '[0-9]+ slabs' $TMP/syw2.out | tail -1 | grep -oE '^[0-9]+') || true
+    syw2want=-1
+    if [ -n "$syw2ld" ] && [ -n "$syw2sl" ] && [ "$syw2sl" -gt 1 ] 2>/dev/null; then
+        syw2want=$((syw2ld * (syw2sl - 2)))
+    fi
+    # EVERY run is checked for the specialisation, not just syw0. A control
+    # that silently ran compact would match byte for byte and the arm would
+    # report "wide == wide" having compared wide against compact.
+    sywwide=yes
+    for f in syw0 syw1 syw2; do
+        grep -q 'walk state: wide' $TMP/$f.out || sywwide=no
+        ! grep -q 'walk state: compact' $TMP/$f.out || sywwide=no
+        ! grep -q 'internal error' $TMP/$f.out || sywwide=no
+    done
+    if [ -s $TMP/syw0.txt ] && [ -n "$sywn" ] && [ "$sywn" -gt 0 ] 2>/dev/null &&
+       [ "$sywwide" = yes ] &&
+       [ "${sywsl:-0}" -gt 1 ] 2>/dev/null && [ "${sywsh:-0}" -gt 0 ] 2>/dev/null &&
+       [ "$syw2want" -ge 0 ] 2>/dev/null && [ "${syw2fa:-none}" = "$syw2want" ] &&
+       grep -q 'within-q only under --sym' $TMP/syw2.out &&
+       cmp -s $TMP/syw0.txt $TMP/syw1.txt && cmp -s $TMP/syw0.txt $TMP/sy0.txt &&
+       cmp -s $TMP/syw0.txt $TMP/syw2.txt &&
+       ./bench --check-relations $TMP/syw0.txt --poly $SYMJOB 2>&1 | grep -q 'PASS'; then
+        printf 'PASS   %-34s wide walk, %s slabs, %s shared, %s relations, %s ahead fills, == no-reuse AND == compact AND == sfa, norms rebuild\n' \
+            "--sym packed snapshot (wide walk)" "$sywsl" "$sywsh" "$sywn" "$syw2fa"
+    else
+        # No `|| echo 0` on grep -c: it PRINTS 0 and EXITS 1 on no match, so the
+        # fallback appends a second line and the FAIL breaks the one-line format.
+        printf 'FAIL   %-34s rel=%s wide3=%s slabs=%s shared=%s ahead=%s/want=%s vs-no-reuse=%s vs-compact=%s vs-sfa=%s norms=%s\n' \
+            "--sym packed snapshot (wide walk)" "${sywn:-none}" "$sywwide" \
+            "${sywsl:-none}" "${sywsh:-none}" "${syw2fa:-none}" "$syw2want" \
+            "$(cmp -s $TMP/syw0.txt $TMP/syw1.txt && echo same || echo DIFFER)" \
+            "$(cmp -s $TMP/syw0.txt $TMP/sy0.txt && echo same || echo DIFFER)" \
+            "$(cmp -s $TMP/syw0.txt $TMP/syw2.txt && echo same || echo DIFFER)" \
+            "$(./bench --check-relations $TMP/syw0.txt --poly $SYMJOB 2>&1 | grep -q 'PASS' && echo ok || echo BAD)"; fail=1
     fi
 
     # ROW 88: --sym AND --slab-fill-ahead MUST AGREE TO THE BYTE.

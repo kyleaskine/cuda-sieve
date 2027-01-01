@@ -22,7 +22,7 @@ barren degenerate special-q — is already merged via PR #10 / `2a0709a`):
 Every item below is tracked in `bench/STATUS.md` (rows 77–84), which is the
 authoritative record of what is true today; this file is the survey.
 
-**Progress, 2026-12-30 (rows 77–80, 82, and both halves of 83 closed; 81 parked; 84 open):**
+**Progress, 2027-01-01 (rows 77–80, 82, both halves of 83, and 81 closed; 84 open):**
 
 - **Row 77 — GATED CLEAN, MEASURED, REFUTED on this card, and REVERTED out of
   the tree.** Every GPU gate passed (`abcheck` 36/36 identical, racecheck 0
@@ -85,8 +85,10 @@ authoritative record of what is true today; this file is the survey.
   −1.00%, `c183` −1.02%, `c194` −0.89%, `c194 --no-q-pipeline` −0.60%, `nfs`
   −0.19%, `AS276` 4L mixed −0.64% 4/4) while also taking slow-FS checkpoint
   `fsync` off the q-loop.
-- Row 84 (`--instances`): not started (**row 81 `--sym` is parked** — 0 of 32
-  jobs in the tree have orbit > 1).
+- Row 84 (`--instances`): not started. (Row 81 `--sym` is no longer parked:
+  it LANDED 2026-12-31 in `696a152`, and row 88 then let it keep
+  `--slab-fill-ahead` (`eb5db9b`). Row 84 still owes the
+  `pipe_inst_reserve()` restoration in `--sym`'s VRAM check.)
 
 ---
 
@@ -156,7 +158,7 @@ authoritative record of what is true today; this file is the survey.
 ### Phase 2 — Larger pipeline & algorithmic wins (STATUS rows 81, 82, 83, 84)
 
 Evaluate in order after Phase 1 lands:
-1. **Row 81 (`--sym`):** Biggest single speedup on the board (~25–37%) for symmetric SNFS jobs (`x^6 - 15`, etc.). Port Greg's `sym.c`, source-level orbit grouping in `fbgen.c`, `symcheck`, and `pipeline.cuh` integration (including MSVC fixes `3dba293` / `d51f7a6`), reconciling with `3dde6f1`/`693fcfc`/`7301c33`.
+1. ~~**Row 81 (`--sym`)**~~ — **DONE 2026-12-31 (`696a152`), and measured at -23.2% on `2_2742L` once row 88 (`eb5db9b`) let it keep `--slab-fill-ahead`.** Greg's `sym.c`, the orbit grouping in `fbgen.c`, `symcheck` and the `pipeline.cuh` integration are all in. Left over: row 84 owes `pipe_inst_reserve()` in `--sym`'s VRAM check, and the across-q ahead fill is still off under `--sym` (remainder of row 88).
 2. **Row 82 (`--cof-async`):** Clean −2% to −3% wall win across large jobs and hides slow-filesystem checkpoint `fsync` stalls. Port `e8480db` + follow-ups (`c053175`, `cdaac97`, `d292da4`, `ac176c7`).
 3. **Row 83 (Small-L2 / cross-card scaling):** Prefer Greg's startup slab calibration (`101cbfc` `slabcal.cuh` + `6503b5d` `vram_model.h`) as the general cross-card mechanism; if we later want extra headroom on 4–6 MB L2 Ampere cards, benchmark PR #13's `--fill-passes` / `--fill-gate-passes` (`a63ed082`, `81cc11df`) head-to-head against slab calibration.
 4. **Row 84 (`--instances`):** Defer unless small-job utilization on wide GPUs becomes a bottleneck.
