@@ -88,7 +88,7 @@ static int algebraic_above_lim(void)
 {
     poly_t P;
     sqgen_t *G;
-    qsel_t s, prev = {0, 0};
+    qsel_t s, prev = {0};
     unsigned n = 0;
     if (poly_load("testdata/octic.poly", &P)) return -1;
     G = sqgen_create(&P, 1, P.alim + 1, P.alim + 1000, 0);
@@ -168,7 +168,7 @@ static int oracle_agreement(void)
     const uint32_t qmin = 120000000, qmax = 120001000;
     poly_t P;
     sqgen_t *G;
-    qsel_t got = {0, 0};
+    qsel_t got = {0};
     FILE *f;
     char line[4096];
     unsigned n = 0;

@@ -872,6 +872,89 @@ else
         "$(cmp -s $TMP/hv0.cand $TMP/hv1.cand && echo same || echo DIFFER)" \
         "$(cmp -s $TMP/hv0.txt  $TMP/hv1.txt  && echo same || echo DIFFER)"; fail=1
 fi
+
+# --sym's walk-cursor SNAPSHOT, at the one shape that exercises it.
+#
+# The snapshot is only taken when the band is SLABBED, and its element width
+# is the COMPACT-dependent walk_t: 8 bytes plain, 4 under COMPACT. Every
+# other --sym test in this tree runs at logI 17, which is NOT compact, so a
+# hardcoded sizeof(uint64_t) in the copy is right there and the suite reports
+# green -- while logI 16 / J 32768, which picks COMPACT *and* splits into
+# slabs, dies with "cudaMemcpyAsync ... invalid argument" because the copy is
+# twice the allocation. That is the only combination that catches it.
+#
+# --sym-no-reuse is the control: it groups the orbits and maps every
+# follower's basis exactly as --sym does and simply never reads a leader's
+# sieve back, so the two must agree BYTE FOR BYTE. The arm asserts it reached
+# COMPACT, split into more than one slab, and actually SHARED a q -- with no
+# follower there is no snapshot, and the comparison would pass having tested
+# nothing.
+SYMJOB=../oracle/2_2742L.job
+if [ ! -f "$SYMJOB" ]; then
+    printf 'FAIL   %-34s %s missing: the only symmetric job in oracle/\n' "--sym slabbed COMPACT snapshot" "$SYMJOB"; fail=1
+else
+    SY="--poly $SYMJOB --sq-side 1 --logI 16 --region 14 --J 32768 --qrange 100000000: --nq 2"
+    ./bench --pipeline --cofactor $NOCAL $SY --sym                --relations $TMP/sy0.txt > $TMP/sy0.out 2>&1 || true
+    ./bench --pipeline --cofactor $NOCAL $SY --sym --sym-no-reuse --relations $TMP/sy1.txt > $TMP/sy1.out 2>&1 || true
+    syn=$(grep 'total relations' $TMP/sy0.out | tail -1 | awk '{print $NF}') || true
+    sysl=$(grep -oE '[0-9]+ slabs' $TMP/sy0.out | tail -1 | grep -oE '^[0-9]+') || true
+    sysh=$(grep -oE '[0-9]+ shared' $TMP/sy0.out | tail -1 | grep -oE '^[0-9]+') || true
+    if [ -s $TMP/sy0.txt ] && [ -n "$syn" ] && [ "$syn" -gt 0 ] 2>/dev/null &&
+       grep -qi 'compact' $TMP/sy0.out && [ "${sysl:-0}" -gt 1 ] 2>/dev/null &&
+       [ "${sysh:-0}" -gt 0 ] 2>/dev/null &&
+       cmp -s $TMP/sy0.txt $TMP/sy1.txt; then
+        printf 'PASS   %-34s COMPACT, %s slabs, %s shared, %s relations, --sym == --sym-no-reuse\n' \
+            "--sym slabbed COMPACT snapshot" "$sysl" "$sysh" "$syn"
+    else
+        printf 'FAIL   %-34s rel=%s compact=%s slabs=%s shared=%s, relations %s\n' \
+            "--sym slabbed COMPACT snapshot" "${syn:-none}" \
+            "$(grep -ci 'compact' $TMP/sy0.out 2>/dev/null || echo 0)" \
+            "${sysl:-none}" "${sysh:-none}" \
+            "$(cmp -s $TMP/sy0.txt $TMP/sy1.txt && echo same || echo DIFFER)"; fail=1
+    fi
+
+    # A SAVED TUNING MUST NOT RESURRECT WHAT --sym SUPPRESSED.
+    #
+    # --sym forbids --slab-fill-ahead and pins it to 0 in bench_main, but
+    # tuned_step runs AFTER that and used to apply a saved slab_fill_ahead
+    # unconditionally, so any card whose tuned.txt carries it aborted every
+    # symmetric job with "internal error: --sym with --fill-ahead,
+    # --slab-fill-ahead or --fill-concurrent still on" before sieving a single
+    # q. tuned.txt ships with the clients, so this was a field failure, and
+    # tuned_invalid() has no sym rule to catch it.
+    #
+    # The entry is built from bench's OWN `tuned-run:` line, which prints the
+    # exact lookup key, so this arm works on any card instead of hardcoding
+    # one. It asserts the tuning was actually APPLIED: a key that failed to
+    # match would make the run pass having tested nothing at all.
+    tr=$(grep -m1 '^tuned-run: ' $TMP/sy0.out | sed 's/^tuned-run: //')
+    if [ -z "$tr" ]; then
+        printf 'FAIL   %-34s no tuned-run line to build a key from\n' "--sym vs a saved --slab-fill-ahead"; fail=1
+    else
+        TC=$TMP/symtuned; mkdir -p $TC/cuda-sieve
+        { echo "# cuda-sieve tuned v1"
+          echo "# card|cc|SMs|logI|J|region|nslab|side|alim|rlim|policy|flags|note"
+          printf '%s|%s|%s|%s|%s|%s|--slab-fill-ahead|cofcheck --sym regression probe\n' \
+            "$(echo "$tr" | cut -d'|' -f1-6)" "${sysl:-1}" \
+            "$(echo "$tr" | cut -d'|' -f7)" "$(echo "$tr" | cut -d'|' -f8)" \
+            "$(echo "$tr" | cut -d'|' -f9)" "$(echo "$tr" | cut -d'|' -f10)"
+        } > $TC/cuda-sieve/tuned.txt
+        XDG_CONFIG_HOME=$TC ./bench --pipeline --cofactor $NOCAL $SY \
+            --relations $TMP/sy2.txt > $TMP/sy2.out 2>&1
+        sy2rc=$?
+        sy2n=$(grep 'total relations' $TMP/sy2.out | tail -1 | awk '{print $NF}') || true
+        if [ "$sy2rc" -eq 0 ] && [ -n "$sy2n" ] && [ "$sy2n" -gt 0 ] 2>/dev/null &&
+           grep -q 'applied --slab-fill-ahead' $TMP/sy2.out &&
+           ! grep -q 'internal error' $TMP/sy2.out; then
+            printf 'PASS   %-34s saved sfa applied+suppressed, %s relations\n' "--sym vs a saved --slab-fill-ahead" "$sy2n"
+        else
+            printf 'FAIL   %-34s rc=%s rel=%s sfa-found=%s internal-error=%s\n' \
+                "--sym vs a saved --slab-fill-ahead" "$sy2rc" "${sy2n:-none}" \
+                "$(grep -c 'applied --slab-fill-ahead' $TMP/sy2.out 2>/dev/null || echo 0)" \
+                "$(grep -c 'internal error' $TMP/sy2.out 2>/dev/null || echo 0)"; fail=1
+        fi
+    fi
+fi
 # Row 75: adaptive per-slab overflow selector in auto mode. At allowance 145
 # (~60% 1-row overflow <= 99%) auto stays in 1-row for all 3 q; at allowance
 # 160 (100% overflow > 99% on q=0) auto switches to dense on q=1..2, both

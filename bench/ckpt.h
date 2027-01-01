@@ -212,6 +212,25 @@ static inline void ckpt_job_text(const poly_t *P, const bench_cfg_t *cfg,
                 cfg->ecm_b1[0], cfg->ecm_b1[1], cfg->ecm_b2[0], cfg->ecm_b2[1],
                 cfg->ecm_curves, cfg->cof_abort_side[0], cfg->cof_abort_side[1],
                 cfg->cof_rounds, cfg->cof_budget);
+    /* --sym CHANGES THE ORDER q ARE EMITTED IN, so it belongs here: a band
+     * under --sym walks each q's roots grouped into orbits (leader first),
+     * and a band without it walks plain root order. A resume winds the
+     * stream to the saved (q, rho) BY POSITION, so a checkpoint written in
+     * one order and wound in the other skips every q the two orders disagree
+     * about and exits 0 with no warning -- the silent loss that source-side
+     * grouping exists to prevent. symcheck's resume arm measures 159-315 of
+     * 400 positions actually moving, so the disagreement is the common case,
+     * not a corner.
+     *
+     * EMITTED ONLY WHEN SYM IS ACTIVE, which keeps every checkpoint written
+     * before this field existed resumable: a --no-sym or non-symmetric run
+     * hashes byte-for-byte as it always did. A sym-active run hashes
+     * differently, so an ungrouped checkpoint is REJECTED rather than wound
+     * in the wrong order -- which is the point, and matters most right now
+     * because --sym defaults ON, so an in-flight checkpoint taken with the
+     * previous binary would otherwise be resumed grouped. */
+    if (cfg->sym && cfg->sym_have)
+        ckpt_fp_cat(out, n, &k, " sym=%u", cfg->sym_have);
     /* Norm mode (horner vs interp) is deliberately excluded: relations from
      * both are valid and exact-verified, so checkpoints written before or
      * across the --norm interp default switch resume seamlessly. */

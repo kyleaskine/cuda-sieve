@@ -144,12 +144,46 @@ GPU_ARCH_full := $(GPU_ARCH_all_SASS) \
 # iteration on a Blackwell host, CF_LMAX=3 is 277 s and still shippable (see
 # the CF_LMAX block below). Why ptxas scales this way is unsolved; STATUS.md
 # item 16 carries the open experiment.
-GPU_ARCH ?= all
+# DEFAULT IS native (changed 2026-12-31, Kyle's call): building for a card you
+# do not have is a near-zero use case, and the saving is real off Blackwell --
+# sm_80 alone is 26 s against 750 s for the fat set, ~29x. On a Blackwell host
+# it saves almost nothing (sm_120 alone dominates ptxas either way), so this is
+# a change for Ampere/Ada hosts and for anyone building on a rental.
+#
+# The one build that still NEEDS the fat set is the NFS@Home handoff: Greg's
+# clients run on volunteers' cards, so that build must pass GPU_ARCH=all
+# explicitly. See GPU_ARCH_FAT_REMINDER below -- a non-fat build says so.
+GPU_ARCH ?= native
+
+# Did GPU_ARCH come from the line above, or from the user? $(origin) reports
+# "file" ONLY for this file's own default; a command line or environment
+# setting reports those instead. The distinction matters at detection failure:
+# the DEFAULT must fall back to the portable set so a GPU-less build still
+# works (this project has compiled in k8s pods with no card -- that is how
+# CUDA 13's compute_70 rejection was confirmed), while an EXPLICIT
+# GPU_ARCH=native must fail loudly, because the user named a specific target
+# that this build cannot determine.
+GPU_ARCH_DEFAULTED := $(filter file,$(origin GPU_ARCH))
+
+# Goals that compile no CUDA -- see the guard in the native branch below. An
+# EMPTY goal list means the default goal (`all`), which DOES need nvcc.
+GPU_ARCH_NO_NVCC_GOALS := clean fbgen sqgentest normscan symcheck symcheck-gate \
+                          fbgencheck sqgencheck walkcheck chunksimcheck
+GPU_ARCH_NEEDS_NVCC := $(strip $(if $(MAKECMDGOALS),\
+                         $(filter-out $(GPU_ARCH_NO_NVCC_GOALS),$(MAKECMDGOALS)),1))
 
 ifeq ($(GPU_ARCH),all)
 NVCC_ARCH := $(GPU_ARCH_all)
 else
 ifeq ($(GPU_ARCH),native)
+ifeq ($(GPU_ARCH_NEEDS_NVCC),)
+# No CUDA in this build, so do not probe the driver and leave NVCC_ARCH unset:
+# nothing expanding it is a prerequisite of these goals. `make clean` and the
+# C-only tools promised never to touch the driver, and that promise used to
+# hold for free because the default was `all`; once the default became native
+# it needs saying (finding 53 -- probing is not free during a job).
+NVCC_ARCH :=
+else
 # Detected explicitly rather than via nvcc's -arch=native, which does not fail
 # when it cannot see a GPU: it warns and silently builds for the toolkit default,
 # yielding a binary that will not load on the card you meant to target.
@@ -165,9 +199,16 @@ GPU_CC := $(shell nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/de
                   | head -1 | tr -d .)
 GPU_CC_VALID := $(shell echo '$(GPU_CC)' | grep -qxE '[0-9]+' && echo yes)
 ifneq ($(GPU_CC_VALID),yes)
+ifeq ($(GPU_ARCH_DEFAULTED),)
 $(error GPU_ARCH=native: no usable compute capability from nvidia-smi (got "$(GPU_CC)"). Pass GPU_ARCH=<cc>, e.g. GPU_ARCH=86, or GPU_ARCH=all)
+else
+$(warning no GPU visible to nvidia-smi (got "$(GPU_CC)"), so the default GPU_ARCH=native cannot resolve -- building the portable sm_75+ fat binary instead. Pass GPU_ARCH=<cc> or GPU_ARCH=all to choose explicitly.)
+NVCC_ARCH := $(GPU_ARCH_all)
 endif
+else
 NVCC_ARCH := -gencode arch=compute_$(GPU_CC),code=sm_$(GPU_CC)
+endif
+endif
 else
 ifeq ($(GPU_ARCH),full)
 # sm_50-through-sm_120 fat binary -- see GPU_ARCH_full above. Needs CUDA <=
@@ -208,6 +249,29 @@ endif
 endif
 endif
 
+# Say which targets went into the binary, on every real build. One line, and it
+# is the only thing standing between a native build and an NFS@Home handoff:
+# Greg's clients run on volunteers' cards, so HIS build needs GPU_ARCH=all, and
+# since the default became native a plain `make` no longer provides it. $(info),
+# not $(warning) -- a build that emits the word "warning" trips the project's
+# own "0 errors+warnings" build checks. Skipped for a bare `clean`, matching
+# GPU_ARCH_FULL_NEEDS_NVCC's reasoning.
+ifneq ($(GPU_ARCH_NEEDS_NVCC),)
+# Branch on the RESOLVED flags, not on $(GPU_ARCH): the default falls back to
+# the fat set when no GPU is visible, and a banner keyed on the request would
+# then call a portable binary "NOT portable" -- describing what was asked for
+# instead of what is in the file.
+ifeq ($(NVCC_ARCH),$(GPU_ARCH_all))
+$(info build targets: sm_75..sm_120 fat binary -- portable, ship this one)
+else
+ifeq ($(NVCC_ARCH),$(GPU_ARCH_full))
+$(info build targets: sm_50..sm_120 fat binary -- portable, needs CUDA <= 12.8)
+else
+$(info build targets: $(NVCC_ARCH) (GPU_ARCH=$(GPU_ARCH)) -- NOT portable; use GPU_ARCH=all for an NFS@Home handoff)
+endif
+endif
+endif
+
 # Objects carry no record of which -gencode built them, so switching GPU_ARCH
 # leaves them "up to date" and the next link silently mixes or mistargets: build
 # once with GPU_ARCH=native on the Ada box, then plain `make` for the portable
@@ -217,7 +281,17 @@ endif
 # depend on it. The $(shell) rewrites the file only when the value changed, so
 # its mtime moves only then and repeat builds stay incremental.
 ARCH_STAMP := .arch.stamp
+# ONLY when this build actually resolves an arch. For a no-nvcc goal (clean,
+# symcheck, fbgen...) NVCC_ARCH is deliberately empty, and this $(shell) runs
+# at PARSE time regardless of the goal -- so without the guard `make clean` or
+# `make symcheck` truncates the stamp to 0 bytes, moves its mtime past every
+# CUDA object, and the next plain `make` re-runs nvcc over every translation
+# unit. Stamping $(GPU_ARCH) instead would not do: GPU_ARCH=native is one
+# string that resolves to a DIFFERENT arch on a different card, which is the
+# drift the stamp exists to catch.
+ifneq ($(GPU_ARCH_NEEDS_NVCC),)
 $(shell [ "$$(cat $(ARCH_STAMP) 2>/dev/null)" = '$(NVCC_ARCH)' ] || printf '%s' '$(NVCC_ARCH)' > $(ARCH_STAMP))
+endif
 
 # Extra -D's for pricing experiments, e.g. make DEFS=-DNORM_CANCEL_TOL=0.0f or
 # make DEFS=-DNORM_FAST_LOG2. Nothing in the default build sets this; it exists
@@ -392,7 +466,7 @@ CXXFLAGS   = -O3 $(HOST_TUNE) -Wall -Wextra -std=c++17 -MMD -MP \
              $(DEFS) $(CF_LMAX_DEF) $(BOINC_DEFS) $(BOINC_CPPFLAGS)
 
 CU_SRCS  = bench_main.cu bench_kernels.cu
-C_SRCS   = fb_load.c verify_cpu.c poly.c primes.c rfb.c fb_cado.c platform.c tuned.c
+C_SRCS   = fb_load.c verify_cpu.c poly.c primes.c rfb.c fb_cado.c platform.c tuned.c sym.c
 CPP_SRCS = boinc_support.cpp
 
 CU_OBJS  = $(CU_SRCS:.cu=.o)
@@ -506,16 +580,16 @@ fbtest: fbtest.c $(C_OBJS)
 
 # Native algebraic factor-base generator; deliberately CPU-only and free of
 # CADO/GMP dependencies. It shares the job/poly parser and prime enumerator.
-fbgen: fbgen.c poly.o primes.o
-	$(CC) $(CFLAGS) -o $@ fbgen.c poly.o primes.o -lm -pthread
+fbgen: fbgen.c poly.o primes.o sym.o
+	$(CC) $(CFLAGS) -o $@ fbgen.c poly.o primes.o sym.o -lm -pthread
 
 # Standalone GPU factor-base generator and benchmark.  It can either price the
 # ordinary-root kernels or write a reusable native roots file with --out.
 # In `all` since 2026-08-27; see the note there for why compiling this
 # translation unit twice turned out to be free.
-fbgen_gpu: fbgen_gpu.o fbgen_lib.o fb_load.o fb_cado.o poly.o primes.o platform.o $(ARCH_STAMP) $(LINK_STAMP)
+fbgen_gpu: fbgen_gpu.o fbgen_lib.o fb_load.o fb_cado.o poly.o primes.o platform.o sym.o $(ARCH_STAMP) $(LINK_STAMP)
 	$(NVCC) $(NVCC_ARCH) --cudart $(CUDART_LINK) -o $@ \
-		fbgen_gpu.o fbgen_lib.o fb_load.o fb_cado.o poly.o primes.o platform.o -lm
+		fbgen_gpu.o fbgen_lib.o fb_load.o fb_cado.o poly.o primes.o platform.o sym.o -lm
 
 fbgen_gpu.o: $(ARCH_STAMP) $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE_K_STAMP)
 
@@ -533,14 +607,20 @@ fbgen_gpu_lib.o: fbgen_gpu.cu bench.h $(ARCH_STAMP) $(DEFS_STAMP) $(CF_LMAX_STAM
 fbgen_lib.o: fbgen.c bench.h
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -DFBGEN_LIBRARY -c $< -o $@
 
-sqgentest: sqgentest.c fbgen_lib.o poly.o primes.o
+symcheck: symcheck.c poly.o sym.o fbgen_lib.o primes.o $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE_K_STAMP)
+	$(CC) $(CFLAGS) -o $@ symcheck.c poly.o sym.o fbgen_lib.o primes.o -ldl -lm
+
+symcheck-gate: symcheck
+	sh ./symcheck.sh
+
+sqgentest: sqgentest.c fbgen_lib.o poly.o primes.o sym.o
 	$(CC) $(CFLAGS) -Wl,--gc-sections -o $@ $^ -ldl -lm
 
 # Planning-time norm-width survey. Same objects the siever uses -- sqgen for
 # (q,rho), qlat_build/norm_setup for the bound -- so it cannot drift from what
 # pipe_side_prepare_q will actually enforce. CPU only, no CUDA.
-normscan: normscan.c fbgen_lib.o poly.o primes.o $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE_K_STAMP)
-	$(CC) $(CFLAGS) -Wl,--gc-sections -o $@ normscan.c fbgen_lib.o poly.o primes.o -ldl -lm
+normscan: normscan.c fbgen_lib.o poly.o primes.o sym.o $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE_K_STAMP)
+	$(CC) $(CFLAGS) -Wl,--gc-sections -o $@ normscan.c fbgen_lib.o poly.o primes.o sym.o -ldl -lm
 
 dumpcmp: dumpcmp.c $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE_K_STAMP)
 	$(CC) $(CFLAGS) -o $@ $< -lm
@@ -565,8 +645,8 @@ tunedtest: tunedtest.c tuned.h tuned.o
 # Automatic parameter selection (autoparam.c): Dickman rho, exact alpha and
 # Murphy-E, SNFS/GNFS detection, window integration, normscan, and sidecar/job
 # writers. CPU-only, no card.
-autoparamtest: autoparamtest.c autoparam.h autoparam.o fbgen_lib.o poly.o primes.o platform.o $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE_K_STAMP)
-	$(CC) $(CFLAGS) -Wl,--gc-sections -o $@ autoparamtest.c autoparam.o fbgen_lib.o poly.o primes.o platform.o -ldl -lm
+autoparamtest: autoparamtest.c autoparam.h autoparam.o fbgen_lib.o poly.o primes.o platform.o sym.o $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE_K_STAMP)
+	$(CC) $(CFLAGS) -Wl,--gc-sections -o $@ autoparamtest.c autoparam.o fbgen_lib.o poly.o primes.o platform.o sym.o -ldl -lm
 
 # joins the two per-side --emit-cof files into cofactorisation batch input
 mkcofbatch: mkcofbatch.c $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE_K_STAMP)
@@ -584,14 +664,14 @@ mkcofbatch: mkcofbatch.c $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE
 -include $(OBJS:.o=.d) $(TEST_OBJS:.o=.d) fbgen_gpu.d
 
 clean:
-	rm -f bench fbtest fbgen fbgen_gpu sqgentest normscan dumpcmp mkcofbatch ckpttest stoptest runlogtest tunedtest autoparamtest slabtest fillruletest multest xftest *.o *.d $(ARCH_STAMP) $(BOINC_STAMP) $(LINK_STAMP) $(GIT_STAMP) $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE_K_STAMP)
+	rm -f bench fbtest fbgen fbgen_gpu sqgentest symcheck normscan dumpcmp mkcofbatch ckpttest stoptest runlogtest tunedtest autoparamtest slabtest fillruletest multest xftest *.o *.d $(ARCH_STAMP) $(BOINC_STAMP) $(LINK_STAMP) $(GIT_STAMP) $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE_K_STAMP)
 
-.PHONY: all clean check ckptcheck stopcheck runlogcheck tunedcheck tunecheck autoparamcheck mulcheck xfcheck cofcheck chunkcheck chunksimcheck fbgencheck fbgpucheck sqgencheck walkcheck slabcheck fillrulecheck skipcheck degradecheck jobcheck schedcheck
+.PHONY: all clean check ckptcheck stopcheck runlogcheck tunedcheck tunecheck autoparamcheck mulcheck xfcheck cofcheck chunkcheck chunksimcheck fbgencheck fbgpucheck sqgencheck walkcheck slabcheck fillrulecheck skipcheck degradecheck jobcheck schedcheck symcheck-gate
 
 # `check` depended on fbtest alone, so the whole CUDA path -- kernels, the
 # cofactoriser, the pipeline -- could fail to compile while the gates reported
 # "all gates passed". Depend on `all`.
-check: all ckptcheck stopcheck runlogcheck tunedcheck tunecheck autoparamcheck mulcheck xfcheck cofcheck chunksimcheck fbgencheck sqgencheck walkcheck slabcheck fillrulecheck jobcheck
+check: all ckptcheck stopcheck runlogcheck tunedcheck tunecheck symcheck-gate autoparamcheck mulcheck xfcheck cofcheck chunksimcheck fbgencheck sqgencheck walkcheck slabcheck fillrulecheck jobcheck
 	./fbtest --fb1 ../oracle/c183.fb1
 
 # The cofactor products' gate (finding 153): cofac_arith.cuh's PTX mz_mul<3>

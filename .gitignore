@@ -32,6 +32,7 @@ bench/fbtest
 bench/fbgen
 bench/fbgen_gpu
 bench/sqgentest
+bench/symcheck
 bench/normscan
 bench/dumpcmp
 bench/mkcofbatch

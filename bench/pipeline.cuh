@@ -1465,6 +1465,22 @@ static auto pipe_apply_sparse_kern(int nrows, int tail, int log_nhalf = 0)
                 : k_apply_sparse<1, 9728, SLABBED, false>);
 }
 
+/* --sym: where this slab's algebraic sieve is kept for the rest of the orbit.
+ * surv is the slab's slice of the whole-grid survivor bitmap; walk is its
+ * side-1 walk cursors, which the FOLLOWER's trial division needs because the
+ * resieve replays them and only a fill advances them.  Both are taken on the
+ * sieve stream, inside the window that produced them, so no host wait and no
+ * later launch can come between. */
+template <bool COMPACT>
+struct sym_snap_t {
+    uint32_t *surv;
+    /* UPSTREAM HAD uint64_t HERE. Our walk cursors are templated -- uint64_t
+     * plain, uint32_t under COMPACT (pl_traits) -- so a fixed uint64_t* would
+     * advance 8 bytes per entry where a COMPACT consumer reads 4, handing a
+     * follower cursors from the wrong half of the buffer. */
+    typename pl_traits<COMPACT>::walk_t *walk;
+};
+
 template <bool SLABBED, bool COMPACT>
 static int pipe_side_sieve_issue(const fb_t *fb, const bench_cfg_t *cfg,
                                  int side, uint32_t xmax, uint32_t j_base,
@@ -1473,7 +1489,8 @@ static int pipe_side_sieve_issue(const fb_t *fb, const bench_cfg_t *cfg,
                                  uint32_t *gate_fold = NULL,
                                  const pipe_part_t *part = NULL,
                                  int sp_auto_mode = 1,
-                                 uint32_t *gate_coarse = NULL)
+                                 uint32_t *gate_coarse = NULL,
+                                 const sym_snap_t<COMPACT> *snap = NULL)
 {
     const int log_region = cfg->log_region;
     const uint32_t nregion = xmax >> log_region;
@@ -1746,6 +1763,20 @@ static int pipe_side_sieve_issue(const fb_t *fb, const bench_cfg_t *cfg,
             }
         }
     }
+    /* --sym: the cursors this slab STARTED from, which is what the follower's
+     * resieve replays.  The fill reads walk_cur and writes walk_next, so the
+     * copy races nothing -- two readers -- and it has to be queued here
+     * rather than after the join, because pside_rotate_walk turns the buffers
+     * at the next issue point and the q-pipeline's issue point is inside this
+     * slab. */
+    if (SLABBED && snap && snap->walk)
+        /* sizeof(*snap->walk), NOT sizeof(uint64_t): the cursor width is
+         * COMPACT-dependent, and the buffer this writes into was sized the
+         * same way. A fixed 8 here against a 4-byte allocation overruns each
+         * slab's slice into the next and walks the last one off the end. */
+        SLAB_CK(cudaMemcpyAsync(snap->walk, S->walk_cur,
+                                (size_t)fb->n * sizeof(*snap->walk),
+                                cudaMemcpyDeviceToDevice, st));
     if (!do_apply) {
         SLAB_CK(cudaEventRecord(part->t1, st));
         rc = 0;
@@ -1897,6 +1928,13 @@ apply:
         }
     }
     SLAB_CK(cudaEventRecord(S->ev[3], st));
+    /* --sym: the survivor bitmap this slab just produced, kept for the rest
+     * of the orbit.  Behind the apply on its own stream, so it sees the
+     * finished bitmap and precedes anything that would overwrite it -- the
+     * next q's apply under --q-pipeline, or the next slab's. */
+    if (snap && snap->surv)
+        SLAB_CK(cudaMemcpyAsync(snap->surv, S->survbits, (size_t)nbitword * 4,
+                                cudaMemcpyDeviceToDevice, st));
     /* The join's counts, queued behind apply on the same stream: the
      * join then waits once (ev[5]) and reads host memory. */
     SLAB_CK(cudaMemcpyAsync(&S->h_rb->nsurv, S->d_nsurv, 4,
@@ -3938,6 +3976,57 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
      * special-q root, not a fault; skipped and counted, never fatal. */
     unsigned long long nq_barren = 0;
     unsigned long long nqskip = 0;   /* special-q passed over on norm width */
+    /* --sym: ONE algebraic sieve for a whole orbit of special-q.
+     *
+     * The leader is sieved normally and its side-1 result is kept here; every
+     * follower of its orbit is given the leader's basis MAPPED by the
+     * symmetry (sym_map_qlat), which makes the follower's cell (i,j) carry
+     * the same algebraic norm as the leader's cell (i,j).  So the follower
+     * skips side 1 entirely -- transform, fill and apply -- and reads this.
+     *
+     * Three things are kept, and each is needed by a different consumer:
+     *   sym_surv   the whole-grid survivor bitmap, by slab.  --fill-gate and
+     *              --norm-gate read it to gate side 0, and the intersection
+     *              reads it to find two-sided survivors.
+     *   sym_walk   side 1's walk cursors at the start of each slab.  Only a
+     *              fill advances them and the follower runs none, so without
+     *              these the resieve would replay from the wrong row.
+     *   sym_nsurv  the per-slab survivor count the join would have read back.
+     * S1.plat and S1.rowrt are NOT copied: the follower skips side 1's
+     * preparation, so they are still the leader's, which is what the
+     * resieve must walk with these cursors (the follower's own transform
+     * would index the same hits by a PERMUTED factor-base entry, and the
+     * cursors would no longer match it). */
+    uint32_t *sym_surv = NULL;
+    typename pl_traits<COMPACT>::walk_t *sym_walk = NULL;
+    uint32_t *sym_soff = NULL;          /* host: each slab's word offset */
+    uint32_t *sym_nsurv = NULL;         /* host: each slab's survivor count */
+    int       sym_on = 0;               /* the snapshot exists and may be used */
+    /* ONE SET IS ENOUGH, and the reason is worth stating because the rest of
+     * the pipeline double-buffers (pside_swap_alt) against exactly this.
+     * --q-pipeline issues the NEXT q's slab 0 from inside this q's last slab,
+     * so a new leader's snapshot copy really can be in flight beside a
+     * follower's trial division.  It cannot collide: that copy writes SLAB
+     * 0's slice, the follower is on slab nslab-1 and reads that slice, and
+     * the two are the same slice only when nslab == 1 -- where sym_walk is
+     * not allocated at all and the bitmap write is ordered behind the
+     * follower's intersection (issue_behind_isect waits on eisect, and the
+     * deferred issue_ahead runs after the intersection has been waited for).
+     * A second set would cost another whole-grid bitmap to buy nothing. */
+    uint64_t  sym_q = 0, sym_rho = 0;   /* whose sieve is in it */
+    /* The snapshot is usable once every slab of the leader has been ISSUED
+     * with its copies queued behind the apply, and no slab of it was
+     * abandoned.  ISSUED, not joined: --q-pipeline prepares the next q during
+     * the leader's LAST slab, before that slab's join, and the preparation
+     * has to make the same decision the issue will.  It is safe because the
+     * only thing that can intervene is a soft skip, which breaks out of the
+     * slab loop BEFORE the issue point -- so a q whose leader broke is never
+     * issued as a sharer, and its loop top sees sym_broken and sieves it in
+     * full. */
+    uint32_t  sym_slabs_issued = 0;
+    int       sym_broken = 0;
+    double    sym_th1 = 0;              /* the leader's side-1 threshold */
+    unsigned long long n_sym_shared = 0, n_sym_leader = 0, n_sym_missed = 0;
     size_t optin_smem_limit = 0;
     double acc_isect = 0, acc_host = 0, acc_wall = 0;
     /* The three sieve stages, broken out because the band total alone cannot be
@@ -3991,7 +4080,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
     int rc = 0, source_exhausted = 0, count_limit_reached = 0;
     int outputs_finalized = 0, vram_reporting = 1;
     int target_reached = 0;
-    qsel_t last_q = {0, 0};
+    qsel_t last_q = {0};
     /* Initialised: the done: block destroys whatever is non-NULL, and a CUDA
      * failure can jump there from any stage before these are created. */
     cudaEvent_t ea = NULL, eb = NULL;
@@ -4964,6 +5053,109 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         printf("  cofactor queue: inline (--no-cof-async)\n");
     }
 #undef VRAM_MARK
+    /* --sym: room to keep one leader's algebraic sieve for its orbit.
+     *
+     * Taken last, out of what is left after every other grant, and DROPPED
+     * rather than fatal if it does not fit -- the band then sieves every q in
+     * full, which is the same band, only slower.  The overlap options are
+     * refused rather than worked around: each of them issues side 1 for a
+     * DIFFERENT q than the slab loop is on, and a follower's side 1 must not
+     * be issued at all.  bench_main turns them off when --sym is in play, so
+     * reaching here with one on is an internal error, not a user error. */
+    if (cfg->sym && cfg->sym_have && cfg->sq_side == 1) {
+        if (fa || sfa || concurrent) {
+            fprintf(stderr, "  internal error: --sym with --fill-ahead,"
+                    " --slab-fill-ahead or --fill-concurrent still on\n");
+            rc = -1;
+            goto done;
+        }
+        {
+            const uint32_t ns = slab_plan->nslab;
+            size_t words = 0, wneed = 0, f6 = 0, t6 = 0;
+            sym_soff = (uint32_t *)calloc(ns, sizeof(uint32_t));
+            sym_nsurv = (uint32_t *)calloc(ns, sizeof(uint32_t));
+            if (!sym_soff || !sym_nsurv) { rc = -1; goto done; }
+            for (uint32_t sl = 0; sl < ns; sl++) {
+                sym_soff[sl] = (uint32_t)words;
+                words += (size_t)(I * slab_rows_at(slab_plan, cfg->J, sl)) >> 5;
+            }
+            /* Only a slabbed plan needs the cursors, and only a MULTI-slab
+             * one: at one slab nothing rotates S1.walk_cur between the
+             * leader's fill and the follower's resieve -- the fill writes
+             * walk_next, and a follower skips both pside_swap_alt and
+             * pside_rotate_walk -- so S1 still holds the leader's cursors.
+             * Above one slab it does not: S1.walk_cur has been rotated to the
+             * last slab's, and each slab needs the cursors IT started from. */
+            if (SLABBED && ns > 1)
+                /* sizeof(*sym_walk), not sizeof(uint64_t): the cursor
+                 * width is COMPACT-dependent (pl_traits). */
+                wneed = (size_t)ns * S1.nfb * sizeof(*sym_walk);
+            if (cudaMemGetInfo(&f6, &t6) != cudaSuccess) {
+                cudaGetLastError();
+                f6 = 0;
+            }
+            const size_t need6 = words * 4 + wneed;
+            /* 2*PIPE_VRAM_MARGIN, not 1 as upstream has it. This is an
+             * OPTIONAL claim taken after all one-time setup -- it declines
+             * itself rather than failing -- and this tree's rule for those is
+             * two margins (see --resieve-scan above and --slab-fill-ahead
+             * below), because trial division's buffers grow at the FIRST Q,
+             * fatally if that allocation fails. One margin would let --sym
+             * take memory that TD growth then cannot have, turning a run that
+             * would have completed without it into a first-q failure instead
+             * of a declined --sym. Upstream carries 1 + pipe_inst_reserve()
+             * instead; that reserve is the VRAM --instances siblings have
+             * claimed, a feature NOT ported here (row 84), so the term is
+             * identically zero -- restore it alongside the second margin when
+             * that row lands, or this check will hand one instance memory
+             * another has already reserved. */
+            if (need6 + 2 * (size_t)PIPE_VRAM_MARGIN > f6) {
+                printf("  --sym: off, because keeping one orbit's algebraic"
+                       " sieve needs %.2f GB and %.2f GB is free\n",
+                       need6 / 1073741824.0, f6 / 1073741824.0);
+                runlog_note("sym", "off: needs %.2f GB, %.2f GB free",
+                            need6 / 1073741824.0, f6 / 1073741824.0);
+            } else {
+                cudaError_t e = cudaMalloc(&sym_surv, words * 4);
+                if (e == cudaSuccess && wneed)
+                    e = cudaMalloc(&sym_walk, wneed);
+                if (e != cudaSuccess) {
+                    cudaGetLastError();
+                    cudaFree(sym_surv); sym_surv = NULL;
+                    cudaFree(sym_walk); sym_walk = NULL;
+                    printf("  --sym: off, because allocating %.2f GB failed"
+                           " (%s)\n", need6 / 1073741824.0, cudaGetErrorString(e));
+                    runlog_note("sym", "off: allocation failed");
+                } else {
+                    sym_on = 1;
+                    printf("  --sym: %s algebraic polynomial -- one algebraic"
+                           " sieve per orbit of special-q, %.2f GB\n",
+                           sym_name(cfg->sym_have), need6 / 1073741824.0);
+                    printf("  --sym: a follower is sieved on the leader's basis"
+                           " MAPPED, so this band's (a,b) are not those of a"
+                           " --no-sym run\n");
+                    runlog_note("sym", "on: %s, %.2f GB, %u slab(s)",
+                                sym_name(cfg->sym_have), need6 / 1073741824.0, ns);
+                    /* Said out loud, because the band report of a control run
+                     * reads "0 shared, N leader(s), M not shared" -- which is
+                     * also what a BROKEN --sym run would report, and the two
+                     * must not be confusable in a log. */
+                    if (!cfg->sym_reuse) {
+                        printf("  --sym-no-reuse: the control -- orbits grouped"
+                               " and bases mapped as --sym does, but every"
+                               " special-q sieved in full\n");
+                        runlog_note("sym", "no-reuse: control, nothing shared");
+                    }
+                }
+            }
+        }
+    } else if (cfg->sym_have && cfg->sq_side != 1) {
+        printf("  --sym: off, because the special-q is on side %d and the"
+               " symmetry is the algebraic polynomial's\n", cfg->sq_side);
+        runlog_note("sym", "off: special-q not on side 1");
+    } else if (cfg->sym_have) {
+        runlog_note("sym", "off (--no-sym)");
+    }
     /* Name the fill knobs in the banner: a knob the log does not show is one
      * a reader cannot prove was live. */
     if (cfg->fill_rows)
@@ -5317,6 +5509,26 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         bk1.cursor = bk0.cursor = ws[w].cursor;
         bk1.overflow = bk0.overflow = ws[w].overflow;
     };
+    /* --sym: THE ORBIT GROUPING IS NOT HERE ANY MORE, and that is a
+     * correctness requirement rather than tidiness.  It used to buffer one
+     * q's roots in this loop and emit them leader-first, so the band's
+     * emission order was this lambda's, while bench_main's resume winds the
+     * SOURCE forward to the checkpoint's (q, rho).  The two orders differ
+     * inside every multi-root q, so a resumed band discarded selections the
+     * grouping had moved later -- never sieving them -- or re-emitted ones
+     * it had moved earlier, duplicating relations, and exited 0 either way.
+     * Measured on sym4er at q=2000029: the source emits rho = 621866,
+     * 705413, 1294616, 1378163 and the grouping emitted 621866, 1378163,
+     * 705413, 1294616.
+     *
+     * Grouping at the source (sqgen_set_symmetry, sym_group_qlist) makes the
+     * emission order the source order again, so every resume, stop and
+     * checkpoint path is correct unchanged.  It also decouples the order
+     * from sym_on: the grouping used to be gated on it, so whether a band's
+     * q came out in orbit order depended on whether the snapshot allocation
+     * had succeeded.  Now the CLI decides the order, and sym_on decides only
+     * whether a follower reads the leader's sieve or falls back to a full
+     * one -- which --sym-no-reuse proves emits the same bytes. */
     auto pull_q = [&](uint32_t idx, qsel_t *out) -> int {
         if (idx < nq) { *out = qlist[idx]; return 1; }
         if (qgen) {
@@ -5324,6 +5536,74 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
             return r < 0 ? -1 : (r > 0 ? 1 : 0);
         }
         return 0;
+    };
+    /* The q-lattice this selection is to be sieved on.  A leader gets
+     * qlat_build's own reduction; a follower gets the LEADER's reduction with
+     * the symmetry applied, which is a basis of the follower's lattice in
+     * which cell (i,j) carries the same algebraic norm as the leader's cell
+     * (i,j).  That is the whole mechanism: it is why the follower can read
+     * the leader's survivor bitmap and walk cursors unchanged, and why there
+     * is no reflection and no lost i = -I/2 column.
+     *
+     * Returns -1 if the mapped basis is not a basis of this q's lattice,
+     * which sym_map_qlat checks rather than assumes. */
+    auto build_lat = [&](const qsel_t *sel, qlat_t *L) -> int {
+        qlat_t Ld;
+        if (!sel->sym_map) {
+            qlat_build(L, sel->q, sel->rho, POLY->skew);
+            return 0;
+        }
+        qlat_build(&Ld, sel->q, sel->sym_leader_rho, POLY->skew);
+        if (sym_map_qlat(&Ld, sel->sym_map, sel->rho, L)) {
+            fprintf(stderr, "  q=%llu rho=%llu: the symmetry map of the"
+                    " orbit leader's basis (rho=%llu) is not a basis of this"
+                    " lattice\n", (unsigned long long)sel->q,
+                    (unsigned long long)sel->rho,
+                    (unsigned long long)sel->sym_leader_rho);
+            return -1;
+        }
+        return 0;
+    };
+    /* --sym: what this special-q is to the snapshot.
+     *   0  sieve it in full and keep nothing (every q, with --sym off)
+     *   1  LEADER: sieve it in full and keep its algebraic sieve
+     *   2  FOLLOWER: skip side 1 and read the snapshot instead
+     *
+     * A follower falls back to 0 unless the snapshot is its own leader's AND
+     * every slab of it completed.  That covers a resume landing mid-orbit, a
+     * leader passed over on norm width, and a leader whose slab was abandoned
+     * to a bucket overflow -- in each of which the follower is simply an
+     * ordinary q, sieved in full on the same mapped basis, so the band's
+     * output does not depend on whether the sharing happened.
+     *
+     * --sym-no-reuse makes every follower take that branch, which is the only
+     * way to exercise it DETERMINISTICALLY: a stop cuts an orbit only when
+     * the checkpoint happens to land past its leader, and nothing in the
+     * band's own output says whether it did (`symcheck ... resumeat <q>
+     * <rho>` prices a given checkpoint, and is what keeps a stop/resume gate
+     * from passing vacuously).  The LEADER's branch is
+     * deliberately left alone there: its snapshot is taken and goes unread,
+     * so the control and --sym differ in the follower path and in nothing
+     * else, and a difference between them can only come from that path. */
+    auto sym_mode_of = [&](const qsel_t *sel) -> int {
+        if (!sym_on) return 0;
+        if (!sel->sym_map) return 1;
+        if (!cfg->sym_reuse) return 0;
+        return (!sym_broken && sym_slabs_issued == slab_plan->nslab &&
+                sym_q == sel->q && sym_rho == sel->sym_leader_rho) ? 2 : 0;
+    };
+    /* This slab's slice of the snapshot. */
+    auto sym_bits_at = [&](uint32_t sl) -> uint32_t * {
+        return sym_on ? sym_surv + sym_soff[sl] : NULL;
+    };
+    /* --sym: a leader's slab has been joined, so the copies queued behind its
+     * apply have landed and this slice of the snapshot is the sieve a
+     * follower will read.  A follower may read ANY slice only once every one
+     * of them has got this far: a q abandoned at slab k leaves the slices
+     * above k holding the PREVIOUS leader's sieve, which is the one way this
+     * mechanism could silently sieve the wrong thing. */
+    auto sym_slab_done = [&](uint32_t sl) {
+        sym_nsurv[sl] = S1.nsurv;
     };
     /* The generator's budget, checked before pulling position idx with `done`
      * q completed. Enforced here as well as in the generator, because a
@@ -5339,14 +5619,34 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
      * 1 failed would launch work against a sticky error and blame side 0. */
     auto prepare_sides = [&](const qlat_t *L, double *h1, double *h0,
                              int quiet_skip, int skip_s1_tr = 0,
-                             cudaStream_t stx0 = 0) -> int {
-        /* --fill-ahead: the transforms on st_fa, so the fill behind them
-         * need not wait for this q's apply on st_sv */
-        const int p1 = pipe_side_prepare_q<SLABBED>(fb1, fbs1, L, POLY, cfg, 1,
-                                                    cfg->scale, blocks, &S1, h1,
-                                                    st_sv, quiet_skip, st_fa,
-                                                    skip_s1_tr);
-        if (p1 != 0) return p1;
+                             cudaStream_t stx0 = 0, int symm = 0) -> int {
+        /* --sym: a follower runs NO side-1 kernel, so it prepares no side 1.
+         * That is not only an economy -- it is what keeps S1.plat and
+         * S1.rowrt the LEADER's, which is what the follower's resieve must
+         * walk with the leader's cursors.  Its own transform would index the
+         * same hits by a permuted factor-base entry and the cursors would no
+         * longer match it.
+         *
+         * The threshold is the leader's by the same argument that lets the
+         * sieve be shared: the map is an isometry, so the two lattices sample
+         * norms of the same size and pipe_side_prepare_q would return the
+         * same number -- including its norm-width skip, which the leader
+         * already passed.
+         *
+         * symm is LAST, after upstream's skip_s1_tr and stx0, so that a
+         * future upstream call passing those positionally cannot bind one of
+         * them to symm.  The cost is one explicit call site below. */
+        if (symm == 2) { *h1 = sym_th1; }
+        else {
+            /* --fill-ahead: the transforms on st_fa, so the fill behind them
+             * need not wait for this q's apply on st_sv */
+            const int p1 = pipe_side_prepare_q<SLABBED>(fb1, fbs1, L, POLY, cfg, 1,
+                                                        cfg->scale, blocks, &S1, h1,
+                                                        st_sv, quiet_skip, st_fa,
+                                                        skip_s1_tr);
+            if (p1 != 0) return p1;
+            if (symm == 1) sym_th1 = *h1;
+        }
         return pipe_side_prepare_q<SLABBED>(fb0, fbs0, L, POLY, cfg, 0,
                                             cfg->scale0, blocks, &S0, h0,
                                             st_sv, quiet_skip,
@@ -5357,14 +5657,25 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
      * is --fill-ahead's: side 1 split into a fill and an apply. */
     auto issue_side = [&](int side, uint32_t xmax, uint32_t j_base,
                           const pipe_part_t *part = NULL,
-                          uint32_t slab_idx = 0u) -> int {
+                          uint32_t slab_idx = 0u, int symm = 0) -> int {
+        /* --sym: side 0 is gated on side 1's survivors, and for a follower
+         * those are the leader's, in the snapshot.  Same bitmap, same
+         * coordinates -- the mapped basis is what makes that true. */
+        const uint32_t *s1b = (symm == 2) ? sym_bits_at(slab_idx) : S1.survbits;
+        const sym_snap_t<COMPACT> snap = {
+            sym_bits_at(slab_idx),
+            sym_walk ? sym_walk + (size_t)slab_idx * S1.nfb : NULL
+        };
+        if (side && symm == 1 && slab_idx + 1 > sym_slabs_issued)
+            sym_slabs_issued = slab_idx + 1;
         return side
             ? pipe_side_sieve_issue<SLABBED>(fb1, cfg, 1, xmax, j_base, &bk1,
                                              fblocks, fthreads, &S1, NULL, NULL,
-                                             part)
+                                             part, 1, NULL,
+                                             symm == 1 ? &snap : NULL)
             : pipe_side_sieve_issue<SLABBED>(fb0, cfg, 0, xmax, j_base, &bk0,
                                              fblocks, fthreads, &S0,
-                                             cfg->fill_gate ? S1.survbits : NULL,
+                                             cfg->fill_gate ? s1b : NULL,
                                              d_gate, NULL,
                                              sp_auto_hist_choose(&sp_hist, slab_idx,
                                                                  xmax >> cfg->logI),
@@ -5480,8 +5791,8 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
      * that fill's end), and then the next slab's fill ahead beside it.
      * Otherwise issue_side(1), with --fill-ahead's part as given. */
     auto issue_side1 = [&](uint32_t sl, uint32_t xm, uint32_t jb,
-                           const pipe_part_t *part) -> int {
-        if (!sfa) return issue_side(1, xm, jb, part);
+                           const pipe_part_t *part, int symm = 0) -> int {
+        if (!sfa) return issue_side(1, xm, jb, part, sl, symm);
         if (part) {
             /* --fill-ahead's apply part: never granted with this (above) */
             fprintf(stderr, "  internal error: slab %u's side 1 was issued with"
@@ -5501,7 +5812,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         }
         const pipe_part_t ap = { PIPE_PART_APPLY, sv_sfa >= 0 ? fa_t1[sv_sfa] : NULL,
                                  NULL, NULL };
-        if (issue_side(1, xm, jb, sv_sfa >= 0 ? &ap : NULL)) return -1;
+        if (issue_side(1, xm, jb, sv_sfa >= 0 ? &ap : NULL, sl, symm)) return -1;
         return sl + 1 < slab_plan->nslab ? slab_fill_ahead(sl + 1) : 0;
     };
     /* --fill-ahead: a just-prepared q's side-1 fill into workspace w, on
@@ -5528,7 +5839,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
      * Under --fill-ahead (one slab, so sl is the next q's 0) it goes into the
      * next q's workspace, and side 1 is only its apply when the fill ran
      * ahead. */
-    auto issue_ahead = [&](uint32_t sl, int sides = 3) -> int {
+    auto issue_ahead = [&](uint32_t sl, int sides, int symm) -> int {
         const uint32_t xm = I * slab_rows_at(slab_plan, cfg->J, sl);
         const uint32_t jb = slab_jbase_at(slab_plan, sl);
         const pipe_part_t ap = { PIPE_PART_APPLY, spec_fa >= 0 ? fa_t1[spec_fa] : NULL,
@@ -5538,8 +5849,11 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         if (fa) { use_ws(cur_ws ^ 1); use_set(spec_tset); }
         /* `sides`: 1 and 2 are side 1 and side 0 alone, for --fill-ahead's
          * early side-1 apply; 3 both */
-        if (((sides & 1) && issue_side1(sl, xm, jb, spec_fa >= 0 ? &ap : NULL)) ||
-            ((sides & 2) && issue_side(0, xm, jb, NULL, sl))) {
+        /* --sym: a follower's side 1 is not issued -- not here either, where
+         * it would otherwise be issued a whole q early. */
+        if (((sides & 1) && symm != 2 &&
+             issue_side1(sl, xm, jb, spec_fa >= 0 ? &ap : NULL, symm)) ||
+            ((sides & 2) && issue_side(0, xm, jb, NULL, sl, symm))) {
             cudaStreamSynchronize(st_sv);
             if (st_fa) cudaStreamSynchronize(st_fa);
             if (st_sfa) cudaStreamSynchronize(st_sfa);
@@ -5825,7 +6139,32 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         }
 
         wd_phase("q.lattice");
-        qlat_build(&Lq, cur->q, cur->rho, POLY->skew);
+        if (build_lat(cur, &Lq)) { rc = -1; break; }
+        /* --sym: what this q is to the snapshot, decided once.  A LEADER
+         * takes the snapshot over from here, so a follower of the previous
+         * orbit can no longer read it -- which is safe because an orbit's
+         * members are consecutive and a leader's slab 0 is only ever issued
+         * ahead from the LAST slab of the q before it. */
+        const int q_sym = sym_mode_of(cur);
+        if (q_sym == 1) {
+            sym_q = cur->q; sym_rho = cur->rho;
+            /* NOT sym_slabs_issued = 0, AND THAT IS THE WHOLE POINT OF
+             * pre_issued HERE.  --q-pipeline issues a leader's slab 0 from
+             * inside the PREVIOUS q's last slab, before this line runs, so
+             * zeroing the count here throws that issue away.  With one slab
+             * it is the only one there is, the count never reaches nslab, and
+             * every follower in the band falls back to a full sieve -- the
+             * feature silently does nothing, at full cost, with no wrong
+             * answer to show for it.  A q that was NOT issued ahead starts at
+             * zero as it must. */
+            sym_slabs_issued = pre_issued ? 1u : 0u;
+            sym_broken = 0;
+            n_sym_leader++;
+        } else if (q_sym == 2) {
+            n_sym_shared++;
+        } else if (sym_on && cur->sym_map) {
+            n_sym_missed++;
+        }
         if (cfg->verbose_q)
             printf("\n  q = %llu, rho = %llu\n",
                    (unsigned long long)cur->q,
@@ -5850,7 +6189,9 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                 use_set(q_tset);
             }
             /* A q issued ahead was prepared at the issue point. */
-            const int pq = pre_issued ? 0 : prepare_sides(&Lq, &th1, &th0, 0);
+            const int pq = pre_issued ? 0
+                                      : prepare_sides(&Lq, &th1, &th0, 0,
+                                                      0, 0, q_sym);
             if (pq == PIPE_Q_SKIP) {
                 if (++nqskip >= (unsigned long long)PIPE_SKIP_MAX) {
                     /* A POLICY STOP, NOT A CRASH. Falling out with rc = -1
@@ -6150,13 +6491,28 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                 ts_read = 1;
                 const int pre = sfa_pre;
                 sfa_pre = 0;
+                /* THE PULL COMES FIRST, ahead of the swap below, because with
+                 * --sym the swap depends on what was pulled: a follower runs
+                 * no side-1 transform, so swapping side 1's set would leave
+                 * S1.plat holding the q BEFORE its leader -- which is exactly
+                 * what the follower's resieve must not walk.  Nothing between
+                 * here and the swap reads plat: the pull is host-only, and so
+                 * is the sfa_pre read above. */
+                if (!spec_have) {
+                    spec_have = 1;
+                    wd_phase("q.select_next");
+                    spec_qr = pull_q(qi + 1, &spec_raw);
+                }
+                const int nsym = spec_qr == 1 ? sym_mode_of(&spec_raw) : 0;
                 /* --fill-ahead: the next set in turn instead of the other of
                  * two */
                 if (fa) {
                     spec_tset = next_set();
                     use_set(spec_tset);
                 } else {
-                    pside_swap_alt(&S1);
+                    /* side 1's set stays put for a follower: it is the
+                     * leader's, and the follower is about to read it */
+                    if (nsym != 2) pside_swap_alt(&S1);
                     pside_swap_alt(&S0);
                 }
                 /* Slabbed: the next q's k_transform writes walk_cur, which
@@ -6166,18 +6522,13 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                  * wrote walk_next, so promote walk_x -> walk_cur and preserve
                  * walk_next while keeping this slab's start in walk_spare. */
                 if (SLABBED) {
-                    if (pre) pside_rotate_walk_sfa_q(&S1);
-                    else     pside_rotate_walk(&S1);
+                    if (pre)            pside_rotate_walk_sfa_q(&S1);
+                    else if (nsym != 2) pside_rotate_walk(&S1);
                     pside_rotate_walk(&S0);
                 }
                 spec_issued = 0; spec_sfa_tr = 0;
                 spec_th1 = spec_th0 = 0;
                 spec_fa = -1;
-                if (!spec_have) {
-                    spec_have = 1;
-                    wd_phase("q.select_next");
-                    spec_qr = pull_q(qi + 1, &spec_raw);
-                }
                 if (spec_qr == 1) {
                     qsel_t vq = spec_raw;
                     if (qsel_validate(&vq, POLY, cfg->sq_side) == QSEL_VALID) {
@@ -6185,7 +6536,9 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                         if (pre) {
                             Ln = spec_L;
                         } else {
-                            qlat_build(&Ln, vq.q, vq.rho, POLY->skew);
+                            /* build_lat is qlat_build for a q with no map,
+                             * and the leader's basis mapped for a follower. */
+                            if (build_lat(&vq, &Ln)) return -1;
                             spec_L = Ln;
                         }
                         next_wq = vq.q; next_wrho = vq.rho;
@@ -6211,7 +6564,8 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                          * not yet a q the band has reached. */
                         const int nv = norm_verbose;
                         norm_verbose = 0;
-                        const int pn = prepare_sides(&Ln, &spec_th1, &spec_th0, 1, pre, stx0);
+                        const int pn = prepare_sides(&Ln, &spec_th1, &spec_th0,
+                                                     1, pre, stx0, nsym);
                         norm_verbose = nv;
                         /* Its small-prime TD tables too, so its loop top only
                          * swaps them in (pipe_td_take_next). */
@@ -6272,7 +6626,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                 /* an invalid q is not issued; its loop top fails on it */
                 if (qsel_validate(&vq, POLY, cfg->sq_side) != QSEL_VALID)
                     return next_tables() ? -1 : 0;
-                qlat_build(&spec2.L, vq.q, vq.rho, POLY->skew);
+                if (build_lat(&vq, &spec2.L)) return -1;
                 spec2.wq = vq.q; spec2.wrho = vq.rho;
                 wd_q((unsigned long long)vq.q, (unsigned long long)vq.rho,
                      (unsigned long long)nqdone);
@@ -6321,6 +6675,13 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
             auto views_and_prep = [&]() -> int {
                 tdS1 = pipe_td_side(&S1);
                 tdS0 = pipe_td_side(&S0);
+                /* --sym: plat and rowrt are already the leader's -- a
+                 * follower prepared no side 1 -- but the walk cursors are
+                 * per SLAB, and only a fill advances them.  The resieve
+                 * replays them, so it gets the leader's, from the snapshot
+                 * taken inside the leader's own slab. */
+                if (q_sym == 2 && sym_walk)
+                    tdS1.walk_cur = sym_walk + (size_t)slab * S1.nfb;
                 if (!want_next_q()) return 0;
                 /* --fill-ahead: prepared already, two ahead, during the
                  * previous q's TD (promoted from spec2 at the loop top) */
@@ -6373,7 +6734,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                     if (!r && next_ready && !g_pipe_stop) {
                         wd_q(next_wq, next_wrho, (unsigned long long)nqdone);
                         wd_phase("q.issue_next");
-                        r = issue_ahead(0);
+                        r = issue_ahead(0, 3, sym_mode_of(&spec_raw));
                         if (!r) { spec_issued = 1; n_ahead_q++; n_ahead_td++; }
                         if (!r && defer_td) {
                             wd_phase("q.prepare_next");
@@ -6410,8 +6771,21 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                  * remain.
                  * On a soft skip this behaves like the concurrent arm: side 0
                  * ran anyway, and the q is abandoned below either way. */
-                sv1 = pipe_side_sieve_join(1, &S1, &sf1, &sa1, 1);
-                if (!sv1) sp_auto_hist_record_s1(&sp_hist, slab, S1.nsurv, J_here);
+                /* --sym: a follower had no side-1 work issued for it, so
+                 * there is nothing to join; the leader's count stands in.
+                 * s1_mean_record was upstream's recorder; ours is row 75's
+                 * sp_auto_hist_record_s1, which takes the histogram. */
+                if (q_sym == 2) {
+                    sv1 = 0;
+                    S1.nsurv = sym_nsurv[slab];
+                    sp_auto_hist_record_s1(&sp_hist, slab, S1.nsurv, J_here);
+                } else {
+                    sv1 = pipe_side_sieve_join(1, &S1, &sf1, &sa1, 1);
+                    if (!sv1) {
+                        sp_auto_hist_record_s1(&sp_hist, slab, S1.nsurv, J_here);
+                        if (q_sym == 1) sym_slab_done(slab);
+                    }
+                }
                 /* --fill-ahead: side 1's fill ran on st_fa, timed there; the
                  * apply waited on its end, so both events are complete */
                 if (sv1 >= 0 && q_fa >= 0)
@@ -6461,6 +6835,12 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                 /* qpipe is never granted with --fill-concurrent: views only. */
                 if (views_and_prep()) { rc = -1; break; }
                 sv1 = pipe_side_sieve_join(1, &S1, &sf1, &sa1, concurrent);
+                /* NO --sym handling here ON PURPOSE: this is the
+                 * --fill-concurrent path, and bench_main REFUSES
+                 * --fill-concurrent together with --sym, so q_sym is never
+                 * anything but 0 by the time control reaches it. One of the
+                 * four call sites git did not mark as a conflict -- checked,
+                 * not missed (row 81). */
                 if (!sv1) sp_auto_hist_record_s1(&sp_hist, slab, S1.nsurv, J_here);
                 sv0 = pipe_side_sieve_join(0, &S0, &sf0, &sa0, concurrent);
                 /* NOTHING collapses sv0 into sv1 here, and an earlier
@@ -6479,12 +6859,33 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                  * naming two sides is arguably the more useful report -- but it
                  * is a real divergence that the relations-identity gate cannot
                  * see, so it is recorded rather than papered over. */
+            } else if (q_sym == 2) {
+                /* --sym: THE WHOLE POINT.  No transform, no fill, no apply
+                 * and no join on side 1 -- the leader's bitmap, cursors and
+                 * survivor count for this slab stand in for all of it, and
+                 * they are already on the card.  Side 0 then runs exactly as
+                 * it would have, gated on the same bitmap it would have been
+                 * gated on. */
+                sv1 = 0;
+                S1.nsurv = sym_nsurv[slab];
+                sp_auto_hist_record_s1(&sp_hist, slab, S1.nsurv, J_here);
+                sv0 = issue_side(0, xmax, j_base, NULL, slab, q_sym);
+                if (!sv0 && views_and_prep()) {
+                    cudaDeviceSynchronize();
+                    rc = -1; break;
+                }
+                if (!sv0)
+                    sv0 = pipe_side_sieve_join(0, &S0, &sf0, &sa0, concurrent);
+                if (sv0 < 0) cudaDeviceSynchronize();
             } else {
                 /* --slab-fill-ahead: and the next slab's fill beside its apply */
-                sv1 = issue_side1(slab, xmax, j_base, NULL);
+                sv1 = issue_side1(slab, xmax, j_base, NULL, q_sym);
                 if (!sv1) {
                     sv1 = pipe_side_sieve_join(1, &S1, &sf1, &sa1, concurrent);
-                    if (!sv1) sp_auto_hist_record_s1(&sp_hist, slab, S1.nsurv, J_here);
+                    if (!sv1) {
+                        sp_auto_hist_record_s1(&sp_hist, slab, S1.nsurv, J_here);
+                        if (q_sym == 1) sym_slab_done(slab);
+                    }
                 }
                 if (sv1 >= 0 && sv_sfa >= 0) {
                     sfa1 = (float)time_kernel(fa_t0[sv_sfa], fa_t1[sv_sfa]);
@@ -6512,6 +6913,12 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                  * already synchronised. */
                 if (sv1 < 0 || sv0 < 0) cudaDeviceSynchronize();
             }
+            /* --sym: this leader's algebraic sieve is not to be reused.  Any
+             * abandonment will do, whichever side raised it: the q stops
+             * here, so the slabs above this one keep the PREVIOUS leader's
+             * sieve, and a bucket overflow means even this slab's is not to
+             * be trusted. */
+            if ((sv1 || sv0) && q_sym == 1) sym_broken = 1;
             if (sv1 < 0 || sv0 < 0) { rc = -1; break; }
             if (sv1 > 0 || sv0 > 0) {
                 /* Skipped BEFORE the intersect/TD/emit below, so nothing from
@@ -6632,14 +7039,20 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
             if (!fuse_prep) PIPE_CK(cudaMemsetAsync(d_pre, 0, 8, sis));
             /* No clear of d_two: intersection stores every word outright. */
             PIPE_CK(cudaEventRecord(ea, sis));
+            /* --sym: a follower intersects against the LEADER's side-1
+             * snapshot, not its own survbits, which it never filled.  Both
+             * paths take it -- upstream's fused prepare and the compact
+             * fallback -- because which one runs is decided by threadgroup
+             * arithmetic that knows nothing about symmetry. */
+            uint32_t *const s1bits = q_sym == 2 ? sym_bits_at(slab) : S1.survbits;
             if (fuse_prep) {
                 k_intersect_bitmap<SLABBED><<<blocks, is_th, 0, sis>>>(
-                    S1.survbits, S0.survbits, nbitword, cfg->logI,
+                    s1bits, S0.survbits, nbitword, cfg->logI,
                     Lq.a1, Lq.b1, (int64_t)Lq.q,
                     d_n, d_two, j_base, d_n + 1, C.d_cnt, C.d_sum);
             } else {
                 k_intersect_compact<1, SLABBED><<<blocks, cfg->threads, 0, sis>>>(
-                    S1.survbits, S0.survbits, nbitword, cfg->logI,
+                    s1bits, S0.survbits, nbitword, cfg->logI,
                     Lq.a0, Lq.a1, Lq.b0, Lq.b1, (int64_t)Lq.q,
                     NULL, NULL, NULL, 0u, d_n, d_pre, d_two, NULL, j_base, d_n + 1);
             }
@@ -6659,7 +7072,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                  * the issue point */
                 wd_q(next_wq, next_wrho, (unsigned long long)nqdone);
                 wd_phase("q.issue_next.side1");
-                if (issue_ahead(0, 1)) {
+                if (issue_ahead(0, 1, sym_mode_of(&spec_raw))) {
                     const cudaError_t e = cudaStreamSynchronize(st_sv);
                     fprintf(stderr, "  q=%llu slab %u: the error above surfaced"
                             " while issuing the next q's side-1 apply, with this"
@@ -6819,9 +7232,9 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
              * checkpoints -- still runs there, before any of its output is
              * consumed; a q issued here and then not processed is simply
              * drained at the loop exit and resumed from, never counted. */
-            auto issue_behind_isect = [&](uint32_t sl, int sides) -> int {
+            auto issue_behind_isect = [&](uint32_t sl, int sides, int symm) -> int {
                 if ((!early1 || !CUDA_CHECKED(cudaStreamWaitEvent(st_sv, eisect, 0))) &&
-                    !issue_ahead(sl, sides))
+                    !issue_ahead(sl, sides, symm))
                     return 0;
                 /* This slab's intersection and record scan are still queued
                  * ahead on st_sv (or st_rs), so a fault in either can surface
@@ -6854,7 +7267,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                 pside_rotate_walk(&S0);
                 rotated = 1;
                 wd_phase("slab.issue_next");
-                if (issue_behind_isect(slab + 1, 3)) { rc = -1; break; }
+                if (issue_behind_isect(slab + 1, 3, q_sym)) { rc = -1; break; }
                 ahead = 1;
                 n_ahead_slab++;
                 if (sfa && slab + 2 == slab_plan->nslab && !g_pipe_stop &&
@@ -6889,7 +7302,8 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                 if (early1 || (next_ready && !g_pipe_stop)) {
                     wd_q(next_wq, next_wrho, (unsigned long long)nqdone);
                     wd_phase("q.issue_next");
-                    if (issue_behind_isect(0, early1 ? 2 : 3)) { rc = -1; break; }
+                    if (issue_behind_isect(0, early1 ? 2 : 3,
+                                           sym_mode_of(&spec_raw))) { rc = -1; break; }
                     wd_q((unsigned long long)cur->q, (unsigned long long)cur->rho,
                          (unsigned long long)nqdone);
                     spec_issued = 1;
@@ -7340,6 +7754,9 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         } else if (!ts_read && pipe_read_transform(&S1, &S0, ts1_read ? NULL : &ts1[0], &ts0[0])) {
             rc = -1; goto done;
         }
+        /* --sym: a follower ran no side-1 transform, so S1's transform events
+         * still hold the LEADER's -- which would be counted a second time. */
+        if (q_sym == 2) ts1[0] = 0;
         /* This is the original pre-slabbing invariant: an entire special-q
          * with no two-sided survivors is suspicious and remains fatal. Empty
          * individual slabs are allowed; only their sum is tested here.
@@ -8147,6 +8564,16 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         if (qpipe) snprintf(gpu_acc_s, sizeof gpu_acc_s, "n/a");
         else snprintf(gpu_acc_s, sizeof gpu_acc_s, "%.3f", gpu_acc);
         printf("  %-34s %8s\n", "GPU-accounted / wall (excl cofac)", gpu_acc_s);
+        /* --sym: how much of the band actually shared an algebraic sieve.
+         * The leader count and the shared count together say what the orbit
+         * sizes were; the missed count is followers that had to be sieved in
+         * full after all (a resume landing mid-orbit, a leader passed over or
+         * abandoned), and a band with many of those is not getting the
+         * saving it looks like it should. */
+        if (sym_on)
+            printf("  %-34s %llu shared, %llu leader(s), %llu not shared\n",
+                   "algebraic sieve (--sym)",
+                   n_sym_shared, n_sym_leader, n_sym_missed);
         /* What --q-pipeline actually overlapped, as against what it was
          * granted: fillcheck.sh reads this line to tell a band that issued
          * slabs ahead from one that only ever issued whole q. */
@@ -8502,6 +8929,8 @@ done:
     if (st_side[1]) cudaStreamDestroy(st_side[1]);
     cudaFree(d_two); cudaFree(d_n); cudaFree(d_pre); cudaFree(d_gate);
     cudaFree(d_gate_c);
+    cudaFree(sym_surv); cudaFree(sym_walk);
+    free(sym_soff); free(sym_nsurv);
     cudaFree(d_ridx); cudaFree(rp_x); cudaFree(rp_p); cudaFree(d_rsc);
     cudaFree(d_s0_next);
     if (escan) cudaEventDestroy(escan);

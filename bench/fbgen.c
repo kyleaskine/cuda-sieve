@@ -487,6 +487,14 @@ struct sqgen {
     uint32_t roots[FBGEN_MAX_DEG + 1];
     uint32_t nroot, iroot;
     uint32_t emitted, nqmax;
+    /* --sym: the current q's roots in orbit order, when a symmetry was set.
+     * The grouping lives here, and not in the sieve loop, because the whole
+     * root set of one q is in hand at this point -- no lookahead and no
+     * one-q buffer -- and because a resume winds THIS stream forward to the
+     * checkpoint's (q, rho).  Grouping above it made the band's emission
+     * order differ from the order the wind walks. */
+    unsigned sym_have;
+    symq_t sym[FBGEN_MAX_DEG + 1];
 };
 
 sqgen_t *sqgen_create(const poly_t *P, int side, uint64_t qmin, uint64_t qmax,
@@ -534,14 +542,63 @@ sqgen_t *sqgen_create(const poly_t *P, int side, uint64_t qmin, uint64_t qmax,
     return G;
 }
 
+/* REFUSED once anything has been emitted, and that is not fussiness.  The
+ * grouping is applied to a q's root set when the q is FOUND, so turning it
+ * on with a q already in flight would emit the rest of that q out of an
+ * array that was never filled -- and the whole point of putting it here is
+ * that one order serves the band and every wind over it.  A generator with
+ * two orders in its own history is the defect this moved to fix. */
+int sqgen_set_symmetry(sqgen_t *G, unsigned have)
+{
+    /* A q has at most deg roots and deg <= BENCH_MAX_DEGREE, so sym[] is
+     * always wide enough for sym_order_roots' output; the generator can
+     * never hit the split a --qlist run can. */
+    _Static_assert(FBGEN_MAX_DEG + 1 <= SYM_MAX_ROOTS,
+                   "sqgen's root array must fit sym_order_roots' output");
+    if (!G) return -1;
+    if (G->emitted || G->nroot) {
+        fprintf(stderr, "sqgen: the symmetry must be set before the first"
+                        " selection is pulled\n");
+        return -1;
+    }
+    G->sym_have = have;
+    return 0;
+}
+
+/* The current q's roots, grouped.  Called once per q, where they are found. */
+static int sqgen_group(sqgen_t *G)
+{
+    uint64_t r[FBGEN_MAX_DEG + 1];
+    uint32_t k, ng;
+    for (k = 0; k < G->nroot; k++) r[k] = G->roots[k];
+    ng = sym_order_roots(G->sym_have, G->current_q, r, G->nroot, G->sym);
+    if (ng != G->nroot) {
+        fprintf(stderr, "sqgen: q=%u grouped %u of its %u roots\n",
+                G->current_q, ng, G->nroot);
+        return -1;
+    }
+    return 0;
+}
+
 int sqgen_next(sqgen_t *G, qsel_t *out)
 {
     if (!G || !out) return -1;
     if (G->nqmax && G->emitted >= G->nqmax) return 0;
     for (;;) {
         if (G->iroot < G->nroot) {
+            const uint32_t k = G->iroot++;
             out->q = G->current_q;
-            out->rho = G->roots[G->iroot++];
+            if (G->sym_have) {
+                out->rho            = G->sym[k].rho;
+                out->sym_map        = G->sym[k].map;
+                out->sym_leader_rho = G->sym[k].leader_rho;
+            } else {
+                /* No symmetry set: every q is its own leader, which is what
+                 * sym_map == 0 means. */
+                out->rho            = G->roots[k];
+                out->sym_map        = 0;
+                out->sym_leader_rho = out->rho;
+            }
             G->emitted++;
             return 1;
         }
@@ -559,6 +616,7 @@ int sqgen_next(sqgen_t *G, qsel_t *out)
             G->nroot = (uint32_t)zpoly_roots(&G->f, p, G->roots);
             if (G->nroot) {
                 G->current_q = p;
+                if (G->sym_have && sqgen_group(G)) return -1;
                 break;
             }
         }
