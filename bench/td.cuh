@@ -1162,7 +1162,41 @@ __global__ void k_resieve_scatter(const typename pl_traits<COMPACT>::entry_t *__
  * achieved occupancy 83.5% -> 96.9%, resieve -20% to -26%, byte-identical).
  *
  * __launch_bounds__(512, 3) keeps 40 regs / 0 B stack (3 blocks/SM) on
- * sm_80..120; caller must launch with PIPE_RS_THREADS == 512 (whole warps). */
+ * sm_80..120; caller must launch with PIPE_RS_THREADS == 512 (whole warps).
+ *
+ * THE MIN-BLOCKS ARGUMENT IS SILENTLY DROPPED WHERE IT DOES NOT FIT, AND ONLY
+ * A FAT BUILD TELLS YOU. ptxas honours the second argument of
+ * __launch_bounds__(T, B) only while T * B fits the arch's threads/SM; past
+ * that it warns ("Value of threads per SM ... is out of range. .minnctapersm
+ * will be ignored") and compiles as if it were absent. sm_75 caps at 1024, so
+ * across this tree the 14 sites at T * B = 1536 -- 10x 512x3 and 4x 256x6 --
+ * are all dropped there, while 256x4 and 256x2 (<= 1024) survive.
+ *
+ * THERE IS A SANCTIONED FIX, AND THIS TREE ALREADY USES IT: guard the bound
+ * per arch. k_fill_s0_dyn (bench_kernels.cu:494-498) wraps its own in
+ *     #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+ * and emits (FILL_S0_THREADS, 8) = 1024 there instead of (FILL_S0_THREADS, 12)
+ * = 1536, so it is NEVER dropped on sm_75 and nothing is pinned to Turing's
+ * occupancy on the newer arches. (An earlier version of this comment listed
+ * FILL_S0_THREADSx12 among the casualties AND FILL_S0_THREADSx8 among the
+ * survivors -- the two halves of that one #if, counted as different kernels --
+ * and also cited a 512x2 bound that does not exist anywhere in this tree.
+ * Check the inventory with `grep -rhoE '__launch_bounds__\([^)]*\)' *.cu *.cuh
+ * | sort | uniq -c` before repeating a count from prose.)
+ * Measured on 2027-01-01: the drop changes
+ * nothing here, because registers still land on 40 with 0 spills on sm_75 and
+ * the grid comes from a RUNTIME occupancy query against the real device.
+ * THAT IS LUCK, NOT DESIGN, AND IT IS NOT STABLE: landing on 40 is a property
+ * of the current kernel BODIES, not of the bounds. The next edit that raises
+ * register pressure here turns a silently-dropped occupancy hint into a
+ * silently-worse launch configuration on sm_75, still with no diagnostic
+ * beyond the ptxas warning that only a fat build prints. The
+ * trap is for whoever adds or raises a min-blocks argument while building
+ * GPU_ARCH=120 locally, which is the documented default for local work: the
+ * bound will appear to hold and will be discarded on the oldest arch we ship.
+ * Check T * B <= 1024 when touching one, and do NOT lower a bound to silence
+ * the warning -- that pins every later arch to Turing's occupancy to quiet a
+ * diagnostic that changes no generated code. */
 template <int UNROLL, bool SLABBED, bool COMPACT = false,
           typename WALKP = typename pl_traits<COMPACT>::walk_t>
 __global__ __launch_bounds__(512, 3)

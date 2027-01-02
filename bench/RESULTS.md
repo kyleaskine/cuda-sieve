@@ -22693,3 +22693,213 @@ geometries were re-measured rather than left to stand: `-6.03% -> -6.22%` and
   `k_sym_walk_pack` is 34 registers (`<false>`), 0 spills. That coupling
   is now commented at the occupancy query, which still measures the default
   width for a grid both instantiations launch with.
+
+## Finding 202 — the row-88 mechanism confirmed at 16 slabs and STRONGER than at 8 (fill solo 23.1% -> 2.9%), `--sym` now worth -26.3%, and the packed snapshot is ~100% hidden in BOTH arms, which kills the "it helped the control too" theory
+
+`work/profile-16slab/` (build `083d9e65`, `GPU_ARCH=120`, nsys 2026.5.2). Three
+arms at `--logI 17 --region 14 --J 65536 --nq 16` -- **the 2^33 geometry, which
+had never been profiled at the stream level**: finding 200's trace was 8 slabs,
+on the pre-pack binary, in the configuration where 2^33 got zero ahead fills.
+Re-derived rather than extrapolated, because the ranking a profile produces is
+exactly the kind of thing that does not survive a change of geometry.
+
+| arm | wall ms/q | steady | GPU busy | 1 kernel | 2 | 3+ | sum/wall | st15 |
+|---|---|---|---|---|---|---|---|---|
+| `sym_sfa` | 234.46 | 222.48 | 99.5% | 25.8% | 64.4% | 9.3% | 1.83x | 94.0% |
+| `sym_nosfa` | 252.73 | 240.89 | 99.3% | 62.9% | 36.4% | 0.0% | 1.36x | 96.5% |
+| `nosym` | 318.31 | 307.93 | 99.7% | 13.1% | 74.9% | 11.7% | 1.98x | 95.1% |
+
+- **THE MECHANISM IS THE SAME AS AT 8 SLABS AND THE EFFECT IS LARGER.** Side-1
+  fill solo time goes **55.729 -> 6.496 ms/q (23.1% -> 2.9% of wall)** and its
+  overlap **6.8% -> 93.6%**; `st16` exists again, at 45.5% busy. At 8 slabs the
+  same quantities were 22.7% -> 5.8% and 7.0% -> 85.5%. More slabs means more
+  fills to hide and the row hides a larger share of them.
+- **`st15` is STILL the critical stream in both arms** (94.0% / 96.5%), as at 8
+  slabs (93.2% both). Row 88 shortens the critical stream; it does not dethrone
+  it. That remains the ceiling on this whole line of work.
+- **The st15 saving does NOT fully convert: `st15` shortens by 23.44 ms/q while
+  steady wall shortens by 18.41.** So ~5 ms/q of what left st15 was not on the
+  binding path, and st15 is not a complete model of the wall here -- worth
+  stating, because finding 200's 8-slab budget closed to 1.7% and that
+  agreement should not be read as a law.
+- **`--sym` + the ahead fill is now worth -26.3% against `--no-sym`**
+  (318.31 -> 234.46 ms/q), up from -23.2% at 8 slabs. The ahead fill's own share
+  of that is -7.23% (252.73 -> 234.46), agreeing with the unprofiled A/B's
+  -7.81% to within the profiler's own overhead.
+- **THE "BOTH ARMS GOT FASTER SO THE PACK MUST HAVE HELPED THE CONTROL TOO"
+  THEORY IS DEAD, and it was mine.** Finding 201 flagged as *suggestive only*
+  that the 8-slab `off` arm improved across builds (133.90 -> 130.36 -> 129.72
+  ms/q), possibly because the pack moves 4 B where it moved 8. It does not:
+  `k_sym_walk_pack` is **0.043 ms/q solo in the sfa arm and 0.073 ms/q solo in
+  the nosfa arm -- 99.4% and 97.9% overlapped**. A kernel that is essentially
+  never on the critical path cannot make the wall shorter by moving fewer
+  bytes, in either arm. **The cross-session wall comparison was measuring
+  something else and I do not know what**; the honest position is that the
+  `off`-arm drift is unexplained, not explained by the pack. Cross-binary,
+  cross-session wall deltas keep generating plausible mechanisms that a
+  stream-level look then refutes -- this is the third time in three findings
+  (see also finding 200's withdrawn per-fill story).
+- **The grid confinement added for the review is visible and confirmed free.**
+  The pack costs 0.44 ms per call on the inline path and **0.98 ms per call
+  under `slab_fill_ahead`**, where it now inherits `sfa_blocks` -- more than
+  twice as slow in isolation, exactly as a confined grid should be -- yet
+  **solo time is ~0 in both**, so the wall does not notice. That is the
+  stream-level version of the A/B result that said the confinement was free,
+  and it is the right reason to keep it: the confinement costs nothing that
+  matters and protects the co-resident streams that do.
+- **NEXT LEVER, DERIVED AT THIS GEOMETRY RATHER THAN CARRIED OVER:
+  `k_apply_sparse`.** It is the largest solo kernel at 16 slabs --
+  **20.221 ms/q solo, 9.1% of wall**, 16 launches/q, 48.262 ms/q total and only
+  **58.1% overlapped**, the least-overlapped large kernel in the run. Finding
+  200 named it at 8 slabs too (9.790 ms/q solo), so the ranking did survive --
+  but it is more than twice the size here, which is why re-deriving was worth a
+  run. `k_fill_s0_dyn` (8.556 ms/q solo) and `k_resieve_scatter_coarse`
+  (6.898) are the next two and are already 84.5% overlapped.
+
+**ncu on `k_apply_sparse`, same geometry** (`work/profile-16slab/ncu_apply_sparse.txt`),
+3 launches, which overturns the obvious guess about it:
+
+| metric | value |
+|---|---|
+| Compute (SM) throughput | **73.3%** |
+| Memory throughput | 32.2% |
+| **DRAM throughput** | **13.5%** (89.5 GB/s) |
+| L2 cache throughput | 24.4% |
+| Achieved / theoretical occupancy | **98.7% / 100%** |
+| Executed IPC (active) | **2.90** |
+| highest-utilised pipeline | **Shared FMA Heavy, 59.8%**, dominated by the FMA sub-pipeline |
+| executed instructions | 779,594,865 |
+
+- **IT IS INSTRUCTION-BOUND, NOT BANDWIDTH-BOUND OR OCCUPANCY-BOUND.** A kernel
+  named "sparse" that scatters into a sieve array invites the guess that it is
+  memory- or latency-limited; DRAM at **13.5%** with occupancy at **98.7%** and
+  IPC at **2.90** says the opposite. There is no occupancy left to win and no
+  bandwidth headroom being wasted -- the kernel is simply executing a lot of
+  instructions, and 59.8% of the pipeline utilisation is integer FMA.
+  **Therefore the lever is instruction count (strength-reducing the index/offset
+  arithmetic), NOT coalescing, caching, occupancy or launch shape.** Anything
+  aimed at memory behaviour here is aimed at a resource that is 86% idle.
+- **WSL CANNOT DO THE SOURCE-LEVEL HALF OF THIS.** `ncu` collects throughput,
+  occupancy, pipe and instruction counters here perfectly well -- the earlier
+  worry that the WSL driver would block it was wrong, and there is no
+  `/proc/driver/nvidia/params` to check, so it has to be settled by trying.
+  But `smsp__pcsamp_sample_count` is unavailable, so **PC sampling does not
+  work**: `WarpStateStats` comes back EMPTY and there is no stall-reason or
+  per-source-line attribution. A review lead asking for an "ncu source/SASS
+  drill-down" is therefore only half-executable on this box -- the pipe
+  breakdown above is the substitute, and naming the bound pipeline is most of
+  what the drill-down was for. Per-line attribution needs a native-Linux host
+  or a rental that permits sampling (PC sampling needs a native-Linux host).
+- Measured under ncu's serialisation, so wall figures from these runs are
+  meaningless (the band reports ~948 ms/q against ~61 normally); only the
+  per-kernel counters are valid.
+
+## Finding 203 — a constraint map of the five major kernels: the FILLS are memory-bound and the APPLIES are compute-bound, which is why overlapping them works, and which splits the optimisation advice in two
+
+`work/profile-16slab/ncu_all.txt`, same 16-slab geometry as
+[finding 202](#finding-202--the-row-88-mechanism-confirmed-at-16-slabs-and-stronger-than-at-8-fill-solo-231---29---sym-now-worth--263-and-the-packed-snapshot-is-100-hidden-in-both-arms-which-kills-the-it-helped-the-control-too-theory),
+so the two join. Counters only (ncu serialises; its wall figures are garbage).
+
+**CORRECTED 2027-01-01 after a Gemini review, on two counts -- read the
+corrections below the table before using it.** ncu's "Memory Throughput" is the
+MAX of the memory subsystem rates, not a separate quantity: for both fills it
+equals **L2 Cache Throughput exactly** (75.50 = 75.50, 79.17 = 79.17) with
+L1/TEX lower at 66.4 / 67.3. So the fills are **L2-bound**, which agrees with
+finding 148's L2 atomic/sector rate, and the first version of this finding
+named the L1/LSU path instead. THAT EQUALITY IS A PROPERTY OF THESE TWO
+KERNELS, NOT OF THE METRIC: on `k_apply_sparse` the max is L1/TEX (32.42 vs L2
+24.43) and on `k_resieve_scatter_coarse` it is DRAM (37.63 vs L2 26.06) -- see
+the correction under the table. The stream column is also new: without it the
+table invites exactly the wrong target, as it did.
+
+| kernel | stream | Mem % | L2 % | DRAM % | Compute % | IPC | top pipe | bound by |
+|---|---|---|---|---|---|---|---|---|
+| `k_fill_atomic` | **16 (NOT binding)** | 75.5 | **75.5** | 35.1 | 28.7 | 1.01 | FMA 28.7% | **L2** |
+| `k_fill_s0_dyn` | **15 (binding)** | 79.2 | **79.2** | 21.5 | 42.6 | 1.89 | FMA 40.2% | **L2** |
+| `k_apply` | 15 | 29.9 | 29.9 | 16.8 | **74.4** | 2.97 | **FMA 66.5%** | **compute** |
+| `k_apply_sparse` | 15 | 32.2 | 24.4 | 13.5 | **73.3** | 2.90 | **FMA 59.8%** | **compute** |
+| `k_resieve_scatter_coarse` | 15 | 37.6 | 26.1 | 37.6 | 57.2 | 2.62 | ALU 38.0% | compute-leaning |
+| `k_td_record_warp` | -- | 17.4 | 6.4 | 1.1 | 29.1 | 1.29 | FMA 28.7% | **latency; reg-limited** |
+
+**CORRECTION (2027-01-02, /code-review xhigh).** The four non-fill rows above
+were missing their `stream` cell, so every value in them rendered one column
+left -- `k_apply`'s 29.9 appeared under "stream" and its `bound by` was blank,
+which inverted the finding's own conclusion for exactly the rows the stream
+column was added to protect. Worse, the old single column was labelled
+`L2 % (= "Memory")` on the strength of the two fills, and **that equality holds
+for only three of the six kernels**: `k_apply_sparse` is 32.25 Memory but
+**24.43 L2** (its Memory max is driven by L1/TEX at 32.42),
+`k_resieve_scatter_coarse` is 37.63 Memory but **26.06 L2** (DRAM-driven, so
+the old row read L2 = DRAM = 37.6, which is false), and `k_td_record_warp` is
+17.35 Memory but **6.35 L2**. Memory and L2 are now separate columns with the
+measured values. THE VERDICTS ARE UNCHANGED -- fills L2-bound at 75-79%,
+applies compute-bound at 73-74% -- because those rest on the Compute-vs-Memory
+gap, not on the L2 figure. But naming L1/TEX's number "L2" on the applies is
+the same mistake this finding's first version made on the fills, merely
+inverted, and it survived one correction pass. **A column header that asserts
+an equality must be checked on every row, not on the rows that prompted it.**
+
+- **THE TWO HALVES OF THE SIEVE ARE COMPLEMENTARY, AND THAT IS WHY THE WHOLE
+  OVERLAP STRATEGY PAYS.** Fill saturates the memory path (75-79%) at an IPC
+  near 1; apply saturates FMA (60-67% of pipeline) at an IPC near 3. They
+  contend for almost disjoint resources. The largest overlapped pair in the
+  16-slab trace is exactly this: **`k_apply || k_fill_atomic`, 35.0% of steady
+  wall (77.88 ms/q)**. Rows 50/84/88 have been buying gains by co-scheduling a
+  memory-bound kernel beside a compute-bound one without the mechanism ever
+  being stated in these terms. It also predicts the ceiling: once fill is fully
+  hidden behind apply, further co-scheduling of MORE fill cannot help, because
+  the remaining partner is the same FMA-bound apply.
+- **THE OPTIMISATION ADVICE IS THEREFORE OPPOSITE FOR THE TWO FAMILIES, and
+  applying either to the wrong one wastes the effort:**
+  - **fills** -- cut L2 traffic, not instructions. The gap between L2 75.5%
+    and DRAM 35.1% is the atomic scatter hitting L2, not DRAM (IPC 1.01 -- it
+    is barely executing). **But target `k_fill_s0_dyn`, NOT `k_fill_atomic`,
+    and the stream column is why.** From the trace itself:
+    `k_fill_atomic` spends **1506.0 ms on stream 16 against 120.6 ms on stream
+    15 -- 92.6% of it on the NON-BINDING stream**, where it is already 93.6%
+    overlapped and 2.9% solo. Making a hidden kernel faster cannot move the
+    wall; that is finding 199's own rule. `k_fill_s0_dyn` runs **entirely on
+    st15 (887.5 ms whole-trace; ~25% of the binding stream's busy time)**
+    -- the original text said ~38%, which divided a WHOLE-TRACE numerator
+    (55.32 ms/q x 16 q = 885 ms) by a STEADY-BAND denominator; like for like it
+    is 55.32 / (0.940 x 234.46) = 25.1% per q. The neighbouring `k_fill_atomic`
+    split (1506.0 vs 120.6 ms) is sound because both terms are whole-trace and carries the
+    larger solo figure of the two (8.556 vs 6.496 ms/q). **And the
+    `k_fill_atomic` line is not merely unpromising, it is CLOSED:** row 55
+    (shared-memory staging, finding 166, "do not build") and row 67
+    (`k_fill_s1_lab`, finding 183, "tested & closed negative, do not port")
+    both cut that kernel by 33-41% and every variant REGRESSED wall time,
+    because a faster fill starves the co-resident apply. I offered to chase it
+    anyway; that offer contradicted this very finding and two closed rows.
+  - **applies** -- cut instructions, specifically integer FMA, not memory.
+    DRAM sits **83-87% idle** under both. Coalescing, caching, occupancy and
+    launch-shape work is aimed at a resource that is already free.
+- **`k_apply_sparse` HAS NO OCCUPANCY LEFT TO WIN, so "free some registers" is
+  not a lever there.** `Block Limit Registers`, `Block Limit Shared Mem` and
+  `Block Limit Warps` are **all 3**, theoretical occupancy **100%**, achieved
+  98.7%. At 512 threads/block on a 1536-thread SM, 3 blocks IS the hardware
+  ceiling -- registers are merely tied with it. Freeing registers alone changes
+  nothing **for this kernel**; it would take registers AND shared memory AND a
+  smaller block.
+- **CORRECTION (2027-01-02): the generalisation that followed was wrong, and
+  this finding's own capture refutes it.** The original text read "register
+  slack only pays on a kernel sitting BELOW maximum occupancy, and none of the
+  five is". `k_td_record_warp` is: its **`Block Limit Registers` is 2**, the
+  minimum of its limits (Shared Mem 7, SM 24, Barriers 24, and Warps = 1536/256
+  = 6), and it launches at `TD_RECORD_THREADS` = 256 (`bench.h:1427`), so it
+  reaches 2 x 256 = 512 of 1536 threads -- **about 33% theoretical occupancy,
+  register-limited**. That is also the likeliest explanation of its
+  "latency-limited" verdict below: too few resident warps to hide latency.
+  **Registers are a live lever on `k_td_record_warp`, contrary to what this
+  finding said.** Note also that `work/profile-16slab/ncu_all.sh` pipes each
+  section through `head -18`, which cuts every block after `Block Limit Shared
+  Mem`: Theoretical Occupancy, Achieved Occupancy and Block Limit Warps are
+  absent for ALL FIVE kernels (`grep -c` = 0). The occupancy figures quoted
+  above come only from the separate `ncu_apply_sparse.txt`. So the sweeping
+  claim was made over four kernels whose occupancy was never captured -- **a
+  truncating `head` in a capture script is a silent evidence gap, and the
+  generalisation should have been scoped to the one kernel that had the data.**
+- **`k_td_record_warp` is bound by neither** (DRAM 1.1%, Compute 29.1%, IPC
+  1.29) -- it is latency/dependency-limited. It is also **98.4% overlapped and
+  0.349 ms/q solo**, so it is correctly ignored: a latency-bound kernel that is
+  already hidden costs nothing.

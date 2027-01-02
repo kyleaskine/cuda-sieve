@@ -3902,6 +3902,652 @@ static int pipe_event_done(cudaEvent_t e)
     return r == cudaSuccess;
 }
 
+/* ---------------------------------------------------------------------------
+ * The band summary's inputs, lifted out of run_pipeline_impl so the 503-line
+ * report can live in its own function (work/refactor/PLAN.md step 1).
+ *
+ * WHY THIS IS THE SAFE ONE TO MOVE FIRST: the region reads 63 enclosing locals
+ * and assigns NONE of them. Its only outputs are cfg->probe_stats->*, stdout
+ * and the runlog, and it contains no goto/return/break/continue, so nothing in
+ * the hot path can change shape. Verified by cutting it into a parameterless
+ * probe function and letting nvcc enumerate the undefined identifiers -- with
+ * -Xcudafe --error_limit=9999, because nvcc stops at 100 errors and the first
+ * attempt silently returned a 60-name PREFIX of the real 63.
+ *
+ * The acc_/n_ prefixes already grouped themselves; these two structs just make
+ * that explicit. Types are each copied from the declaration, never inferred
+ * from a neighbour -- cofac_tail sits beside base_nq/base_rel but is a DOUBLE
+ * (ms), and storing it as an integer would have silently truncated the
+ * fraction out of "wall clock per q, COMPLETE".                             */
+typedef struct {            /* per-band wall accumulators, ms unless noted */
+    double             ap, fi, host, hspan, isect, ovl, prep, prologue, qspan, rscan, sfa, slab, tail, td, tdprep, tr, wall;
+    unsigned long long cand, rel, surv;  /* counts, not ms */
+} pipe_acc_t;
+
+typedef struct {            /* per-band event counts */
+    unsigned long long ahead_q, ahead_slab, ahead_td, fill_ahead, preranked, rs_grow, rs_idx, rs_region, rs_scan, rs_skip, slab_fill_ahead, sym_leader, sym_missed, sym_shared, two_ahead;
+} pipe_count_t;
+
+typedef struct {
+    pipe_acc_t         acc;
+    pipe_count_t       n;
+    /* grants and outcome, as RESOLVED */
+    int                capped, ckpt_written, cof_async, degraded, fa, qpipe, rc, rs_granted, rs_on, sfa, stopped, sym_on;
+    uint32_t           nqdone, cofac_tail_n;
+    unsigned long long nqskip, nq_lost, nslab_skipped, base_nq, base_rel;
+    double             t_verify, cofac_tail;   /* both ms */
+    /* Scalars copied out of the two pside_t<COMPACT> side structs. They are
+     * copied rather than pointed at FOR A REASON: run_pipeline_impl is
+     * instantiated 4x over <SLABBED, COMPACT>, and a report taking
+     * pside_t<COMPACT> * would be instantiated with it. Copying seven integers
+     * keeps this one plain function compiled once, and makes it provable from
+     * the signature that reporting cannot depend on the sieve's
+     * specialisation. */
+    struct { unsigned long long prep_q, tab_q, sp_ovf_blocks, sp_slabs[3]; } s0;
+    struct { unsigned long long prep_q, tab_q, phase_q; } s1;
+} pipe_report_t;
+
+/* The band summary. Body moved VERBATIM from run_pipeline_impl; the alias
+ * prelude below binds the original local names so the move introduces no
+ * textual change to 503 lines of reporting. Deliberate: a first extraction
+ * should be provably faithful, not simultaneously tidied. */
+static void pipe_band_report(const pipe_report_t *R,
+                             const bench_cfg_t *cfg,
+                             const cofasync_t *A_, const cofq_t *Q_,
+                             const cofq_out_t *QO_, const ckpt_t *ck_,
+                             const pipe_tm_t *tm_)
+{
+    /* `tm` LAST and by pointer for a reason worth recording: the enumeration
+     * probe missed it. A local named `tm` shadows `struct tm` from <time.h>,
+     * so with the local gone `tm.rank` parsed as a TYPE and nvcc said "type
+     * name is not allowed" instead of "identifier is undefined" -- which the
+     * grep harvesting the input set did not match. A name that collides with a
+     * global type fails differently; harvest error TEXT, not one phrasing. */
+    const pipe_tm_t   &tm = *tm_;
+    const cofasync_t  &A  = *A_;
+    const cofq_t      &Q  = *Q_;
+    const cofq_out_t  &QO = *QO_;
+    const ckpt_t      &ck = *ck_;
+    const double acc_ap = R->acc.ap;
+    const double acc_fi = R->acc.fi;
+    const double acc_host = R->acc.host;
+    const double acc_hspan = R->acc.hspan;
+    const double acc_isect = R->acc.isect;
+    const double acc_ovl = R->acc.ovl;
+    const double acc_prep = R->acc.prep;
+    const double acc_prologue = R->acc.prologue;
+    const double acc_qspan = R->acc.qspan;
+    const double acc_rscan = R->acc.rscan;
+    const double acc_sfa = R->acc.sfa;
+    const double acc_slab = R->acc.slab;
+    const double acc_tail = R->acc.tail;
+    const double acc_td = R->acc.td;
+    const double acc_tdprep = R->acc.tdprep;
+    const double acc_tr = R->acc.tr;
+    const double acc_wall = R->acc.wall;
+    const unsigned long long acc_cand = R->acc.cand;
+    const unsigned long long acc_rel = R->acc.rel;
+    const unsigned long long acc_surv = R->acc.surv;
+    const unsigned long long n_ahead_q = R->n.ahead_q;
+    const unsigned long long n_ahead_slab = R->n.ahead_slab;
+    const unsigned long long n_ahead_td = R->n.ahead_td;
+    const unsigned long long n_fill_ahead = R->n.fill_ahead;
+    const unsigned long long n_preranked = R->n.preranked;
+    const unsigned long long n_rs_grow = R->n.rs_grow;
+    const unsigned long long n_rs_idx = R->n.rs_idx;
+    const unsigned long long n_rs_region = R->n.rs_region;
+    const unsigned long long n_rs_scan = R->n.rs_scan;
+    const unsigned long long n_rs_skip = R->n.rs_skip;
+    const unsigned long long n_slab_fill_ahead = R->n.slab_fill_ahead;
+    const unsigned long long n_sym_leader = R->n.sym_leader;
+    const unsigned long long n_sym_missed = R->n.sym_missed;
+    const unsigned long long n_sym_shared = R->n.sym_shared;
+    const unsigned long long n_two_ahead = R->n.two_ahead;
+    const int capped = R->capped;
+    const int ckpt_written = R->ckpt_written;
+    const int cof_async = R->cof_async;
+    const int degraded = R->degraded;
+    const int fa = R->fa;
+    const int qpipe = R->qpipe;
+    const int rc = R->rc;
+    const int rs_granted = R->rs_granted;
+    const int rs_on = R->rs_on;
+    const int sfa = R->sfa;
+    const int stopped = R->stopped;
+    const int sym_on = R->sym_on;
+    const uint32_t nqdone = R->nqdone, cofac_tail_n = R->cofac_tail_n;
+    const unsigned long long nqskip = R->nqskip, nq_lost = R->nq_lost,
+                             nslab_skipped = R->nslab_skipped,
+                             base_nq = R->base_nq, base_rel = R->base_rel;
+    const double t_verify = R->t_verify, cofac_tail = R->cofac_tail;
+    const auto &S0 = R->s0;
+    const auto &S1 = R->s1;
+
+    /* THIS CHAIN TESTS cfg->relations, NOT fr, AND MUST. The invariant used to
+     * sit at the call site in run_pipeline_impl, where it no longer has a chain
+     * beneath it; it belongs here, with the code it governs.
+     *
+     * pipe_finalize_outputs -- which runs in run_pipeline_impl BEFORE this
+     * function is called -- closes fr and sets it to NULL, so every `fr` would
+     * be null here by construction no matter what the run was asked to do.
+     * Written as `!fr`, which is what it said, the "no relation file requested"
+     * arms matched ALWAYS, printing "nothing to resume" after a run that had
+     * just written a perfectly good .part, and shadowing the `ckpt_written`
+     * arms behind them into dead code: the whole "FIX THE JOB BEFORE RESUMING"
+     * warning could never print. degradecheck.sh case A is what caught it.
+     *
+     * cfg->relations is the honest predicate: it is const config, it survives
+     * finalize, and fr is opened if and only if it is set (a failed open
+     * goto done's with rc = -1 rather than continuing with fr null). The
+     * in-loop `if (fr)` guards in run_pipeline_impl are a different question
+     * and stay as they are -- fr is live there. */
+    if (cfg->calib_pass) { /* nothing: a probe reports through slabcal_why */ }
+    else if (stopped && ckpt_written && capped)
+        /* runlog_warn, NOT printf: this is the operator-facing half of an
+         * exit-3 result, and under BOINC stdout is not uploaded -- stderr.txt
+         * is all a project gets back. The width already went to stderr at the
+         * cap; the resume point and the "do not just rerun it" warning were
+         * going to stdout, where a project triaging the failure cannot see
+         * them.
+         *
+         * Same checkpoint, opposite advice. "Rerun the same command" is what
+         * the ordinary stop wants and it is exactly wrong here: finding 93's
+         * case D measured a resumed capped band advancing ~PIPE_SKIP_MAX q and
+         * emitting nothing, because nqskip is not checkpointed. The resume
+         * point is still printed -- it is real, and a WIDER build should start
+         * from it. The phrase "resume at q=" is load-bearing for skipcheck.sh,
+         * which reads the point back out of this line. */
+        runlog_warn("\n  stopped after %u q this session (%llu total, %llu"
+                    " relations); checkpoint written, resume at q=%llu."
+                    " REBUILD BEFORE RESUMING: this binary hits the same cap"
+                    " about %d skips into any rerun and emits nothing.",
+                    nqdone, base_nq + nqdone, ck.nrel,
+                    (unsigned long long)ck.next_q, PIPE_SKIP_MAX);
+    else if (capped && !cfg->relations)
+        /* The counterpart of `degraded && !cfg->relations` below, and it
+         * exists for the same reason: without it this falls through to the
+         * "NO checkpoint
+         * could be written" error, which tells the operator to move a .part
+         * aside or pass --restart over a file that was never requested. The
+         * remedy differs from the degraded one -- the job is fine, the BUILD
+         * is too narrow -- and the width to rebuild at already went to stderr
+         * at the cap itself. */
+        runlog_warn("\n  stopped after %u q with no relation file requested;"
+                    " nothing to resume. The timings from this band are NOT"
+                    " usable -- it skipped its way to the norm-width cap."
+                    " Rebuild wider (see above) before reading any number"
+                    " from it.", nqdone);
+    else if (degraded && !cfg->relations)
+        /* No --relations at all: nothing was written and nothing was meant to
+         * be, so this is not the "cannot resume" error below. Said plainly
+         * because this is the benchmarking path, where the number the operator
+         * came for is the one the skipping just invalidated. */
+        runlog_warn("\n  stopped after %u q with no relation file requested;"
+                    " nothing to resume. The timings from this band are NOT"
+                    " usable -- it skipped its way to the ceiling.", nqdone);
+    else if (degraded && ckpt_written)
+        /* Same checkpoint, same "opposite advice" trap as the cap above. Both
+         * ceilings reset on resume, so "rerun the same command" would sieve
+         * another PIPE_LOST_MAX q (or PIPE_SLAB_SKIP_MAX slabs) into the same
+         * wall and stop again, forever. The resume point is still real and a
+         * rerun with the job FIXED should start from it. */
+        runlog_warn("\n  stopped after %u q this session (%llu total, %llu"
+                    " relations); checkpoint written, resume at q=%llu. FIX"
+                    " THE JOB BEFORE RESUMING: both ceilings reset on resume,"
+                    " so an unchanged rerun stops again about %d lost q or %d"
+                    " skipped slabs later.",
+                    nqdone, base_nq + nqdone, ck.nrel,
+                    (unsigned long long)ck.next_q,
+                    PIPE_LOST_MAX, PIPE_SLAB_SKIP_MAX);
+    else if (stopped && ckpt_written)
+        printf("\n  stopped after %u q this session (%llu total, %llu"
+               " relations). Rerun the same command to resume at q=%llu.\n",
+               nqdone, base_nq + nqdone, ck.nrel,
+               (unsigned long long)ck.next_q);
+    else if (stopped)
+        /* Now an ERROR, not a zero exit. A stop with no resume point is not
+         * resumable work, and reporting it as a clean stop is what would turn
+         * a BOINC temporary exit into a restart loop over a band that always
+         * begins again from nothing. See the PIPE_RC_ mapping at the end. */
+        /* DO NOT name rtmp as something to move aside: it is already gone.
+         * This branch is reached only when ckpt_written == 0, which is
+         * exactly the keep_partial = 0 that made pipe_finalize_outputs
+         * remove(rtmp) in run_pipeline_impl -- a .part with no sidecar is not
+         * resumable work
+         * and keeping it would strand every rerun on the startup refusal. So
+         * the old advice pointed at a path that no longer exists, which is
+         * the same defect the two branches above were just fixed for. The
+         * session simply produced nothing; say that. */
+        fprintf(stderr,
+                "\n  stopped after %u q, but NO checkpoint could be written,"
+                " so this session\n  produced nothing resumable and its"
+                " staged output was discarded. Fix what\n  prevented the"
+                " checkpoint (the warning above names it) and rerun.\n",
+                nqdone);
+
+    /* OUTSIDE the `if (nqdone)` below, because the case that most needs saying
+     * is a band where skips left nqdone == 0: guarded, the one run that
+     * produced nothing but skips would have reported nothing at all. A band
+     * runs for days and scrolls, so this has to survive in the summary and not
+     * only in the per-q warnings. Silent is the one thing this must not be. */
+    /* runlog_warn for the same reason the capped stop uses it: a band that
+     * skipped 99 q never reaches the cap, exits 0, and reports a completed work
+     * unit -- so this line is the ONLY signal that its output is deficient, and
+     * on stdout a project never sees it. It also names the width now; that
+     * number was computed at every skip and thrown away here. */
+    if (nqskip && g_pipe_need_limbs > 0)
+        runlog_warn("\n  ** %llu special-q SKIPPED: exact norm wider than the"
+                    " %d bits this build carries. Run ./normscan over the band"
+                    " and rebuild with `make BN_LIMBS=%d`. **",
+                    nqskip, BN_LIMBS * 32, g_pipe_need_limbs);
+    else if (nqskip)
+        runlog_warn("\n  ** %llu special-q SKIPPED: exact norm wider than the"
+                    " %d bits this build carries, and no supported BN_LIMBS is"
+                    " wide enough for every one of them. Run ./normscan over the"
+                    " band. **", nqskip, BN_LIMBS * 32);
+    /* Published for slabcal.cuh: the summary's own "wall clock per q". */
+    if (nqdone) g_pipe_band_wall_ms = acc_wall / nqdone;
+    /* A calibration probe prints no summary and writes no `band end` record.
+     * Its numbers describe a q that was sieved and thrown away, and in a log
+     * or on a console nothing would distinguish them from the real band's.
+     * slabcal.cuh reports the probes itself, labelled, one line per rung. */
+    if (nqdone && !cfg->calib_pass) {
+        const double N = nqdone;
+        const double dev = (tm.rank + tm.emit + tm.summary + tm.resieve + tm.td
+                            + tm.classify + tm.compact + tm.record) / N;
+        /* Clamped once, in pipe_ovl_credit -- per-slab clamping biased the
+         * estimator (see the accumulate site in run_pipeline_impl). */
+        const double ovl_pr = pipe_ovl_credit(acc_ovl);
+        const double acc_sieve = acc_tr + acc_fi + acc_ap - ovl_pr;
+        printf("\n\n  --- band of %u special-q ---\n", nqdone);
+        if (t_verify > 0)
+            printf("  (first-q reconstruction gate: %.1f ms, excluded below)\n",
+                   t_verify);
+        printf("  %-34s %8.2f ms\n", "wall clock per q", acc_wall / N);
+        if (cfg->qspan) {
+            printf("  %-34s %8.2f ms   <- --qspan\n",
+                   "  GPU span of one q", acc_qspan / N);
+            printf("  %-34s %8.2f ms\n",
+                   "    host clock, same bracket", acc_hspan / N);
+            printf("  %-34s %8.2f ms\n",
+                   "    of which: prologue (pre-GPU)",
+                   acc_prologue / N);
+            printf("  %-34s %8.2f ms\n", "    region: prepare_q, both sides",
+                   acc_prep / N);
+            printf("  %-34s %8.2f ms\n", "    region: td_prepare_q",
+                   acc_tdprep / N);
+            printf("  %-34s %8.2f ms\n", "    region: slab loop, all stages",
+                   acc_slab / N);
+            printf("  %-34s %8.2f ms\n", "    region: tail to accumulation",
+                   acc_tail / N);
+            printf("  %-34s %8.2f ms\n",
+                   "    host, nothing in flight",
+                   acc_wall / N - acc_qspan / N);
+        }
+        printf("  %-34s %8.2f ms\n", "  sieve, both sides", acc_sieve / N);
+        printf("  %-34s %8.3f ms\n", "    transform + plattice", acc_tr / N);
+        printf("  %-34s %8.3f ms\n", "    fill", acc_fi / N);
+        printf("  %-34s %8.3f ms\n", "    apply", acc_ap / N);
+        if (ovl_pr > 0)
+            printf("  %-34s %8.3f ms   <- --fill-concurrent\n",
+                   "    less: sides overlapped", -ovl_pr / N);
+        printf("  %-34s %8.3f ms\n", "  intersect + gcd", acc_isect / N);
+        if (rs_granted)
+            printf("  %-34s %8.3f ms\n", "  side-0 record scan", acc_rscan / N);
+        if (sfa)
+            printf("  %-34s %8.3f ms   <- beside side-1 apply, not in the sieve\n",
+                   "  side-1 fill ahead", acc_sfa / N);
+        printf("  %-34s %8.3f ms\n", "  host per-q (sieve tables, staging)",
+               acc_host / N);
+        printf("  %-34s %8.2f ms   <- of which, on the device:\n",
+               "  TD + classify, wall", acc_td / N);
+        printf("      %-30s %8.3f ms\n", "rank scan (shared)", tm.rank / N);
+        printf("      %-30s %8.3f ms\n", "emit (x,a,b), rank order (shared)",
+               tm.emit / N);
+        printf("      %-30s %8.3f ms\n", "survivor filter (shared)", tm.summary / N);
+        printf("      %-30s %8.3f ms\n", "resieve + scatter, both sides",
+               tm.resieve / N);
+        printf("      %-30s %8.3f ms\n", "norms + trial division, both sides",
+               tm.td / N);
+        printf("      %-30s %8.3f ms\n", "classify, both sides", tm.classify / N);
+        printf("      %-30s %8.3f ms\n", "joint accept + compact", tm.compact / N);
+        printf("      %-30s %8.3f ms\n", "record candidate factorisations",
+               tm.record / N);
+        printf("      %-30s %8.3f ms\n", "= device total", dev);
+        printf("      %-30s %8.3f ms\n", "host: small-prime tables", tm.hostq / N);
+        printf("      %-30s %8.3f ms\n", "host: readback of candidates",
+               tm.readback / N);
+        printf("      %-30s %8.3f ms\n", "host: unaccounted",
+               acc_td / N - dev - tm.hostq / N - tm.readback / N);
+        printf("  %-34s %8.2f ms\n", "  join and emit", tm.join / N);
+        if (cfg->cofactor)
+            printf("  %-34s %8.2f ms\n", "  cofactorisation, in-loop flushes",
+                   tm.cofac / N);
+        /* Under --q-pipeline the stages above overlap the other q, so the
+         * residual is not a time anything spent (it goes negative). */
+        if (qpipe)
+            printf("  %-34s %8s\n", "  unaccounted", "n/a");
+        else
+            printf("  %-34s %8.2f ms\n", "  unaccounted",
+                   (acc_wall - acc_sieve - acc_isect - acc_rscan - acc_host - acc_td - tm.join
+                    - tm.cofac) / N);
+        /* The one number that makes host starvation visible. Every stage above
+         * is either a cudaEvent (blind to what the CPU is doing) or a host
+         * clock, so a contended box prints PERFECT kernel times next to a bad
+         * wall clock and nothing says why. Finding 53: saturating this box's 16
+         * cores left fill and apply flat within 1% while wall went 24.30 ->
+         * 31.27 ms/q. No idle/loaded pair is quoted here on purpose: the first
+         * one measured (0.824 / 0.661) used an earlier expression that kept the
+         * cofactor queue in the denominator only, and no pair has yet been
+         * taken with THIS one on a box confirmed idle. Finding 53 is canonical
+         * and says so; a number duplicated into a comment is a number that
+         * drifts, which is how the 0.824 and a hand-derived 0.85 ended up in
+         * the docs and this file describing the same measurement.
+         *
+         * THE COFACTOR QUEUE IS OUT OF BOTH SIDES. dev covers only the
+         * event-timed TD/classify kernels; the queue's flush is measured with a
+         * host clock (tm.cofac) and mixes device and host, so it can go in
+         * neither term. Leaving it in the denominator alone made the ratio move
+         * with SURVIVOR DENSITY -- a band with more candidates flushes more and
+         * reads as a contended host on a perfectly idle box, which is the exact
+         * misdiagnosis this line exists to prevent.
+         *
+         * Even so the numerator is a LOWER BOUND on device time: k_cof_enqueue,
+         * k_cand_stats and the flush's own kernels are real GPU work that no
+         * event times, so the ratio understates utilisation by a small fixed
+         * amount. That is tolerable for the comparison it is for and fatal for
+         * the one it is not -- hence:
+         *
+         * Deliberately NO threshold and no warning text. The healthy value is a
+         * function of the card and the job -- a faster GPU spends relatively
+         * more of its wall on the same host work, so it sits LOWER when
+         * perfectly healthy -- and a hardcoded "good" constant here would be
+         * the same mistake as the 144-block default: one box's number promoted
+         * to a universal one. Compare it against your own idle baseline on the
+         * same card, job AND band length; that comparison is valid, an absolute
+         * reading is not.
+         *
+         * Band length matters because acc_wall excludes the final cofactor
+         * flush (see the comment on cofac_tail in run_pipeline_impl). On a band
+         * shorter than
+         * one flush that tail IS the whole cofactorisation, so a short smoke
+         * run and a production band are not comparable to each other. */
+        const double gpu_acc = (acc_sieve + acc_isect + acc_rscan + dev * N) /
+                               (acc_wall - tm.cofac);
+        char gpu_acc_s[32];
+        if (qpipe) snprintf(gpu_acc_s, sizeof gpu_acc_s, "n/a");
+        else snprintf(gpu_acc_s, sizeof gpu_acc_s, "%.3f", gpu_acc);
+        printf("  %-34s %8s\n", "GPU-accounted / wall (excl cofac)", gpu_acc_s);
+        /* --sym: how much of the band actually shared an algebraic sieve.
+         * The leader count and the shared count together say what the orbit
+         * sizes were; the missed count is followers that had to be sieved in
+         * full after all (a resume landing mid-orbit, a leader passed over or
+         * abandoned), and a band with many of those is not getting the
+         * saving it looks like it should. */
+        if (sym_on)
+            printf("  %-34s %llu shared, %llu leader(s), %llu not shared\n",
+                   "algebraic sieve (--sym)",
+                   n_sym_shared, n_sym_leader, n_sym_missed);
+        /* What --q-pipeline actually overlapped, as against what it was
+         * granted: fillcheck.sh reads this line to tell a band that issued
+         * slabs ahead from one that only ever issued whole q. */
+        if (qpipe) {
+            printf("  %-34s %llu slab(s), %llu q\n", "issued ahead (--q-pipeline)",
+                   n_ahead_slab, n_ahead_q);
+            /* its own line: fillcheck.sh reads the one above to its end */
+            printf("  %-34s %llu of those q (--q-prep %s)\n",
+                   "prepared during trial division", n_ahead_td,
+                   cfg->q_prep == PIPE_QPREP_TD ? "td"
+                   : cfg->q_prep == PIPE_QPREP_JOIN ? "join" : "auto");
+            if (fa) {
+                printf("  %-34s %llu of those q\n", "side-1 fill ahead (--fill-ahead)",
+                       n_fill_ahead);
+                printf("  %-34s %llu q\n", "prepared two ahead (--fill-ahead)",
+                       n_two_ahead);
+                if (n_preranked)
+                    printf("  %-34s %llu q\n", "rank scan ahead (--fill-ahead)",
+                           n_preranked);
+            }
+            if (sfa)
+                printf("  %-34s %llu slab(s)\n", "side-1 fill ahead (--slab-fill-ahead)",
+                       n_slab_fill_ahead);
+        }
+        if (rs_granted)
+            printf("  %-34s %llu slab(s); walked: %llu index full, %llu pair"
+                   " list grown%s\n", "side 0 from its records", n_rs_scan,
+                   n_rs_idx, n_rs_grow, rs_on ? "" : ", then off");
+        /* Printed whenever the scan was granted, never suppressed: "fired
+         * on 0 regions", "could not engage here" and "never ran" must read
+         * differently, or a regression against an earlier run looks like
+         * noise instead of a configuration that turned the skip off. */
+        if (rs_granted) {
+            if (n_rs_region)
+                printf("  %-34s %llu of %llu regions (%.1f%%) had no two-sided"
+                       " survivor\n", "  record scan: empty-region skip",
+                       n_rs_skip, n_rs_region,
+                       100.0 * (double)n_rs_skip / (double)n_rs_region);
+            else
+                printf("  %-34s off: %s\n", "  record scan: empty-region skip",
+                       !n_rs_scan              ? "the scan never ran"
+                       : cfg->log_region < 11  ? "--region < 11, a region is"
+                                                 " under one summary word"
+                       : pipe_test_no_rscan_skip() ? "PIPE_TEST_NO_RSCAN_SKIP"
+                                               : "prep not fused, so d_sum is"
+                                                 " not this slab's");
+        }
+        /* Where --tiny-table was used: ss_tab_count keeps it off where the
+         * tabled moduli carry too few hits (rational sides, x^7 + 2), so
+         * the banner's "on" does not say it engaged. Counted over the q
+         * prepared, which under --fill-ahead can run ahead of those sieved. */
+        if (cfg->small_sieve && cfg->tiny_table)
+            printf("  %-34s side 1 in %llu of %llu q, side 0 in %llu of %llu q\n",
+                   "--tiny-table used", S1.tab_q, S1.prep_q, S0.tab_q, S0.prep_q);
+        if (cfg->small_sieve && S1.prep_q)
+            printf("  %-34s %llu of %llu prepared q on side 1\n",
+                   "Q32 thread tier used", S1.phase_q, S1.prep_q);
+        if (cfg->sparse_apply)
+            printf("  %-34s 2-row %llu, 1-row %llu, dense %llu slab(s)"
+                   " (dense fallback: %llu block(s))\n",
+                   "--sparse-apply used", S0.sp_slabs[2], S0.sp_slabs[1],
+                   S0.sp_slabs[0], S0.sp_ovf_blocks);
+        printf("  %-34s %8.1f\n", "two-sided primitive survivors/q",
+               (double)acc_surv / N);
+        printf("  %-34s %8.2f\n", "cofactorisation candidates/q",
+               (double)acc_cand / N);
+        printf("  %-34s %8.3f\n", "COMPLETE RELATIONS/q", (double)acc_rel / N);
+        printf("  %-34s %8llu\n", "total relations", (unsigned long long)acc_rel);
+        printf("  %-34s %8llu\n", "total candidates", (unsigned long long)acc_cand);
+        /* The band summary in one record, so the log ends with the numbers a
+         * reader would otherwise have to reconstruct from the last heartbeat
+         * and the console output the session no longer has. Timing terms are
+         * the summary's own, so the two cannot disagree.
+         *
+         * `nq` and `rel` MEAN HERE WHAT THEY MEAN IN A HEARTBEAT: totals
+         * across sessions, and `rel` counted the way the heartbeat counts it
+         * -- Q.nrel under --cofactor, which is what reached the file, not
+         * acc_rel, which is only the subset trial division completed without
+         * splitting (111 against 374 on a 3-q c147 smoke run). The
+         * session-only aggregates get their own names rather than reusing
+         * those two keys for a second quantity: a log where one key means two
+         * things is worse than one field short, because nothing in the file
+         * says which reading applies to which line. */
+        runlog_record("band end  nq=%llu  rel=%llu  nq_session=%u"
+                      "  rel_session=%llu  cand_session=%llu  wall=%.2fms/q"
+                      "  sieve=%.2fms/q  td=%.2fms/q  acc/wall=%s"
+                      "  rel/q=%.3f%s",
+                      base_nq + nqdone,
+                      base_rel + (cfg->cofactor ? Q.nrel
+                                                : (unsigned long long)acc_rel),
+                      nqdone,
+                      cfg->cofactor ? Q.nrel : (unsigned long long)acc_rel,
+                      (unsigned long long)acc_cand,
+                      acc_wall / N, acc_sieve / N, acc_td / N, gpu_acc_s,
+                      /* rel_session per q, not the summary's COMPLETE
+                       * RELATIONS/q, which counts only what trial division
+                       * finished -- next to rel_session on the same line the
+                       * two would read as a contradiction. */
+                      (double)(cfg->cofactor ? Q.nrel
+                                             : (unsigned long long)acc_rel) / N,
+                      /* `degraded` BEFORE `stopped`, because the ceiling
+                       * sets both. Ordered the other way -- which is how this
+                       * read until degradecheck went looking -- an exit-5
+                       * band recorded "[stopped cleanly]" in the one artifact
+                       * that outlives the run, asserting the opposite of its
+                       * own exit status to whoever reads the log later. */
+                      capped   ? "  [stopped: build too narrow]"
+                      : degraded ? "  [DEGRADED: yield not creditable]"
+                      : stopped ? "  [stopped cleanly]"
+                      : (rc ? "  [FAILED]" : ""));
+        if (cfg->cofactor) {
+            printf("\n  --- cofactorisation, cross-q queue ---\n");
+            printf("  %-34s %8.2f ms\n", "rational queue", Q.ms_rat / N);
+            printf("  %-34s %8.2f ms\n", "algebraic queue", Q.ms_alg / N);
+            /* The emit is the writer thread's, beside the card, unless it
+             * could not be started (then it is inside the readback line).
+             * The sum is the band thread's cost, as it was with the emit
+             * inline: the writer's own time is not in it, the band's waits
+             * for the writer are. lpbsweep/sweep.sh and bands.sh read it. */
+            printf("  %-34s %8.3f ms\n", "readback of relations", Q.ms_host / N);
+            printf("  %-34s %8.3f ms\n", "waits for the writer", QO.ms_wait / N);
+            printf("  %-34s %8.2f ms\n", "  = device time per q",
+                   (Q.ms_rat + Q.ms_alg + Q.ms_host + QO.ms_wait) / N);
+            printf("  %-34s %8.3f ms\n", "emit, on the writer thread", QO.ms_fmt / N);
+            printf("  %-34s %8.2f ms\n", "wall: in-loop flushes", tm.cofac / N);
+            printf("  %-34s %8.2f ms\n", "wall: final flush after the band",
+                   cofac_tail / N);
+            if (cof_async && A.nflush)
+                printf("  %-34s %8.1f ms of %8.1f every %8.1f (%d)\n",
+                       "async flush: waited / took / every",
+                       A.ms_wait / A.nflush, A.ms_flush / A.nflush,
+                       A.nflush > 1 ? A.ms_interval / (A.nflush - 1) : 0.0,
+                       A.nflush);
+            /* Everything joint-accepted is enqueued, INCLUDING the records
+             * trial division already completed -- the queue is the single
+             * emitter, so they have to travel with the rest. They cost nothing
+             * to split (their status is already CF_OK, and compaction drops
+             * them before the first round), but they are counted here, so this
+             * is a record count and not a splitting-work count. Labelling it
+             * "cofactorised" made it look like a 7-record discrepancy against
+             * the candidate total at the parity q. */
+            printf("  %-34s %8llu  (of which %llu needed no splitting)\n",
+                   "records enqueued", (unsigned long long)Q.nseen,
+                   (unsigned long long)acc_rel);
+            /* Per-side outcome, and in particular the STUCK count.
+             *
+             * This exists because its absence hid two real yield losses: 13.7%
+             * on AS276 and 0.33% on the c183 (RESULTS findings 69 and 70). A
+             * record whose splitter ran out of budget is left CF_INCOMPLETE,
+             * quietly fails to become a relation, and is indistinguishable in
+             * every other printed number from a job that simply had no more
+             * relations to give. Only a corpus comparison found it. Now the
+             * run says so itself. */
+            {
+                /* Budget-exhausted only: records the abort rule stopped
+                 * running (finding 126) are left unresolved by design and are
+                 * reported apart, below. Counting them here made a healthy
+                 * --cof-abort 2 band read 25-41% "stuck" and trip the warning. */
+                const unsigned long long st0 = Q.nst[0][CF_INCOMPLETE] - Q.nabandon[0];
+                const unsigned long long st1 = Q.nst[1][CF_INCOMPLETE] - Q.nabandon[1];
+                const unsigned long long stuck = st0 + st1;
+                for (int sd = 0; sd < 2; sd++) {
+                    char lbl[40];
+                    snprintf(lbl, sizeof lbl, "  side %d: split / dead / stuck", sd);
+                    printf("  %-34s %8llu / %llu / %llu\n", lbl,
+                           Q.nst[sd][CF_OK], Q.nst[sd][CF_DEAD],
+                           Q.nst[sd][CF_INCOMPLETE]);
+                    /* Two producers, so the label names neither: mz_split
+                     * sets CF_OVERFLOW when a split yields more than
+                     * CF_MAXFAC parts, and k_cof_enqueue sets it when a
+                     * residual is wider than the side's limbs. Saying
+                     * "CF_MAXFAC" would point an operator at the splitter's
+                     * stack guard when the actual cause was mfb vs CF_LMAX. */
+                    if (Q.nst[sd][CF_OVERFLOW])
+                        printf("  %-34s %8llu\n",
+                               "    OVERFLOW (parts, or cofactor width)",
+                               Q.nst[sd][CF_OVERFLOW]);
+                    if (Q.nabandon[sd])
+                        printf("  %-34s %8llu (found nothing in %d rounds)\n",
+                               "    of stuck, left by the abort rule",
+                               Q.nabandon[sd], Q.abort_after[sd]);
+                }
+                /* Warned, not merely printed, because the band otherwise
+                 * exits 0 looking healthy.
+                 *
+                 * "Unresolved", NOT "lost". A stuck record's status is
+                 * UNKNOWN, and the two populations behind it are very
+                 * different: it may be a cofactor that would have split into a
+                 * relation, or a composite whose factors ALL exceed lpb --
+                 * which can never be a relation, but which the splitter can
+                 * only prove dead by factoring it anyway. At a tight mfb/lpb
+                 * ratio the second population dominates, so a large stuck
+                 * count is not by itself a large yield loss. Measuring which
+                 * is which costs a run at a bigger budget, which is exactly
+                 * what this line is telling the operator to do. */
+                /* A RATE, not any nonzero count. A correctly tuned 3LP band
+                 * still leaves plenty of records unresolved -- AS276 at its
+                 * saturated-yield configuration sits at 20.9% -- because most
+                 * of them are composites whose factors all exceed lpb, which
+                 * can only be proven dead by factoring them. Warning on
+                 * `stuck > 0` would therefore fire on nearly every healthy
+                 * production band, and under BOINC stderr is uploaded per work
+                 * unit. The counts above are always printed; this fires only
+                 * when the rate is high enough to be worth a look.
+                 *
+                 * A third is a heuristic with two data points behind it, not a
+                 * derived bound: AS276 sits at 20.9% when correctly tuned and
+                 * 55% when its budget was five times too small. Nothing inside
+                 * a single run distinguishes the two, which is why the message
+                 * names the actual test rather than asserting a fault. */
+                /* With the abort rule on, an under-effort ECM plan shows up
+                 * as abandoned records rather than as these, so this can only
+                 * catch a side running without it; the abandoned count is
+                 * printed above either way. */
+                if (Q.nseen && stuck * 3ull > Q.nseen)
+                    runlog_warn("  %llu of %llu records (%.1f%%) left unresolved by"
+                                " the splitting budget. That is high; a healthy 3LP"
+                                " band runs ~20%%. These are cofactors of UNKNOWN"
+                                " status, so some may have been relations -- re-run"
+                                " a short band with more ECM effort (--ecm-curves,"
+                                " --ecm-b1) or more --cof-rounds (--cof-budget under"
+                                " --cof-rho) and see whether the yield moves.",
+                                stuck, Q.nseen,
+                                100.0 * (double)stuck / (double)Q.nseen);
+            }
+            /* Q.nrel is EVERY relation: the queue is the single emitter, so
+             * it already holds the ones trial division completed. */
+            printf("  %-34s %8.2f\n", "ALL RELATIONS/q", (double)Q.nrel / N);
+            printf("  %-34s %8.2f\n", "  of which, from cofactorisation",
+                   (double)(Q.nrel - acc_rel) / N);
+            printf("  %-34s %8llu\n", "total relations",
+                   (unsigned long long)Q.nrel);
+            /* acc_wall ALREADY contains the queue: the flush happens inside
+             * the q loop. Adding the device times to it would double count,
+             * which the first version of this line did -- it reported 132.31
+             * ms/q against a 112 ms/q process wall clock. */
+            printf("  %-34s %8.2f ms\n", "wall clock per q, COMPLETE",
+                   (acc_wall + cofac_tail) / N);
+        }
+    }
+    if (cfg->probe_stats) {
+        cfg->probe_stats->nq_done          = (uint64_t)nqdone;
+        cfg->probe_stats->nrel             = cfg->cofactor ? (uint64_t)Q.nrel
+                                                           : (uint64_t)acc_rel;
+        cfg->probe_stats->nslab_skipped    = (uint64_t)nslab_skipped;
+        cfg->probe_stats->nq_lost          = (uint64_t)nq_lost;
+        cfg->probe_stats->complete_wall_ms = acc_wall + (cfg->cofactor ? cofac_tail : 0.0);
+        cfg->probe_stats->acc_wall_ms      = acc_wall;
+        cfg->probe_stats->cofac_inloop_ms  = cfg->cofactor ? tm.cofac : 0.0;
+        cfg->probe_stats->cofac_tail_ms    = cfg->cofactor ? cofac_tail : 0.0;
+        cfg->probe_stats->cofac_dev_ms     = cfg->cofactor
+                                             ? (Q.ms_rat + Q.ms_alg + Q.ms_host) : 0.0;
+        cfg->probe_stats->cofac_nseen      = cfg->cofactor ? (uint64_t)Q.nseen : 0ULL;
+        cfg->probe_stats->cofac_tail_n     = cfg->cofactor ? cofac_tail_n : 0u;
+        cfg->probe_stats->stopped          = stopped;
+        cfg->probe_stats->degraded         = degraded;
+        cfg->probe_stats->capped           = capped;
+    }
+}
+
 template <bool SLABBED, bool COMPACT>
 static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                              const fb_t *fb0, const fb_t *fbs0,
@@ -8619,22 +9265,10 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
             runlog_warn("  band FAILED after %u of %u q; %s",
                         nqdone, nq, fate);
     }
-    /* THE CHAIN BELOW TESTS cfg->relations, NOT fr, AND MUST.
-     *
-     * pipe_finalize_outputs above closes fr and sets it to NULL, so every `fr`
-     * here is null by construction no matter what the run was asked to do.
-     * Written as `!fr` -- which is what it said -- the "no relation file
-     * requested" arms matched ALWAYS, printing "nothing to resume" at a run
-     * that had just written a perfectly good .part, and shadowing the
-     * `ckpt_written` arms behind them into dead code: the whole "FIX THE JOB
-     * BEFORE RESUMING" warning could never print. degradecheck.sh case A is
-     * what caught it.
-     *
-     * cfg->relations is the honest predicate: it is const config, it survives
-     * finalize, and fr is opened if and only if it is set (a failed open
-     * goto done's with rc = -1 rather than continuing with fr null). The
-     * in-loop `if (fr)` guards are a different question and stay as they are
-     * -- fr is live there. */
+    /* The outcome chain and the band summary now live in pipe_band_report();
+     * its cfg->relations-vs-fr invariant travelled with it. Do NOT reintroduce
+     * an `fr` test here either: pipe_finalize_outputs above has already closed
+     * fr and nulled it. */
     /* A CALIBRATION PROBE SAYS NONE OF THIS. Every arm below is operator
      * advice about a band's resumable output ("rerun to resume at q=...",
      * "NO checkpoint could be written ... Fix what prevented it"), and a probe
@@ -8646,509 +9280,68 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
      * outcomes (slabcal_why), so nothing is lost by staying quiet here.
      * stderr is otherwise deliberately left live for probes -- this is the
      * one class of message that is purely about a real band's artefacts. */
-    if (cfg->calib_pass) { /* nothing: a probe reports through slabcal_why */ }
-    else if (stopped && ckpt_written && capped)
-        /* runlog_warn, NOT printf: this is the operator-facing half of an
-         * exit-3 result, and under BOINC stdout is not uploaded -- stderr.txt
-         * is all a project gets back. The width already went to stderr at the
-         * cap; the resume point and the "do not just rerun it" warning were
-         * going to stdout, where a project triaging the failure cannot see
-         * them.
-         *
-         * Same checkpoint, opposite advice. "Rerun the same command" is what
-         * the ordinary stop wants and it is exactly wrong here: finding 93's
-         * case D measured a resumed capped band advancing ~PIPE_SKIP_MAX q and
-         * emitting nothing, because nqskip is not checkpointed. The resume
-         * point is still printed -- it is real, and a WIDER build should start
-         * from it. The phrase "resume at q=" is load-bearing for skipcheck.sh,
-         * which reads the point back out of this line. */
-        runlog_warn("\n  stopped after %u q this session (%llu total, %llu"
-                    " relations); checkpoint written, resume at q=%llu."
-                    " REBUILD BEFORE RESUMING: this binary hits the same cap"
-                    " about %d skips into any rerun and emits nothing.",
-                    nqdone, base_nq + nqdone, ck.nrel,
-                    (unsigned long long)ck.next_q, PIPE_SKIP_MAX);
-    else if (capped && !cfg->relations)
-        /* The counterpart of `degraded && !cfg->relations` below, and it
-         * exists for the same reason: without it this falls through to the
-         * "NO checkpoint
-         * could be written" error, which tells the operator to move a .part
-         * aside or pass --restart over a file that was never requested. The
-         * remedy differs from the degraded one -- the job is fine, the BUILD
-         * is too narrow -- and the width to rebuild at already went to stderr
-         * at the cap itself. */
-        runlog_warn("\n  stopped after %u q with no relation file requested;"
-                    " nothing to resume. The timings from this band are NOT"
-                    " usable -- it skipped its way to the norm-width cap."
-                    " Rebuild wider (see above) before reading any number"
-                    " from it.", nqdone);
-    else if (degraded && !cfg->relations)
-        /* No --relations at all: nothing was written and nothing was meant to
-         * be, so this is not the "cannot resume" error below. Said plainly
-         * because this is the benchmarking path, where the number the operator
-         * came for is the one the skipping just invalidated. */
-        runlog_warn("\n  stopped after %u q with no relation file requested;"
-                    " nothing to resume. The timings from this band are NOT"
-                    " usable -- it skipped its way to the ceiling.", nqdone);
-    else if (degraded && ckpt_written)
-        /* Same checkpoint, same "opposite advice" trap as the cap above. Both
-         * ceilings reset on resume, so "rerun the same command" would sieve
-         * another PIPE_LOST_MAX q (or PIPE_SLAB_SKIP_MAX slabs) into the same
-         * wall and stop again, forever. The resume point is still real and a
-         * rerun with the job FIXED should start from it. */
-        runlog_warn("\n  stopped after %u q this session (%llu total, %llu"
-                    " relations); checkpoint written, resume at q=%llu. FIX"
-                    " THE JOB BEFORE RESUMING: both ceilings reset on resume,"
-                    " so an unchanged rerun stops again about %d lost q or %d"
-                    " skipped slabs later.",
-                    nqdone, base_nq + nqdone, ck.nrel,
-                    (unsigned long long)ck.next_q,
-                    PIPE_LOST_MAX, PIPE_SLAB_SKIP_MAX);
-    else if (stopped && ckpt_written)
-        printf("\n  stopped after %u q this session (%llu total, %llu"
-               " relations). Rerun the same command to resume at q=%llu.\n",
-               nqdone, base_nq + nqdone, ck.nrel,
-               (unsigned long long)ck.next_q);
-    else if (stopped)
-        /* Now an ERROR, not a zero exit. A stop with no resume point is not
-         * resumable work, and reporting it as a clean stop is what would turn
-         * a BOINC temporary exit into a restart loop over a band that always
-         * begins again from nothing. See the PIPE_RC_ mapping at the end. */
-        /* DO NOT name rtmp as something to move aside: it is already gone.
-         * This branch is reached only when ckpt_written == 0, which is
-         * exactly the keep_partial = 0 that made pipe_finalize_outputs
-         * remove(rtmp) above -- a .part with no sidecar is not resumable work
-         * and keeping it would strand every rerun on the startup refusal. So
-         * the old advice pointed at a path that no longer exists, which is
-         * the same defect the two branches above were just fixed for. The
-         * session simply produced nothing; say that. */
-        fprintf(stderr,
-                "\n  stopped after %u q, but NO checkpoint could be written,"
-                " so this session\n  produced nothing resumable and its"
-                " staged output was discarded. Fix what\n  prevented the"
-                " checkpoint (the warning above names it) and rerun.\n",
-                nqdone);
-
-    /* OUTSIDE the `if (nqdone)` below, because the case that most needs saying
-     * is a band where skips left nqdone == 0: guarded, the one run that
-     * produced nothing but skips would have reported nothing at all. A band
-     * runs for days and scrolls, so this has to survive in the summary and not
-     * only in the per-q warnings. Silent is the one thing this must not be. */
-    /* runlog_warn for the same reason the capped stop uses it: a band that
-     * skipped 99 q never reaches the cap, exits 0, and reports a completed work
-     * unit -- so this line is the ONLY signal that its output is deficient, and
-     * on stdout a project never sees it. It also names the width now; that
-     * number was computed at every skip and thrown away here. */
-    if (nqskip && g_pipe_need_limbs > 0)
-        runlog_warn("\n  ** %llu special-q SKIPPED: exact norm wider than the"
-                    " %d bits this build carries. Run ./normscan over the band"
-                    " and rebuild with `make BN_LIMBS=%d`. **",
-                    nqskip, BN_LIMBS * 32, g_pipe_need_limbs);
-    else if (nqskip)
-        runlog_warn("\n  ** %llu special-q SKIPPED: exact norm wider than the"
-                    " %d bits this build carries, and no supported BN_LIMBS is"
-                    " wide enough for every one of them. Run ./normscan over the"
-                    " band. **", nqskip, BN_LIMBS * 32);
-    /* Published for slabcal.cuh: the summary's own "wall clock per q". */
-    if (nqdone) g_pipe_band_wall_ms = acc_wall / nqdone;
-    /* A calibration probe prints no summary and writes no `band end` record.
-     * Its numbers describe a q that was sieved and thrown away, and in a log
-     * or on a console nothing would distinguish them from the real band's.
-     * slabcal.cuh reports the probes itself, labelled, one line per rung. */
-    if (nqdone && !cfg->calib_pass) {
-        const double N = nqdone;
-        const double dev = (tm.rank + tm.emit + tm.summary + tm.resieve + tm.td
-                            + tm.classify + tm.compact + tm.record) / N;
-        /* Clamped once, in pipe_ovl_credit -- per-slab clamping biased the
-         * estimator (see the accumulate site). */
-        const double ovl_pr = pipe_ovl_credit(acc_ovl);
-        const double acc_sieve = acc_tr + acc_fi + acc_ap - ovl_pr;
-        printf("\n\n  --- band of %u special-q ---\n", nqdone);
-        if (t_verify > 0)
-            printf("  (first-q reconstruction gate: %.1f ms, excluded below)\n",
-                   t_verify);
-        printf("  %-34s %8.2f ms\n", "wall clock per q", acc_wall / N);
-        if (cfg->qspan) {
-            printf("  %-34s %8.2f ms   <- --qspan\n",
-                   "  GPU span of one q", acc_qspan / N);
-            printf("  %-34s %8.2f ms\n",
-                   "    host clock, same bracket", acc_hspan / N);
-            printf("  %-34s %8.2f ms\n",
-                   "    of which: prologue (pre-GPU)",
-                   acc_prologue / N);
-            printf("  %-34s %8.2f ms\n", "    region: prepare_q, both sides",
-                   acc_prep / N);
-            printf("  %-34s %8.2f ms\n", "    region: td_prepare_q",
-                   acc_tdprep / N);
-            printf("  %-34s %8.2f ms\n", "    region: slab loop, all stages",
-                   acc_slab / N);
-            printf("  %-34s %8.2f ms\n", "    region: tail to accumulation",
-                   acc_tail / N);
-            printf("  %-34s %8.2f ms\n",
-                   "    host, nothing in flight",
-                   acc_wall / N - acc_qspan / N);
+        {   /* band summary: populated then handed to pipe_band_report */
+            pipe_report_t R;
+            memset(&R, 0, sizeof R);
+            R.acc.ap = acc_ap;
+            R.acc.fi = acc_fi;
+            R.acc.host = acc_host;
+            R.acc.hspan = acc_hspan;
+            R.acc.isect = acc_isect;
+            R.acc.ovl = acc_ovl;
+            R.acc.prep = acc_prep;
+            R.acc.prologue = acc_prologue;
+            R.acc.qspan = acc_qspan;
+            R.acc.rscan = acc_rscan;
+            R.acc.sfa = acc_sfa;
+            R.acc.slab = acc_slab;
+            R.acc.tail = acc_tail;
+            R.acc.td = acc_td;
+            R.acc.tdprep = acc_tdprep;
+            R.acc.tr = acc_tr;
+            R.acc.wall = acc_wall;
+            R.acc.cand = acc_cand;
+            R.acc.rel = acc_rel;
+            R.acc.surv = acc_surv;
+            R.n.ahead_q = n_ahead_q;
+            R.n.ahead_slab = n_ahead_slab;
+            R.n.ahead_td = n_ahead_td;
+            R.n.fill_ahead = n_fill_ahead;
+            R.n.preranked = n_preranked;
+            R.n.rs_grow = n_rs_grow;
+            R.n.rs_idx = n_rs_idx;
+            R.n.rs_region = n_rs_region;
+            R.n.rs_scan = n_rs_scan;
+            R.n.rs_skip = n_rs_skip;
+            R.n.slab_fill_ahead = n_slab_fill_ahead;
+            R.n.sym_leader = n_sym_leader;
+            R.n.sym_missed = n_sym_missed;
+            R.n.sym_shared = n_sym_shared;
+            R.n.two_ahead = n_two_ahead;
+            R.capped = capped;
+            R.ckpt_written = ckpt_written;
+            R.cof_async = cof_async;
+            R.degraded = degraded;
+            R.fa = fa;
+            R.qpipe = qpipe;
+            R.rc = rc;
+            R.rs_granted = rs_granted;
+            R.rs_on = rs_on;
+            R.sfa = sfa;
+            R.stopped = stopped;
+            R.sym_on = sym_on;
+            R.nqdone = nqdone; R.cofac_tail_n = cofac_tail_n;
+            R.nqskip = nqskip; R.nq_lost = nq_lost;
+            R.nslab_skipped = nslab_skipped;
+            R.base_nq = base_nq; R.base_rel = base_rel;
+            R.t_verify = t_verify; R.cofac_tail = cofac_tail;
+            R.s0.prep_q = S0.prep_q; R.s0.tab_q = S0.tab_q;
+            R.s0.sp_ovf_blocks = S0.sp_ovf_blocks;
+            for (int i_ = 0; i_ < 3; i_++) R.s0.sp_slabs[i_] = S0.sp_slabs[i_];
+            R.s1.prep_q = S1.prep_q; R.s1.tab_q = S1.tab_q;
+            R.s1.phase_q = S1.phase_q;
+            pipe_band_report(&R, cfg, &A, &Q, &QO, &ck, &tm);
         }
-        printf("  %-34s %8.2f ms\n", "  sieve, both sides", acc_sieve / N);
-        printf("  %-34s %8.3f ms\n", "    transform + plattice", acc_tr / N);
-        printf("  %-34s %8.3f ms\n", "    fill", acc_fi / N);
-        printf("  %-34s %8.3f ms\n", "    apply", acc_ap / N);
-        if (ovl_pr > 0)
-            printf("  %-34s %8.3f ms   <- --fill-concurrent\n",
-                   "    less: sides overlapped", -ovl_pr / N);
-        printf("  %-34s %8.3f ms\n", "  intersect + gcd", acc_isect / N);
-        if (rs_granted)
-            printf("  %-34s %8.3f ms\n", "  side-0 record scan", acc_rscan / N);
-        if (sfa)
-            printf("  %-34s %8.3f ms   <- beside side-1 apply, not in the sieve\n",
-                   "  side-1 fill ahead", acc_sfa / N);
-        printf("  %-34s %8.3f ms\n", "  host per-q (sieve tables, staging)",
-               acc_host / N);
-        printf("  %-34s %8.2f ms   <- of which, on the device:\n",
-               "  TD + classify, wall", acc_td / N);
-        printf("      %-30s %8.3f ms\n", "rank scan (shared)", tm.rank / N);
-        printf("      %-30s %8.3f ms\n", "emit (x,a,b), rank order (shared)",
-               tm.emit / N);
-        printf("      %-30s %8.3f ms\n", "survivor filter (shared)", tm.summary / N);
-        printf("      %-30s %8.3f ms\n", "resieve + scatter, both sides",
-               tm.resieve / N);
-        printf("      %-30s %8.3f ms\n", "norms + trial division, both sides",
-               tm.td / N);
-        printf("      %-30s %8.3f ms\n", "classify, both sides", tm.classify / N);
-        printf("      %-30s %8.3f ms\n", "joint accept + compact", tm.compact / N);
-        printf("      %-30s %8.3f ms\n", "record candidate factorisations",
-               tm.record / N);
-        printf("      %-30s %8.3f ms\n", "= device total", dev);
-        printf("      %-30s %8.3f ms\n", "host: small-prime tables", tm.hostq / N);
-        printf("      %-30s %8.3f ms\n", "host: readback of candidates",
-               tm.readback / N);
-        printf("      %-30s %8.3f ms\n", "host: unaccounted",
-               acc_td / N - dev - tm.hostq / N - tm.readback / N);
-        printf("  %-34s %8.2f ms\n", "  join and emit", tm.join / N);
-        if (cfg->cofactor)
-            printf("  %-34s %8.2f ms\n", "  cofactorisation, in-loop flushes",
-                   tm.cofac / N);
-        /* Under --q-pipeline the stages above overlap the other q, so the
-         * residual is not a time anything spent (it goes negative). */
-        if (qpipe)
-            printf("  %-34s %8s\n", "  unaccounted", "n/a");
-        else
-            printf("  %-34s %8.2f ms\n", "  unaccounted",
-                   (acc_wall - acc_sieve - acc_isect - acc_rscan - acc_host - acc_td - tm.join
-                    - tm.cofac) / N);
-        /* The one number that makes host starvation visible. Every stage above
-         * is either a cudaEvent (blind to what the CPU is doing) or a host
-         * clock, so a contended box prints PERFECT kernel times next to a bad
-         * wall clock and nothing says why. Finding 53: saturating this box's 16
-         * cores left fill and apply flat within 1% while wall went 24.30 ->
-         * 31.27 ms/q. No idle/loaded pair is quoted here on purpose: the first
-         * one measured (0.824 / 0.661) used an earlier expression that kept the
-         * cofactor queue in the denominator only, and no pair has yet been
-         * taken with THIS one on a box confirmed idle. Finding 53 is canonical
-         * and says so; a number duplicated into a comment is a number that
-         * drifts, which is how the 0.824 and a hand-derived 0.85 ended up in
-         * the docs and this file describing the same measurement.
-         *
-         * THE COFACTOR QUEUE IS OUT OF BOTH SIDES. dev covers only the
-         * event-timed TD/classify kernels; the queue's flush is measured with a
-         * host clock (tm.cofac) and mixes device and host, so it can go in
-         * neither term. Leaving it in the denominator alone made the ratio move
-         * with SURVIVOR DENSITY -- a band with more candidates flushes more and
-         * reads as a contended host on a perfectly idle box, which is the exact
-         * misdiagnosis this line exists to prevent.
-         *
-         * Even so the numerator is a LOWER BOUND on device time: k_cof_enqueue,
-         * k_cand_stats and the flush's own kernels are real GPU work that no
-         * event times, so the ratio understates utilisation by a small fixed
-         * amount. That is tolerable for the comparison it is for and fatal for
-         * the one it is not -- hence:
-         *
-         * Deliberately NO threshold and no warning text. The healthy value is a
-         * function of the card and the job -- a faster GPU spends relatively
-         * more of its wall on the same host work, so it sits LOWER when
-         * perfectly healthy -- and a hardcoded "good" constant here would be
-         * the same mistake as the 144-block default: one box's number promoted
-         * to a universal one. Compare it against your own idle baseline on the
-         * same card, job AND band length; that comparison is valid, an absolute
-         * reading is not.
-         *
-         * Band length matters because acc_wall excludes the final cofactor
-         * flush (see the comment on cofac_tail above). On a band shorter than
-         * one flush that tail IS the whole cofactorisation, so a short smoke
-         * run and a production band are not comparable to each other. */
-        const double gpu_acc = (acc_sieve + acc_isect + acc_rscan + dev * N) /
-                               (acc_wall - tm.cofac);
-        char gpu_acc_s[32];
-        if (qpipe) snprintf(gpu_acc_s, sizeof gpu_acc_s, "n/a");
-        else snprintf(gpu_acc_s, sizeof gpu_acc_s, "%.3f", gpu_acc);
-        printf("  %-34s %8s\n", "GPU-accounted / wall (excl cofac)", gpu_acc_s);
-        /* --sym: how much of the band actually shared an algebraic sieve.
-         * The leader count and the shared count together say what the orbit
-         * sizes were; the missed count is followers that had to be sieved in
-         * full after all (a resume landing mid-orbit, a leader passed over or
-         * abandoned), and a band with many of those is not getting the
-         * saving it looks like it should. */
-        if (sym_on)
-            printf("  %-34s %llu shared, %llu leader(s), %llu not shared\n",
-                   "algebraic sieve (--sym)",
-                   n_sym_shared, n_sym_leader, n_sym_missed);
-        /* What --q-pipeline actually overlapped, as against what it was
-         * granted: fillcheck.sh reads this line to tell a band that issued
-         * slabs ahead from one that only ever issued whole q. */
-        if (qpipe) {
-            printf("  %-34s %llu slab(s), %llu q\n", "issued ahead (--q-pipeline)",
-                   n_ahead_slab, n_ahead_q);
-            /* its own line: fillcheck.sh reads the one above to its end */
-            printf("  %-34s %llu of those q (--q-prep %s)\n",
-                   "prepared during trial division", n_ahead_td,
-                   cfg->q_prep == PIPE_QPREP_TD ? "td"
-                   : cfg->q_prep == PIPE_QPREP_JOIN ? "join" : "auto");
-            if (fa) {
-                printf("  %-34s %llu of those q\n", "side-1 fill ahead (--fill-ahead)",
-                       n_fill_ahead);
-                printf("  %-34s %llu q\n", "prepared two ahead (--fill-ahead)",
-                       n_two_ahead);
-                if (n_preranked)
-                    printf("  %-34s %llu q\n", "rank scan ahead (--fill-ahead)",
-                           n_preranked);
-            }
-            if (sfa)
-                printf("  %-34s %llu slab(s)\n", "side-1 fill ahead (--slab-fill-ahead)",
-                       n_slab_fill_ahead);
-        }
-        if (rs_granted)
-            printf("  %-34s %llu slab(s); walked: %llu index full, %llu pair"
-                   " list grown%s\n", "side 0 from its records", n_rs_scan,
-                   n_rs_idx, n_rs_grow, rs_on ? "" : ", then off");
-        /* Printed whenever the scan was granted, never suppressed: "fired
-         * on 0 regions", "could not engage here" and "never ran" must read
-         * differently, or a regression against an earlier run looks like
-         * noise instead of a configuration that turned the skip off. */
-        if (rs_granted) {
-            if (n_rs_region)
-                printf("  %-34s %llu of %llu regions (%.1f%%) had no two-sided"
-                       " survivor\n", "  record scan: empty-region skip",
-                       n_rs_skip, n_rs_region,
-                       100.0 * (double)n_rs_skip / (double)n_rs_region);
-            else
-                printf("  %-34s off: %s\n", "  record scan: empty-region skip",
-                       !n_rs_scan              ? "the scan never ran"
-                       : cfg->log_region < 11  ? "--region < 11, a region is"
-                                                 " under one summary word"
-                       : pipe_test_no_rscan_skip() ? "PIPE_TEST_NO_RSCAN_SKIP"
-                                               : "prep not fused, so d_sum is"
-                                                 " not this slab's");
-        }
-        /* Where --tiny-table was used: ss_tab_count keeps it off where the
-         * tabled moduli carry too few hits (rational sides, x^7 + 2), so
-         * the banner's "on" does not say it engaged. Counted over the q
-         * prepared, which under --fill-ahead can run ahead of those sieved. */
-        if (cfg->small_sieve && cfg->tiny_table)
-            printf("  %-34s side 1 in %llu of %llu q, side 0 in %llu of %llu q\n",
-                   "--tiny-table used", S1.tab_q, S1.prep_q, S0.tab_q, S0.prep_q);
-        if (cfg->small_sieve && S1.prep_q)
-            printf("  %-34s %llu of %llu prepared q on side 1\n",
-                   "Q32 thread tier used", S1.phase_q, S1.prep_q);
-        if (cfg->sparse_apply)
-            printf("  %-34s 2-row %llu, 1-row %llu, dense %llu slab(s)"
-                   " (dense fallback: %llu block(s))\n",
-                   "--sparse-apply used", S0.sp_slabs[2], S0.sp_slabs[1],
-                   S0.sp_slabs[0], S0.sp_ovf_blocks);
-        printf("  %-34s %8.1f\n", "two-sided primitive survivors/q",
-               (double)acc_surv / N);
-        printf("  %-34s %8.2f\n", "cofactorisation candidates/q",
-               (double)acc_cand / N);
-        printf("  %-34s %8.3f\n", "COMPLETE RELATIONS/q", (double)acc_rel / N);
-        printf("  %-34s %8llu\n", "total relations", (unsigned long long)acc_rel);
-        printf("  %-34s %8llu\n", "total candidates", (unsigned long long)acc_cand);
-        /* The band summary in one record, so the log ends with the numbers a
-         * reader would otherwise have to reconstruct from the last heartbeat
-         * and the console output the session no longer has. Timing terms are
-         * the summary's own, so the two cannot disagree.
-         *
-         * `nq` and `rel` MEAN HERE WHAT THEY MEAN IN A HEARTBEAT: totals
-         * across sessions, and `rel` counted the way the heartbeat counts it
-         * -- Q.nrel under --cofactor, which is what reached the file, not
-         * acc_rel, which is only the subset trial division completed without
-         * splitting (111 against 374 on a 3-q c147 smoke run). The
-         * session-only aggregates get their own names rather than reusing
-         * those two keys for a second quantity: a log where one key means two
-         * things is worse than one field short, because nothing in the file
-         * says which reading applies to which line. */
-        runlog_record("band end  nq=%llu  rel=%llu  nq_session=%u"
-                      "  rel_session=%llu  cand_session=%llu  wall=%.2fms/q"
-                      "  sieve=%.2fms/q  td=%.2fms/q  acc/wall=%s"
-                      "  rel/q=%.3f%s",
-                      base_nq + nqdone,
-                      base_rel + (cfg->cofactor ? Q.nrel
-                                                : (unsigned long long)acc_rel),
-                      nqdone,
-                      cfg->cofactor ? Q.nrel : (unsigned long long)acc_rel,
-                      (unsigned long long)acc_cand,
-                      acc_wall / N, acc_sieve / N, acc_td / N, gpu_acc_s,
-                      /* rel_session per q, not the summary's COMPLETE
-                       * RELATIONS/q, which counts only what trial division
-                       * finished -- next to rel_session on the same line the
-                       * two would read as a contradiction. */
-                      (double)(cfg->cofactor ? Q.nrel
-                                             : (unsigned long long)acc_rel) / N,
-                      /* `degraded` BEFORE `stopped`, because the ceiling
-                       * sets both. Ordered the other way -- which is how this
-                       * read until degradecheck went looking -- an exit-5
-                       * band recorded "[stopped cleanly]" in the one artifact
-                       * that outlives the run, asserting the opposite of its
-                       * own exit status to whoever reads the log later. */
-                      capped   ? "  [stopped: build too narrow]"
-                      : degraded ? "  [DEGRADED: yield not creditable]"
-                      : stopped ? "  [stopped cleanly]"
-                      : (rc ? "  [FAILED]" : ""));
-        if (cfg->cofactor) {
-            printf("\n  --- cofactorisation, cross-q queue ---\n");
-            printf("  %-34s %8.2f ms\n", "rational queue", Q.ms_rat / N);
-            printf("  %-34s %8.2f ms\n", "algebraic queue", Q.ms_alg / N);
-            /* The emit is the writer thread's, beside the card, unless it
-             * could not be started (then it is inside the readback line).
-             * The sum is the band thread's cost, as it was with the emit
-             * inline: the writer's own time is not in it, the band's waits
-             * for the writer are. lpbsweep/sweep.sh and bands.sh read it. */
-            printf("  %-34s %8.3f ms\n", "readback of relations", Q.ms_host / N);
-            printf("  %-34s %8.3f ms\n", "waits for the writer", QO.ms_wait / N);
-            printf("  %-34s %8.2f ms\n", "  = device time per q",
-                   (Q.ms_rat + Q.ms_alg + Q.ms_host + QO.ms_wait) / N);
-            printf("  %-34s %8.3f ms\n", "emit, on the writer thread", QO.ms_fmt / N);
-            printf("  %-34s %8.2f ms\n", "wall: in-loop flushes", tm.cofac / N);
-            printf("  %-34s %8.2f ms\n", "wall: final flush after the band",
-                   cofac_tail / N);
-            if (cof_async && A.nflush)
-                printf("  %-34s %8.1f ms of %8.1f every %8.1f (%d)\n",
-                       "async flush: waited / took / every",
-                       A.ms_wait / A.nflush, A.ms_flush / A.nflush,
-                       A.nflush > 1 ? A.ms_interval / (A.nflush - 1) : 0.0,
-                       A.nflush);
-            /* Everything joint-accepted is enqueued, INCLUDING the records
-             * trial division already completed -- the queue is the single
-             * emitter, so they have to travel with the rest. They cost nothing
-             * to split (their status is already CF_OK, and compaction drops
-             * them before the first round), but they are counted here, so this
-             * is a record count and not a splitting-work count. Labelling it
-             * "cofactorised" made it look like a 7-record discrepancy against
-             * the candidate total at the parity q. */
-            printf("  %-34s %8llu  (of which %llu needed no splitting)\n",
-                   "records enqueued", (unsigned long long)Q.nseen,
-                   (unsigned long long)acc_rel);
-            /* Per-side outcome, and in particular the STUCK count.
-             *
-             * This exists because its absence hid two real yield losses: 13.7%
-             * on AS276 and 0.33% on the c183 (RESULTS findings 69 and 70). A
-             * record whose splitter ran out of budget is left CF_INCOMPLETE,
-             * quietly fails to become a relation, and is indistinguishable in
-             * every other printed number from a job that simply had no more
-             * relations to give. Only a corpus comparison found it. Now the
-             * run says so itself. */
-            {
-                /* Budget-exhausted only: records the abort rule stopped
-                 * running (finding 126) are left unresolved by design and are
-                 * reported apart, below. Counting them here made a healthy
-                 * --cof-abort 2 band read 25-41% "stuck" and trip the warning. */
-                const unsigned long long st0 = Q.nst[0][CF_INCOMPLETE] - Q.nabandon[0];
-                const unsigned long long st1 = Q.nst[1][CF_INCOMPLETE] - Q.nabandon[1];
-                const unsigned long long stuck = st0 + st1;
-                for (int sd = 0; sd < 2; sd++) {
-                    char lbl[40];
-                    snprintf(lbl, sizeof lbl, "  side %d: split / dead / stuck", sd);
-                    printf("  %-34s %8llu / %llu / %llu\n", lbl,
-                           Q.nst[sd][CF_OK], Q.nst[sd][CF_DEAD],
-                           Q.nst[sd][CF_INCOMPLETE]);
-                    /* Two producers, so the label names neither: mz_split
-                     * sets CF_OVERFLOW when a split yields more than
-                     * CF_MAXFAC parts, and k_cof_enqueue sets it when a
-                     * residual is wider than the side's limbs. Saying
-                     * "CF_MAXFAC" would point an operator at the splitter's
-                     * stack guard when the actual cause was mfb vs CF_LMAX. */
-                    if (Q.nst[sd][CF_OVERFLOW])
-                        printf("  %-34s %8llu\n",
-                               "    OVERFLOW (parts, or cofactor width)",
-                               Q.nst[sd][CF_OVERFLOW]);
-                    if (Q.nabandon[sd])
-                        printf("  %-34s %8llu (found nothing in %d rounds)\n",
-                               "    of stuck, left by the abort rule",
-                               Q.nabandon[sd], Q.abort_after[sd]);
-                }
-                /* Warned, not merely printed, because the band otherwise
-                 * exits 0 looking healthy.
-                 *
-                 * "Unresolved", NOT "lost". A stuck record's status is
-                 * UNKNOWN, and the two populations behind it are very
-                 * different: it may be a cofactor that would have split into a
-                 * relation, or a composite whose factors ALL exceed lpb --
-                 * which can never be a relation, but which the splitter can
-                 * only prove dead by factoring it anyway. At a tight mfb/lpb
-                 * ratio the second population dominates, so a large stuck
-                 * count is not by itself a large yield loss. Measuring which
-                 * is which costs a run at a bigger budget, which is exactly
-                 * what this line is telling the operator to do. */
-                /* A RATE, not any nonzero count. A correctly tuned 3LP band
-                 * still leaves plenty of records unresolved -- AS276 at its
-                 * saturated-yield configuration sits at 20.9% -- because most
-                 * of them are composites whose factors all exceed lpb, which
-                 * can only be proven dead by factoring them. Warning on
-                 * `stuck > 0` would therefore fire on nearly every healthy
-                 * production band, and under BOINC stderr is uploaded per work
-                 * unit. The counts above are always printed; this fires only
-                 * when the rate is high enough to be worth a look.
-                 *
-                 * A third is a heuristic with two data points behind it, not a
-                 * derived bound: AS276 sits at 20.9% when correctly tuned and
-                 * 55% when its budget was five times too small. Nothing inside
-                 * a single run distinguishes the two, which is why the message
-                 * names the actual test rather than asserting a fault. */
-                /* With the abort rule on, an under-effort ECM plan shows up
-                 * as abandoned records rather than as these, so this can only
-                 * catch a side running without it; the abandoned count is
-                 * printed above either way. */
-                if (Q.nseen && stuck * 3ull > Q.nseen)
-                    runlog_warn("  %llu of %llu records (%.1f%%) left unresolved by"
-                                " the splitting budget. That is high; a healthy 3LP"
-                                " band runs ~20%%. These are cofactors of UNKNOWN"
-                                " status, so some may have been relations -- re-run"
-                                " a short band with more ECM effort (--ecm-curves,"
-                                " --ecm-b1) or more --cof-rounds (--cof-budget under"
-                                " --cof-rho) and see whether the yield moves.",
-                                stuck, Q.nseen,
-                                100.0 * (double)stuck / (double)Q.nseen);
-            }
-            /* Q.nrel is EVERY relation: the queue is the single emitter, so
-             * it already holds the ones trial division completed. */
-            printf("  %-34s %8.2f\n", "ALL RELATIONS/q", (double)Q.nrel / N);
-            printf("  %-34s %8.2f\n", "  of which, from cofactorisation",
-                   (double)(Q.nrel - acc_rel) / N);
-            printf("  %-34s %8llu\n", "total relations",
-                   (unsigned long long)Q.nrel);
-            /* acc_wall ALREADY contains the queue: the flush happens inside
-             * the q loop. Adding the device times to it would double count,
-             * which the first version of this line did -- it reported 132.31
-             * ms/q against a 112 ms/q process wall clock. */
-            printf("  %-34s %8.2f ms\n", "wall clock per q, COMPLETE",
-                   (acc_wall + cofac_tail) / N);
-        }
-    }
-    if (cfg->probe_stats) {
-        cfg->probe_stats->nq_done          = (uint64_t)nqdone;
-        cfg->probe_stats->nrel             = cfg->cofactor ? (uint64_t)Q.nrel
-                                                           : (uint64_t)acc_rel;
-        cfg->probe_stats->nslab_skipped    = (uint64_t)nslab_skipped;
-        cfg->probe_stats->nq_lost          = (uint64_t)nq_lost;
-        cfg->probe_stats->complete_wall_ms = acc_wall + (cfg->cofactor ? cofac_tail : 0.0);
-        cfg->probe_stats->acc_wall_ms      = acc_wall;
-        cfg->probe_stats->cofac_inloop_ms  = cfg->cofactor ? tm.cofac : 0.0;
-        cfg->probe_stats->cofac_tail_ms    = cfg->cofactor ? cofac_tail : 0.0;
-        cfg->probe_stats->cofac_dev_ms     = cfg->cofactor
-                                             ? (Q.ms_rat + Q.ms_alg + Q.ms_host) : 0.0;
-        cfg->probe_stats->cofac_nseen      = cfg->cofactor ? (uint64_t)Q.nseen : 0ULL;
-        cfg->probe_stats->cofac_tail_n     = cfg->cofactor ? cofac_tail_n : 0u;
-        cfg->probe_stats->stopped          = stopped;
-        cfg->probe_stats->degraded         = degraded;
-        cfg->probe_stats->capped           = capped;
-    }
 
 #undef PIPE_CK
 #undef PIPE_VRAM_MARGIN
